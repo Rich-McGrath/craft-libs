@@ -10,6 +10,9 @@ All crates share the workspace version. See [the versioning policy](docs/version
   sequences, tracks, clips with exact ticks, links, transitions, markers, captions, and Motion, intrinsic audio and
   Lumetri scalar controls as stored. Bounded against hostile input. Moved from FilmCraft (storytold/filmcraft#4504,
   building on storytold/filmcraft#2312) with its history; FilmCraft's own mapping stays in FilmCraft.
+- `Item::opacity` and `Item::blend_mode` hold a video clip's static Opacity percent and stored blend mode number;
+  `blend_mode_name` names Screen (observed) and Normal and Overlay (inferred). Other numbers and animated values are
+  reported.
 
 ### craft-ui-panels: one unsaved-changes dialog
 

@@ -26,7 +26,7 @@ mod read;
 pub use craft_timeline::report::{self, Level, Report};
 pub use read::{
     ColorComponent, Document, Item, Keyframe, MAX_DOCUMENT_BYTES, MAX_FRAME_PIXELS, MAX_FRAME_SIDE, Marker, MarkerKind, Param, ProjectEntry,
-    Sequence, SourceBin, SourceTransition, SubclipRange, SyntheticMedia, Track, Value, level_db, read, read_input,
+    Sequence, SourceBin, SourceTransition, SubclipRange, SyntheticMedia, Track, Value, blend_mode_name, level_db, read, read_input,
 };
 
 /// Error from the reader. Unsupported *features* never error; they go in the [`Report`].
