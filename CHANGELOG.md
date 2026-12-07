@@ -10,6 +10,8 @@ All crates share the workspace version. See [the versioning policy](docs/version
   sequences, tracks, clips with exact ticks, links, transitions, markers, captions, and Motion, intrinsic audio and
   Lumetri scalar controls as stored. Bounded against hostile input. Moved from FilmCraft (storytold/filmcraft#4504,
   building on storytold/filmcraft#2312) with its history; FilmCraft's own mapping stays in FilmCraft.
+- The report counts audio effects the file identifies only by GUID on one line instead of one line per GUID, and a
+  `CompoundProjectItem` is read as a group of its clip project items instead of reported as not imported.
 
 ### craft-ui-panels: one unsaved-changes dialog
 
