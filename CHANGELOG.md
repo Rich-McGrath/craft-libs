@@ -10,6 +10,8 @@ All crates share the workspace version. See [the versioning policy](docs/version
   sequences, tracks, clips with exact ticks, links, transitions, markers, captions, and Motion, intrinsic audio and
   Lumetri scalar controls as stored. Bounded against hostile input. Moved from FilmCraft (storytold/filmcraft#4504,
   building on storytold/filmcraft#2312) with its history; FilmCraft's own mapping stays in FilmCraft.
+- `Sequence::open` says whether the project lists the sequence as open in a timeline when it was saved, so an app
+  can open the import on one of those instead of a stale copy.
 
 ### craft-ui-panels: one unsaved-changes dialog
 
