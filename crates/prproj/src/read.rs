@@ -40,6 +40,7 @@ pub const MAX_FRAME_PIXELS: u64 = 268_435_456;
 
 mod audio;
 mod color;
+pub(crate) mod graphic;
 mod items;
 mod markers;
 mod motion;

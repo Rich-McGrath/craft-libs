@@ -291,3 +291,26 @@ names and locks, disabled clips, relative paths, UTF-16 Source Text, limits).
 
 Fixtures are hand-written with placeholder names and paths; no private project or media is
 included. Commit authorship is preserved in the history this crate was moved with.
+
+## Single-graphic projects
+
+`read_graphic` reads the inner project of a native graphic. Package decoding is
+separate. Evidence comes from T2, a user-directed original graphic made in a
+blank project and checked against its sidecar. No fixture bytes are distributed.
+The ordinary timeline reader and its warnings are unchanged.
+
+* T2 contains one video clip with static components in front-to-back order.
+  The clip rectangle gives the canvas and the zero-based end gives its duration.
+  The shape transform starts at parameter 4, the text transform at 3. The
+  position and anchor are fractions of the frame, with uniform scale in percent.
+* T2's shape parameter 1 contains four vertices, each with two coincident
+  handles. Only a closed rectangle with the centre anchor is accepted. Parameter
+  2 has a table with matching dimensions and a three-channel solid fill.
+* T2's text parameter 1 carries one run and one font. Following the relative
+  offsets preserves the exact text independently of the editable layer label.
+  Text size, text fill and additional styling remain unverified in the payload.
+  Consumers should report approximation of these properties.
+* The graphic entry point caps input and expanded data at 8 MiB each, XML at
+  100,000 nodes, per-parameter encoded data at 1 MiB and layers at 64.
+  Repeated component or parameter references, ambiguous tracks and unsupported
+  transforms or layer kinds fail the whole conversion. No media is loaded.

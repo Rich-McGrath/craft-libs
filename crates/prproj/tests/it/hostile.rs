@@ -83,6 +83,7 @@ fn damaged_project_files_import_or_fail_without_panicking() {
     for (label, xml) in seeds {
         hammer(&HammerConfig::new(label, 2_000), xml.as_bytes(), |data| {
             let mut report = Report::default();
+            let _ = craft_prproj::read_graphic(data);
             let _ = import(data, &ImportOptions { base_dir: None, name: None, catalog: &Standard, namespace: "" }, &mut report);
         });
     }
