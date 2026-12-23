@@ -1,0 +1,56 @@
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+
+//! In-memory inspection of motion graphics template packages.
+//!
+//! Based on local T1–T4 observer exports and their expected data (see README.md).
+//! Project, thumbnail and preview bytes are untrusted. Decoders need their own budgets.
+//! Successful inspection does not establish that a consumer can render the template.
+
+mod archive;
+mod controls;
+mod definition;
+mod json;
+mod model;
+
+pub use model::*;
+use std::sync::Arc;
+
+/// Read a package without resolving paths, loading fonts or executing embedded data.
+/// Caller budgets can only tighten the default ceilings. Keep the report of losses
+/// with the template, including when the diagnostic list was truncated.
+pub fn read(package: Arc<[u8]>, options: &Options) -> Result<ReadReport, ReadError> {
+    let mut context = Context { limits: options.limits.constrained_by(&Limits::default()), issues: Vec::new(), partial: false, omitted: 0 };
+    let parts = archive::inspect(&package, &mut context)?;
+    let json = json::parse(&parts.definition)?;
+    let template = definition::decode(&json, package, parts, options.locale.as_deref(), &mut context)?;
+    Ok(ReadReport { template, issues: context.issues, omitted: context.omitted, partial: context.partial })
+}
+
+struct Context {
+    limits: Limits,
+    issues: Vec<Issue>,
+    omitted: u32,
+    partial: bool,
+}
+
+impl Context {
+    // Only static, known field names. Do not echo unknown keys, paths or values.
+    fn issue(&mut self, code: IssueCode, item_index: Option<u32>, field: &'static str) {
+        self.partial |= !matches!(code, IssueCode::ExternalFont | IssueCode::EffectDependency);
+        if self.issues.len() < self.limits.diagnostics as usize {
+            self.issues.push(Issue { code, item_index, field: Some(field.to_owned()) });
+        } else {
+            self.omitted = self.omitted.saturating_add(1);
+        }
+    }
+
+    fn fields(&mut self, object: &serde_json::Value, known: &str, item: Option<u32>, location: &'static str) {
+        if let Some(map) = object.as_object() {
+            for name in map.keys() {
+                if !known.split_ascii_whitespace().any(|key| name == key) {
+                    self.issue(IssueCode::UnknownField, item, location);
+                }
+            }
+        }
+    }
+}

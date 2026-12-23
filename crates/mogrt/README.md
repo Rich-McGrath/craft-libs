@@ -1,0 +1,51 @@
+# craft-mogrt
+
+Read a motion graphics template from an owned byte buffer. Start with
+`craft_mogrt::read(bytes, &Options::default())`. Store the original package
+alongside any imported representation. Treat its identifiers as opaque,
+scoped to that revision. Paths in metadata are never resolved.
+
+A fatal error returns no template. A report with `partial` set includes
+uncertainty or losses, even when the caller capped diagnostics at zero.
+`ExternalFont` and `EffectDependency` are informational. Report consumers
+must separately determine render and editing support. Never render a preview
+as a substitute for the project. Never log packages, raw labels or values.
+
+## Scope and evidence
+
+The private corpus in `tests/it/local.tsv` maps each observation to an
+original export made in a separate, non-coding UI observer session. Source
+observations are in its accompanying PROVENANCE.md and matching expected
+TOMLs. The reader uses only these samples as format evidence.
+
+- All four definition.json records use API 2.3 and en_US. Duration is in
+  seconds. The frame data, preview lengths and T2 project end tick agree
+  with 254,016,000,000 ticks per second. Other rates remain unverified.
+- T1, T3 and T4 wrap one AEP in project.aegraphic. Use its declared source
+  name as a hint only. The client animation flag conflicts with the linked
+  parameter flag. The reader reports this without inferring keyframe support.
+- T1 establishes group, text, slider, color and checkbox values. The
+  display sequence follows the flat control list. A reversed member list is
+  retained. Nested groups have no evidence and stay unassigned.
+- T2 wraps a gzip project in project.prgraphic. A hidden native layer name
+  and an editable text string are the only panel entries. Consumers need
+  the project reader for the actual shape and text geometry.
+- T3 establishes a font reference. Embedded fonts remain untested.
+- T4 contains a comment with the same client type as T2's hidden label.
+  Its panel has no editable values. The animation is in the project.
+
+## Limits and tests
+
+Options can tighten the default input, expanded-byte, entry, item and
+diagnostic limits. Central directories are limited to 4 MiB, names and
+control IDs to 1024 bytes, JSON to 64 levels and 131072 nodes. Both ZIP
+layers share one expansion and entry budget. Checks cover ZIP structure
+and payload signatures. Downstream media and project decoders still need
+independent validation. Ancillary fields remain opaque in the original
+bytes. This crate does not install fonts or open any paths.
+
+Set `CRAFT_MOGRT` to the private corpus directory and `CRAFT_MOGRT_REQUIRED=1`
+when running `cargo test -p craft-mogrt` to require all four SHA-256 checks.
+No packages are committed or downloaded. Tests without these private inputs
+report a missing corpus through craft-testkit. Mutations use those same
+exports. The contributing observer reported no redistribution licence.

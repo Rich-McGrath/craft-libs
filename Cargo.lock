@@ -3645,6 +3645,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-mogrt"
+version = "0.1.0"
+dependencies = [
+ "craft-testkit",
+ "craft-zip",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "craft-naming"
 version = "0.1.0"
 dependencies = [

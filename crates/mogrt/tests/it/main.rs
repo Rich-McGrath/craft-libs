@@ -1,0 +1,171 @@
+//! Local corpus only. Do not include these binary packages in git.
+#![cfg(not(target_arch = "wasm32"))]
+use craft_mogrt::{IssueCode, Kind, Options, Project, Ratio, ReadError, Role, Value, read};
+use craft_testkit::{
+    corpus,
+    hostile::{HammerConfig, hammer},
+};
+use craft_zip::{Archive, Compression, Limits, Writer};
+use std::sync::Arc;
+
+fn fixture(name: &str) -> Option<Arc<[u8]>> {
+    let dir = corpus::pinned(Some("CRAFT_MOGRT"), include_str!("local.tsv"))?;
+    Some(std::fs::read(dir.join(name)).expect("verified package").into())
+}
+
+#[test]
+fn author_order_and_typed_defaults_survive_reverse_group_references() {
+    let Some(input) = fixture("01-lower-third.mogrt") else { return };
+    let report = read(input.clone(), &Options::default()).unwrap();
+    let t = &report.template;
+    assert!(Arc::ptr_eq(&input, &t.package));
+    assert_eq!(t.kind, Kind::AfterEffects);
+    assert!(matches!(&t.project,Some(Project::Aep{composition_hint:Some(name),..}) if name==&t.name));
+    let frame = t.frame.as_ref().unwrap();
+    assert_eq!((frame.width, frame.height), (1920, 1080));
+    assert_eq!(frame.fps, Some(Ratio { numerator: 30, denominator: 1 }));
+    assert_eq!(t.duration, Some(Ratio { numerator: 5, denominator: 1 }));
+    assert!(t.thumbnail_png.is_some() && t.preview_mp4.is_some());
+    let [identity, name, shadow, colour, opacity, only] = t.items.as_slice() else { panic!("T1 panel layout") };
+    assert_eq!(name.group_id.as_ref(), Some(&identity.id));
+    assert_eq!(identity.label, "Identity");
+    assert_eq!(shadow.label, "Shadow");
+    for item in [colour, opacity, only] {
+        assert_eq!(item.group_id.as_ref(), Some(&shadow.id));
+    }
+    assert!(matches!(&name.role,Role::Editable{default:Value::Text(s),..} if s=="Mira Vale"));
+    assert!(matches!(&colour.role,Role::Editable{default:Value::Rgba(v),..} if v.map(|c|(c*255.).round() as u8)==[0,191,200,255]));
+    assert!(matches!(opacity.role, Role::Editable { default: Value::Slider { value: 50., min: Some(0.), max: Some(100.) }, .. }));
+    assert!(matches!(only.role, Role::Editable { default: Value::Checkbox(false), .. }));
+    assert!(report.issues.iter().any(|i| i.code == IssueCode::OrderUnverified));
+    assert!(report.issues.iter().any(|i| i.code == IssueCode::FlagConflict));
+    assert_eq!(t.effects, ["ADBE Drop Shadow"]);
+}
+
+#[test]
+fn premiere_layer_metadata_is_hidden_while_text_keeps_its_spaces() {
+    let Some(input) = fixture("02-native-graphic.mogrt") else { return };
+    let r = read(input, &Options::default()).unwrap();
+    let t = r.template;
+    assert_eq!(t.kind, Kind::Premiere);
+    assert!(matches!(t.project,Some(Project::Prproj{bytes}) if bytes.starts_with(b"\x1f\x8b")));
+    let [shape, text] = t.items.as_slice() else { panic!("T2 panel layout") };
+    assert!(shape.hidden && matches!(shape.role, Role::NativeLayerName(_)));
+    assert!(matches!(&text.role,Role::Editable{default:Value::Text(s),font:None} if s=="Field Notes  /  02"));
+    assert!(!r.partial, "{:?}", r.issues);
+}
+
+#[test]
+fn font_reference_matches_control_style() {
+    let Some(input) = fixture("03-font-test.mogrt") else { return };
+    let r = read(input, &Options::default()).unwrap();
+    let t = r.template;
+    assert_eq!(t.fonts, ["SourceCodePro-Bold"]);
+    assert!(matches!(&t.items[0].role,Role::Editable{default:Value::Text(s),font:Some(style)}
+        if s=="Orbit 03" && style.face.as_ref()==t.fonts.first() && style.size_px==Some(128.)));
+}
+
+#[test]
+fn comment_does_not_become_an_editable_string() {
+    let Some(input) = fixture("04-no-controls.mogrt") else { return };
+    let t = read(input, &Options::default()).unwrap().template;
+    assert_eq!(t.items.len(), 1);
+    assert_eq!(t.items[0].role, Role::Comment("Fixed scale animation".into()));
+    assert!(t.fonts.is_empty());
+}
+
+fn definition(seed: &[u8]) -> Vec<u8> {
+    Archive::open(seed, Limits { max_entries: 8, max_total_bytes: 1 << 20 }).unwrap().read("definition.json", 1 << 20).unwrap().unwrap()
+}
+
+fn repack(data: &[u8]) -> Arc<[u8]> {
+    let mut writer = Writer::new();
+    writer.add("definition.json", data, Compression::Stored).unwrap();
+    writer.finish().unwrap().into()
+}
+
+#[test]
+fn missing_previews_and_unknown_controls_remain_partial_when_diagnostics_are_capped() {
+    let Some(seed) = fixture("04-no-controls.mogrt") else { return };
+    let mut json: serde_json::Value = serde_json::from_slice(&definition(&seed)).unwrap();
+    json["clientControls"][0]["type"] = 999.into();
+    let mut options = Options::default();
+    options.limits.diagnostics = 0;
+    let r = read(repack(&serde_json::to_vec(&json).unwrap()), &options).unwrap();
+    assert!(r.partial && r.issues.is_empty() && r.omitted > 0);
+    assert_eq!(r.template.items[0].role, Role::Unknown);
+    assert!(r.template.project.is_none());
+}
+
+#[test]
+fn duplicate_keys_and_identity_are_fatal() {
+    let Some(seed) = fixture("04-no-controls.mogrt") else { return };
+    let mut bytes = definition(&seed);
+    let start = bytes.iter().position(|b| *b == b'{').unwrap() + 1;
+    bytes.splice(start..start, br#""capsuleID":"duplicate","#.iter().copied());
+    assert!(matches!(read(repack(&bytes), &Options::default()), Err(ReadError::InvalidDefinition)));
+    let mut json: serde_json::Value = serde_json::from_slice(&definition(&seed)).unwrap();
+    let items = json["clientControls"].as_array_mut().unwrap();
+    items.push(items[0].clone());
+    assert!(matches!(read(repack(&serde_json::to_vec(&json).unwrap()), &Options::default()), Err(ReadError::AmbiguousIdentity)));
+}
+
+#[test]
+fn nested_entries_spend_the_outer_budget() {
+    let Some(input) = fixture("03-font-test.mogrt") else { return };
+    let mut options = Options::default();
+    options.limits.entries = 5;
+    assert!(matches!(read(input.clone(), &options), Err(ReadError::LimitExceeded)));
+    options.limits.entries = 6;
+    assert!(read(input, &options).is_ok());
+}
+
+// Every truncation plus bounded mutations. Use T3, the smallest package.
+#[test]
+fn corrupt_packages_do_not_panic() {
+    let Some(input) = fixture("03-font-test.mogrt") else { return };
+    hammer(&HammerConfig::new("T3", 32), &input, |bytes| {
+        let _ = read(bytes.into(), &Options::default());
+    });
+}
+
+#[test]
+fn corrupt_unknown_member_is_fatal_even_when_definition_is_valid() {
+    let Some(seed) = fixture("03-font-test.mogrt") else { return };
+    let data = definition(&seed);
+    let mut writer = Writer::new();
+    writer.add("definition.json", &data, Compression::Stored).unwrap();
+    writer.add("extra", &data, Compression::Stored).unwrap();
+    let mut archive = writer.finish().unwrap();
+    let pos = archive.windows(data.len()).rposition(|b| b == data).unwrap();
+    archive[pos] ^= 1;
+    assert!(matches!(read(archive.into(), &Options::default()), Err(ReadError::IntegrityFailure)));
+}
+
+#[test]
+fn conflicting_parents_never_choose_by_iteration_order() {
+    let Some(seed) = fixture("01-lower-third.mogrt") else { return };
+    let mut json: serde_json::Value = serde_json::from_slice(&definition(&seed)).unwrap();
+    let name_id = json["clientControls"][1]["id"].clone();
+    json["clientControls"][2]["value"].as_array_mut().unwrap().push(name_id);
+    let r = read(repack(&serde_json::to_vec(&json).unwrap()), &Options::default()).unwrap();
+    assert!(r.issues.iter().any(|i| i.code == IssueCode::GroupConflict));
+    assert!(r.template.items[1].group_id.is_none());
+}
+
+#[test]
+fn ambiguous_member_case_and_deep_json_are_rejected() {
+    let Some(seed) = fixture("04-no-controls.mogrt") else { return };
+    let data = definition(&seed);
+    let mut writer = Writer::new();
+    writer.add("definition.json", &data, Compression::Stored).unwrap();
+    writer.add("Definition.json", &data, Compression::Stored).unwrap();
+    assert!(matches!(read(writer.finish().unwrap().into(), &Options::default()), Err(ReadError::DuplicateMember)));
+    let mut json: serde_json::Value = serde_json::from_slice(&data).unwrap();
+    let mut deep = serde_json::Value::Null;
+    for _ in 0..65 {
+        deep = serde_json::Value::Array(vec![deep]);
+    }
+    json["extra"] = deep;
+    assert!(matches!(read(repack(&serde_json::to_vec(&json).unwrap()), &Options::default()), Err(ReadError::LimitExceeded)));
+}
