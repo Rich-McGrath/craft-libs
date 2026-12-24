@@ -114,7 +114,9 @@ pub(super) fn decode(root: &Json, package: Arc<[u8]>, mut parts: Parts, requeste
     ctx.fields(root, ROOT, None, "definition");
     let capsule_id = required(&root["capsuleID"])?.to_owned();
     let api_version = required(&root["apiVersion"])?.to_owned();
-    if api_version != "2.3" {
+    if legacy(&api_version) {
+        ctx.issue(IssueCode::LegacyVersion, None, "apiVersion");
+    } else if api_version != "2.3" {
         ctx.issue(IssueCode::UnknownVersion, None, "apiVersion");
     }
     let kind = match required(&root["authorApp"])? {
@@ -164,4 +166,17 @@ pub(super) fn decode(root: &Json, package: Arc<[u8]>, mut parts: Parts, requeste
         preview_mp4: parts.mp4,
         project,
     })
+}
+
+// Recognise older version numbers only. Every payload still has to pass
+// the independent archive, composition and binding checks.
+pub(crate) fn legacy(s: &str) -> bool {
+    let mut parts = s.split('.');
+    let major = parts.next();
+    let minor = parts.next().unwrap_or("0");
+    let patch = parts.next().unwrap_or("0");
+    if parts.next().is_some() || [minor, patch].iter().any(|x| x.len() > 2 || x.is_empty() || !x.bytes().all(|c| c.is_ascii_digit())) {
+        return false;
+    }
+    matches!(major, Some("1")) || (major == Some("2") && matches!(minor, "0" | "1" | "2"))
 }

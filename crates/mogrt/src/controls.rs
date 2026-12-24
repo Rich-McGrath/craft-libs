@@ -81,12 +81,21 @@ fn classify(control: &Json, item: &Item, kind: &Kind, cap_type: Option<i64>, loc
         (Kind::Premiere, 8, None) if item.hidden => Some(Role::NativeLayerName(localized(value, locale, index, ctx)?.to_owned())),
         (Kind::AfterEffects, 10, Some(8) | None) => Some(Role::Group { member_ids: strings(value)? }),
         (Kind::AfterEffects, 6, Some(0) | None) | (Kind::Premiere, 6, None) => {
-            let default = Value::Text(localized(value, locale, index, ctx)?.to_owned());
+            let default = Value::Text(value.as_str().or_else(|| localized(value, locale, index, ctx))?.to_owned());
             let style = &control["fonteditinfo"];
             ctx.fields(style, STYLE, index, "fonteditinfo");
             let face = required(&style["fontEditValue"]).ok().map(str::to_owned);
             let size_px = style["fontSizeEditValue"].as_f64().filter(|n| *n > 0.);
-            let font = (face.is_some() || size_px.is_some()).then_some(TextStyle { face, size_px });
+            let edit_face = style["capPropFontEdit"] == true;
+            let edit_size = style["capPropFontSizeEdit"] == true;
+            let edit_faux = style["capPropFontFauxStyleEdit"] == true;
+            let font = (face.is_some() || size_px.is_some() || edit_face || edit_size || edit_faux).then_some(TextStyle {
+                face,
+                size_px,
+                edit_face,
+                edit_size,
+                edit_faux,
+            });
             Some(Role::Editable { default, font })
         }
         (Kind::AfterEffects, _, _) => Some(Role::Editable { default: typed(control, item.client_type, cap_type)?, font: None }),

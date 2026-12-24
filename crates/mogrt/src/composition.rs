@@ -1,10 +1,11 @@
 //! Decode the native subset of an embedded AEP. Local evidence: T1 (shadow),
 //! T3 (text), T4 (rectangle with uniform scale). See README for limitations.
 mod bindings;
+mod graph;
 mod layers;
 
 use crate::{IssueCode, Kind, Project, ReadReport, Role, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -13,11 +14,14 @@ pub enum Channel {
     Color,
     Opacity,
     Only,
+    Rotation,
+    LayerOpacity,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Target {
+    pub composition: u32,
     pub layer: u32,
     pub channel: Channel,
 }
@@ -33,6 +37,11 @@ pub struct Composition {
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct Layer {
+    pub composition: u32,
+    pub alignment: u32,
+    pub positions: Vec<(i32, [f64; 2])>,
+    pub rotations: Vec<(i32, f64)>,
+    pub opacities: Vec<(i32, f64)>,
     pub id: u32,
     pub position: [f64; 2],
     pub opacity: f64,
@@ -77,9 +86,15 @@ pub fn decode(report: &ReadReport) -> Result<Composition, Unsupported> {
     if source.kind != Kind::AfterEffects
         || report.omitted != 0
         || report.issues.iter().any(|i| {
+            if i.code == IssueCode::MissingMetadata && i.field.as_deref() == Some("capParams") && crate::definition::legacy(&source.api_version) {
+                return false;
+            }
             !matches!(
                 i.code,
                 IssueCode::ExternalFont
+                    | IssueCode::LegacyVersion
+                    | IssueCode::UnknownField
+                    | IssueCode::UnknownMember
                     | IssueCode::EffectDependency
                     | IssueCode::OrderUnverified
                     | IssueCode::FlagConflict
@@ -96,14 +111,13 @@ pub fn decode(report: &ReadReport) -> Result<Composition, Unsupported> {
     }
     let file = craft_aep::parse_with_limits(bytes, craft_aep::Limits { max_depth: 48, max_chunks: 100_000 }).map_err(|_| U::Project)?;
     let project = craft_aep::Project::new(&file).ok_or(U::Project)?;
-    let mut comps = project.all_items().into_iter().filter_map(|it| Some((it.id()?, it.comp()?)));
-    let (id, comp) = comps.next().ok_or(U::Composition)?;
+    let (id, comps) = graph::index(&project, source).ok_or(U::Composition)?;
+    let comp = comps.get(&id).ok_or(U::Composition)?;
     let h = comp.header().ok_or(U::Composition)?;
     let frame = source.frame.as_ref().ok_or(U::Metadata)?;
     let duration = source.duration.as_ref().ok_or(U::Metadata)?;
     let ratio = comp.duration_ratio().ok_or(U::Composition)?;
-    if comps.next().is_some()
-        || u32::from(h.width) != frame.width
+    if u32::from(h.width) != frame.width
         || u32::from(h.height) != frame.height
         || h.time_base.timescale == 0
         || h.pixel_aspect.num != h.pixel_aspect.den
@@ -112,26 +126,25 @@ pub fn decode(report: &ReadReport) -> Result<Composition, Unsupported> {
     {
         return Err(U::Composition);
     }
-    let controls = bindings::read(&file, source, id).ok_or(U::Binding)?;
-    let mut ids = HashSet::new();
-    let mut layers = Vec::new();
-    for layer in comp.layers() {
-        if layers.len() >= 32 {
-            return Err(U::Layer);
-        }
-        let l = layers::convert(&project, layer, &h, ratio).ok_or(U::Layer)?;
-        if !ids.insert(l.id) {
-            return Err(U::Layer);
-        }
-        layers.push(l);
-    }
+    let root = project.all_items().into_iter().find(|i| i.id() == Some(id) && i.comp().is_some()).ok_or(U::Composition)?;
+    let controls = bindings::read(root.chunk(), source).ok_or(U::Binding)?;
+    let layers = graph::flatten(&project, &comps, id).ok_or(U::Layer)?;
     if layers.is_empty() {
         return Err(U::Layer);
     }
     for item in &source.items {
         let Role::Editable { default, .. } = &item.role else { continue };
         let target = controls.get(&item.id).ok_or(U::Binding)?;
-        let layer = layers.iter().find(|l| l.id == target.layer).ok_or(U::Binding)?;
+        let layer = layers.iter().find(|l| l.id == target.layer && l.composition == target.composition).ok_or(U::Binding)?;
+        if matches!(default, Value::Slider { .. })
+            && match target.channel {
+                Channel::Rotation => layer.rotations.is_empty(),
+                Channel::LayerOpacity => layer.opacities.is_empty(),
+                _ => false,
+            }
+        {
+            continue;
+        }
         let Content::Text { shadow, .. } = &layer.content else { return Err(U::Binding) };
         match (target.channel, default) {
             (Channel::Text, Value::Text(_)) => {}

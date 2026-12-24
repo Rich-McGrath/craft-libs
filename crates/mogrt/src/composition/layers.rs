@@ -58,7 +58,11 @@ fn rectangle(layer: &craft_aep::Layer<'_, '_>) -> Option<Content> {
     Some(Content::Rectangle { size: size.value, fill, stroke, width })
 }
 
-fn linear_scale(p: Property<'_, '_>) -> Option<Vec<(i32, f64)>> {
+fn linear_keys<T>(layer: craft_aep::Layer<'_, '_>, source: ValueSource, name: &str, convert: impl Fn(&[f64]) -> Option<T>) -> Option<Vec<(i32, T)>> {
+    if source != ValueSource::Keyframed {
+        return Some(vec![]);
+    }
+    let PropNode::Property(p) = layer.properties()?.find(&["ADBE Transform Group", name])? else { return None };
     let list = p.keys()?;
     if list.len() > 512 || list.is_empty() {
         return None;
@@ -68,16 +72,14 @@ fn linear_scale(p: Property<'_, '_>) -> Option<Vec<(i32, f64)>> {
     for k in list.keyframes() {
         let t = k.time_units()?;
         let values = k.value()?;
-        let v = *values.first()?;
         if t <= last
-            || !(0.0..=10.).contains(&v)
-            || v != *values.get(1)?
+            || values.iter().any(|v| !v.is_finite() || v.abs() > 100_000.)
             || k.interpolation_in()? != Interpolation::Linear
             || k.interpolation_out()? != Interpolation::Linear
         {
             return None;
         }
-        out.push((t, v * 100.));
+        out.push((t, convert(&values)?));
         last = t;
     }
     (out.len() == list.len()).then_some(out)
@@ -108,9 +110,7 @@ pub(super) fn convert(project: &Project<'_, '_>, layer: craft_aep::Layer<'_, '_>
     let scale = tr.scale_percent.value[0];
     let rotation = tr.rotation_degrees.value;
     let opacity = tr.opacity_percent.value;
-    if [tr.position.source, tr.rotation_degrees.source, tr.opacity_percent.source]
-        .iter()
-        .any(|s| !matches!(s, ValueSource::Stored | ValueSource::Default))
+    if [tr.position.source, tr.rotation_degrees.source, tr.opacity_percent.source].contains(&ValueSource::Unreadable)
         || tr.scale_percent.source == ValueSource::Unreadable
         || tr.anchor_fraction.source != ValueSource::Default
         || ![x, y, rotation].iter().all(|v| v.abs() <= 100_000.)
@@ -130,28 +130,37 @@ pub(super) fn convert(project: &Project<'_, '_>, layer: craft_aep::Layer<'_, '_>
             animated += usize::from(p.is_animated());
         }
     }
-    let keys = if tr.scale_percent.source == ValueSource::Keyframed {
-        let PropNode::Property(p) = layer.properties()?.find(&["ADBE Transform Group", "ADBE Scale"])? else { return None };
-        linear_scale(p)?
-    } else {
-        vec![]
-    };
-    if animated != usize::from(!keys.is_empty()) {
+    let keys = linear_keys(layer, tr.scale_percent.source, "ADBE Scale", |v| {
+        let x = *v.first()?;
+        ((0.0..=10.).contains(&x) && x == *v.get(1)?).then_some(x * 100.)
+    })?;
+    let positions = linear_keys(layer, tr.position.source, "ADBE Position", |v| Some([*v.first()?, *v.get(1)?]))?;
+    let rotations = linear_keys(layer, tr.rotation_degrees.source, "ADBE Rotate Z", |v| v.first().copied())?;
+    let opacities =
+        linear_keys(layer, tr.opacity_percent.source, "ADBE Opacity", |v| v.first().filter(|x| (0.0..=1.).contains(*x)).map(|x| x * 100.))?;
+    if animated != [keys.len(), positions.len(), rotations.len(), opacities.len()].iter().filter(|n| **n > 0).count() {
         return None;
     }
     let fx = layer.effects();
+    let mut alignment = 1;
     let content = match h.layer_type {
         LayerType::Text => {
             let d = layer.text_document()?;
             if d.style_runs.len() != 1
                 || d.text_box.is_some()
                 || d.paragraphs.is_empty()
-                || d.paragraphs.iter().any(|p| p.justification != Justification::Center)
+                || d.paragraphs.iter().any(|p| p.justification != d.paragraphs[0].justification)
                 || !(1.0..=2048.).contains(&d.font_size)
                 || d.text.len() > 65536
             {
                 return None;
             }
+            alignment = match d.paragraphs.first()?.justification {
+                Justification::Left => 0,
+                Justification::Center => 1,
+                Justification::Right => 2,
+                _ => return None,
+            };
             let shadow = match fx.as_slice() {
                 [] => None,
                 [e] if h.is_effects_enabled() => Some(shadow(project, e)?),
@@ -162,5 +171,5 @@ pub(super) fn convert(project: &Project<'_, '_>, layer: craft_aep::Layer<'_, '_>
         LayerType::Shape if fx.is_empty() => rectangle(&layer)?,
         _ => return None,
     };
-    Some(Layer { id: h.id, position: [x, y], opacity, rotation, scale, keys, content })
+    Some(Layer { composition: 0, alignment, positions, rotations, opacities, id: h.id, position: [x, y], opacity, rotation, scale, keys, content })
 }

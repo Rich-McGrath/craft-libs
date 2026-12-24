@@ -110,6 +110,9 @@ pub enum Value {
 pub struct TextStyle {
     pub face: Option<String>,
     pub size_px: Option<f64>,
+    pub edit_face: bool,
+    pub edit_size: bool,
+    pub edit_faux: bool,
 }
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
@@ -121,6 +124,7 @@ pub struct Issue {
 #[non_exhaustive]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum IssueCode {
+    LegacyVersion,
     UnknownAuthor,
     UnknownVersion,
     UnknownField,

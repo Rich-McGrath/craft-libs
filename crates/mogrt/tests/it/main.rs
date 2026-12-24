@@ -209,3 +209,16 @@ fn composition_targets_do_not_depend_on_labels_or_original_ids() {
         assert_eq!(decode(&r).unwrap().controls[&new].channel, Channel::Text);
     }
 }
+
+#[test]
+fn older_versions_still_require_valid_bindings() {
+    let Some(seed) = fixture("03-font-test.mogrt") else { return };
+    for version in ["1.0", "1.5.1", "2.2", "1.invalid", "2.4"] {
+        let mut json: serde_json::Value = serde_json::from_slice(&definition(&seed)).unwrap();
+        json["apiVersion"] = version.into();
+        let r = read(repack(&serde_json::to_vec(&json).unwrap()), &Options::default()).unwrap();
+        let issue = if matches!(version, "2.4" | "1.invalid") { IssueCode::UnknownVersion } else { IssueCode::LegacyVersion };
+        assert!(r.issues.iter().any(|i| i.code == issue));
+        assert!(craft_mogrt::composition::decode(&r).is_err());
+    }
+}

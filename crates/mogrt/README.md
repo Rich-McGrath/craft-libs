@@ -64,8 +64,14 @@ Its scale keys use source units and fractional scale. Source notes and
 the separate import survey confirm these defaults and timing.
 
 The conversion is opt-in and bounded to 16 MiB of project input, 100000
-chunks, depth 48, 512 controls, one composition and 32 full-duration
-layers, with up to 512 linear scale keys per layer. Only one layer per
+chunks, depth 48, 512 controls, 128 compositions, eight nested levels
+and 64 visible layers. Each supported transform accepts up to 512 linear keys.
+Same-clock full-length precompositions support translation and uniform scale.
+Reject repeated references, cycles and ambiguous roots. Scope the panel to the
+root item and prefer CIF3, then CIF2, then CIFO, with no retry after a malformed
+panel. A legacy version flag allows compatible 1.x and 2.0–2.2 layouts through
+the structural checks. Older versions and multi-composition inputs are exercised
+using variations on the approved corpus. Only one layer per
 composition is covered by original exports. Reject ambiguous or missing
 targets and unsupported layers. Do not evaluate expressions, invoke effects
 externally, open linked files or register fonts. Unknown styling and layout
