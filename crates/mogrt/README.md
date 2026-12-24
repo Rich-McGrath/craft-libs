@@ -30,9 +30,34 @@ TOMLs. The reader uses only these samples as format evidence.
 - T2 wraps a gzip project in project.prgraphic. A hidden native layer name
   and an editable text string are the only panel entries. Consumers need
   the project reader for the actual shape and text geometry.
-- T3 establishes a font reference. Embedded fonts remain untested.
+- T3 establishes a font reference. It contains no embedded font binary.
 - T4 contains a comment with the same client type as T2's hidden label.
   Its panel has no editable values. The animation is in the project.
+
+## Plain font resources
+
+The generic ZIP reader also recognizes standalone TTF and OTF resources
+inside the package or its existing project wrapper. The precise packaging of
+embedded fonts in actual Adobe exports remains unverified. The tests construct
+their own ZIPs in memory with the existing
+Inter Regular OFL-1.1 fixture from crates/ui-contract/fonts/inter. Its source
+and subsetting history are in the repository's ATTRIBUTION.md. No additional
+font file, proprietary export or third-party template is distributed.
+
+Template.fonts retains every declared name. Template.embedded_fonts exposes
+the bytes and internal names of checked, single-face candidates separately.
+Only exact PostScript name matches satisfy a declaration. Do not use a file
+name as a font identity. Keep matches scoped to the referring project. Treat
+the bytes as untrusted inputs to any subsequent renderer. Embedding flags
+alone cannot establish redistribution rights.
+
+Both ZIP layers share the default limits of eight candidate files and 16 MiB
+of expanded font payloads, with at most 8 MiB each. Structural checks use
+craft-font-store. The OpenType OS/2 fsType policy accepts only 0 and 8 for
+editable documents. Missing flags, unsupported formats, wrapped or damaged
+data produce UnsupportedFont. Repeated internal PostScript names invalidate
+all candidates for that name and produce AmbiguousFont. No font is registered,
+decrypted, deobfuscated, rewritten or looked up on the local system.
 
 ## Limits and tests
 

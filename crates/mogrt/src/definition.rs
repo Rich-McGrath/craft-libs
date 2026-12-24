@@ -15,14 +15,9 @@ pub(super) fn strings(v: &Json) -> Option<Vec<String>> {
     v.as_array()?.iter().map(|v| required(v).ok().map(str::to_owned)).collect()
 }
 
-fn dependencies(v: &Json, ctx: &mut Context, field: &'static str, code: IssueCode) -> Vec<String> {
+fn dependencies(v: &Json, ctx: &mut Context, field: &'static str) -> Vec<String> {
     match strings(v) {
-        Some(list) => {
-            if !list.is_empty() {
-                ctx.issue(code, None, field);
-            }
-            list
-        }
+        Some(list) => list,
         None => {
             ctx.issue(IssueCode::MissingMetadata, None, field);
             Vec::new()
@@ -145,8 +140,14 @@ pub(super) fn decode(root: &Json, package: Arc<[u8]>, mut parts: Parts, requeste
     .to_owned();
     let duration = ratio(&source["duration"], ("value", "scale"), "duration", ctx)?;
     let frame = frame(source, ctx)?;
-    let fonts = dependencies(&root["usedFontsLocalized"][key], ctx, "usedFontsLocalized", IssueCode::ExternalFont);
-    let effects = dependencies(&root["usedEffects"], ctx, "usedEffects", IssueCode::EffectDependency);
+    let fonts = dependencies(&root["usedFontsLocalized"][key], ctx, "usedFontsLocalized");
+    if fonts.iter().any(|name| !parts.fonts.accepted.iter().any(|face| face.postscript_name == *name)) {
+        ctx.issue(IssueCode::ExternalFont, None, "usedFontsLocalized");
+    }
+    let effects = dependencies(&root["usedEffects"], ctx, "usedEffects");
+    if !effects.is_empty() {
+        ctx.issue(IssueCode::EffectDependency, None, "usedEffects");
+    }
     let hint = required(&source["name"]).ok().map(str::to_owned);
     let project = parts.project(&kind, hint, ctx);
     let items = controls::items(&root["clientControls"], &source["capsuleparams"]["capParams"], &kind, key, ctx)?;
@@ -161,6 +162,7 @@ pub(super) fn decode(root: &Json, package: Arc<[u8]>, mut parts: Parts, requeste
         frame,
         items,
         fonts,
+        embedded_fonts: parts.fonts.accepted,
         effects,
         thumbnail_png: parts.png,
         preview_mp4: parts.mp4,

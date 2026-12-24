@@ -13,6 +13,9 @@ pub struct Limits {
     pub expanded_bytes: u64,
     pub member_bytes: u64,
     pub definition_bytes: u64,
+    /// Aggregate expanded bytes of font candidates across both ZIP layers.
+    pub font_bytes: u64,
+    pub font_entries: u32,
     pub entries: u32,
     /// Flat source order. Filter on both visibility and role for editable properties.
     pub items: u32,
@@ -43,11 +46,24 @@ pub struct Template {
     pub frame: Option<Frame>,
     /// Flat source order. Filter on both visibility and role for editable properties.
     pub items: Vec<Item>,
+    /// Declared names, including those satisfied by embedded faces.
     pub fonts: Vec<String>,
+    /// Project-local candidates only. Match referenced PostScript names exactly.
+    pub embedded_fonts: Vec<EmbeddedFont>,
     pub effects: Vec<String>,
     pub thumbnail_png: Option<Arc<[u8]>>,
     pub preview_mp4: Option<Arc<[u8]>>,
     pub project: Option<Project>,
+}
+/// Plain standalone OpenType data. The reader checks structural integrity and
+/// embedding flags. It cannot establish ownership or permission to redistribute.
+#[non_exhaustive]
+#[derive(Clone, PartialEq)]
+pub struct EmbeddedFont {
+    pub bytes: Arc<[u8]>,
+    pub postscript_name: String,
+    pub family: String,
+    pub fs_type: u16,
 }
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
@@ -147,6 +163,8 @@ pub enum IssueCode {
     AmbiguousProject,
     UnsupportedPayload,
     ExternalFont,
+    UnsupportedFont,
+    AmbiguousFont,
     EffectDependency,
 }
 #[non_exhaustive]
@@ -177,6 +195,8 @@ impl Default for Limits {
             expanded_bytes: 128 << 20,
             member_bytes: 64 << 20,
             definition_bytes: 2 << 20,
+            font_bytes: 16 << 20,
+            font_entries: 8,
             entries: 512,
             items: 4096,
             diagnostics: 128,
@@ -192,6 +212,8 @@ impl Limits {
             expanded_bytes: self.expanded_bytes.min(other.expanded_bytes),
             member_bytes: self.member_bytes.min(other.member_bytes),
             definition_bytes: self.definition_bytes.min(other.definition_bytes),
+            font_bytes: self.font_bytes.min(other.font_bytes),
+            font_entries: self.font_entries.min(other.font_entries),
             entries: self.entries.min(other.entries),
             items: self.items.min(other.items),
             diagnostics: self.diagnostics.min(other.diagnostics),

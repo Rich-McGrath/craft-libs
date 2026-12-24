@@ -10,6 +10,7 @@ mod archive;
 pub mod composition;
 mod controls;
 mod definition;
+mod fonts;
 mod json;
 mod model;
 

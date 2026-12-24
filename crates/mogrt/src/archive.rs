@@ -3,12 +3,14 @@ use std::sync::Arc;
 
 use craft_zip::{Archive, preflight};
 
+use crate::fonts::{Faces, candidate};
 use crate::{Context, IssueCode, Kind, Limits, Project, ReadError};
 
 pub(super) struct Parts {
     pub definition: Vec<u8>,
     pub png: Option<Arc<[u8]>>,
     pub mp4: Option<Arc<[u8]>>,
+    pub fonts: Faces,
     candidates: Vec<Project>,
     wrappers: usize,
     invalid_candidate: bool,
@@ -44,6 +46,14 @@ fn zip_error(error: craft_zip::Error) -> ReadError {
 struct Budget {
     entries: u64,
     bytes: u64,
+    font_entries: u32,
+    font_bytes: u64,
+}
+
+impl Budget {
+    fn new(limits: &Limits) -> Self {
+        Self { entries: limits.entries.into(), bytes: limits.expanded_bytes, font_entries: limits.font_entries, font_bytes: limits.font_bytes }
+    }
 }
 
 fn open<'a>(bytes: &'a [u8], budget: &mut Budget) -> Result<Archive<'a>, ReadError> {
@@ -82,9 +92,20 @@ fn members(bytes: &[u8], budget: &mut Budget, limits: &Limits) -> Result<Vec<(St
         if !names.insert(path.to_lowercase()) {
             return Err(ReadError::DuplicateMember);
         }
-        let cap = if name == "definition.json" { limits.definition_bytes.min(limits.member_bytes) } else { limits.member_bytes };
+        let is_font = candidate(&name);
+        let cap = if is_font {
+            budget.font_entries = budget.font_entries.checked_sub(1).ok_or(ReadError::LimitExceeded)?;
+            limits.member_bytes.min(budget.font_bytes).min(8 << 20)
+        } else if name == "definition.json" {
+            limits.definition_bytes.min(limits.member_bytes)
+        } else {
+            limits.member_bytes
+        };
         let data = zip.read_index(i, cap).map_err(zip_error)?.ok_or(ReadError::UnsafeMember)?;
         budget.bytes = budget.bytes.checked_sub(data.len() as u64).ok_or(ReadError::LimitExceeded)?;
+        if is_font {
+            budget.font_bytes = budget.font_bytes.checked_sub(data.len() as u64).ok_or(ReadError::LimitExceeded)?;
+        }
         if zip.entry_sizes(i).map_err(zip_error)?.map(|(size, _)| size) != Some(data.len() as u64) {
             return Err(ReadError::IntegrityFailure);
         }
@@ -103,8 +124,16 @@ pub(super) fn inspect(bytes: &[u8], ctx: &mut Context) -> Result<Parts, ReadErro
     if bytes.len() as u64 > ctx.limits.input_bytes {
         return Err(ReadError::LimitExceeded);
     }
-    let mut budget = Budget { entries: u64::from(ctx.limits.entries), bytes: ctx.limits.expanded_bytes };
-    let mut parts = Parts { definition: Vec::new(), png: None, mp4: None, candidates: Vec::new(), wrappers: 0, invalid_candidate: false };
+    let mut budget = Budget::new(&ctx.limits);
+    let mut parts = Parts {
+        definition: Vec::new(),
+        png: None,
+        mp4: None,
+        fonts: Faces::default(),
+        candidates: Vec::new(),
+        wrappers: 0,
+        invalid_candidate: false,
+    };
     let mut definition = None;
     for (name, data) in members(bytes, &mut budget, &ctx.limits)? {
         match name.as_str() {
@@ -118,6 +147,7 @@ pub(super) fn inspect(bytes: &[u8], ctx: &mut Context) -> Result<Parts, ReadErro
                     collect(&mut parts, name == "project.aegraphic", &inner, payload, ctx);
                 }
             }
+            _ if candidate(&name) => parts.fonts.collect(&name, data, "package", ctx),
             _ => ctx.issue(IssueCode::UnknownMember, None, "package"),
         }
     }
@@ -142,6 +172,8 @@ fn collect(parts: &mut Parts, ae: bool, name: &str, bytes: Vec<u8>, ctx: &mut Co
     } else if lower.ends_with(".aep") || lower.ends_with(".prproj") {
         parts.invalid_candidate = true;
         ctx.issue(IssueCode::UnsupportedPayload, None, "project");
+    } else if candidate(name) {
+        parts.fonts.collect(name, bytes, "project", ctx);
     } else if !(ae && lower.ends_with("report.txt")) {
         ctx.issue(IssueCode::UnknownMember, None, "project");
     }
@@ -157,7 +189,7 @@ pub fn ae_collection(t: &crate::Template) -> Result<Vec<(String, Vec<u8>)>, Read
     if t.package.len() as u64 > limits.input_bytes {
         return Err(ReadError::LimitExceeded);
     }
-    let mut budget = Budget { entries: limits.entries.into(), bytes: limits.expanded_bytes };
+    let mut budget = Budget::new(&limits);
     for (name, bytes) in members(&t.package, &mut budget, &limits)? {
         if name == "project.aegraphic" {
             return members(&bytes, &mut budget, &limits);

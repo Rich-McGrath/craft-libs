@@ -12,10 +12,15 @@ workspace = true
 
 [dependencies]
 craft-aep.workspace = true
+craft-font-store.workspace = true
 craft-zip.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+skrifa.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 craft-testkit = { workspace = true, features = ["corpus"] }
+
+[package.metadata.craft]
+reads = ["crates/ui-contract/fonts/inter/Inter-Regular.ttf"]
