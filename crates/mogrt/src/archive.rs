@@ -146,3 +146,22 @@ fn collect(parts: &mut Parts, ae: bool, name: &str, bytes: Vec<u8>, ctx: &mut Co
         ctx.issue(IssueCode::UnknownMember, None, "project");
     }
 }
+
+/// Return bounded, verified members of the embedded AE collection. Paths
+/// are labels only. Callers must separately constrain any output paths.
+pub fn ae_collection(t: &crate::Template) -> Result<Vec<(String, Vec<u8>)>, ReadError> {
+    if !matches!(t.project, Some(Project::Aep { .. })) {
+        return Err(ReadError::InvalidDefinition);
+    }
+    let limits = Limits::default();
+    if t.package.len() as u64 > limits.input_bytes {
+        return Err(ReadError::LimitExceeded);
+    }
+    let mut budget = Budget { entries: limits.entries.into(), bytes: limits.expanded_bytes };
+    for (name, bytes) in members(&t.package, &mut budget, &limits)? {
+        if name == "project.aegraphic" {
+            return members(&bytes, &mut budget, &limits);
+        }
+    }
+    Err(ReadError::InvalidDefinition)
+}

@@ -13,6 +13,7 @@ mod definition;
 mod json;
 mod model;
 
+pub use archive::ae_collection;
 pub use model::*;
 use std::sync::Arc;
 

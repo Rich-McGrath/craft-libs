@@ -134,6 +134,10 @@ fn typed(control: &Json, tag: i64, cap_type: Option<i64>) -> Option<Value> {
             }
             Some(Value::Rgba(rgba))
         }
+        _ if v.as_array().is_some_and(|a| a.len() == 2) => {
+            let pair = [v[0].as_f64()?, v[1].as_f64()?];
+            pair.iter().all(|x| x.abs() <= 100000.).then_some(Value::Pair(pair))
+        }
         _ => None,
     }
 }

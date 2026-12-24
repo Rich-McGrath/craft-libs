@@ -100,9 +100,15 @@ pub enum Role {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
+    /// Two numeric components. Requires host confirmation before binding.
+    Pair([f64; 2]),
     Text(String),
     Rgba([f64; 4]),
-    Slider { value: f64, min: Option<f64>, max: Option<f64> },
+    Slider {
+        value: f64,
+        min: Option<f64>,
+        max: Option<f64>,
+    },
     Checkbox(bool),
 }
 #[non_exhaustive]
