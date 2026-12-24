@@ -20,4 +20,4 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-craft-testkit = { workspace = true }
+craft-testkit = { workspace = true, features = ["corpus"] }

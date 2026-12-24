@@ -386,9 +386,10 @@ fn limited_report(report: &mut Report, level: Level, message: String) {
 /// Charge a visit of `node` to the work budget: its node count plus one unit per 64 bytes. Running
 /// out is an error, so repeated references cannot multiply the work without bound.
 fn spend(work_left: &mut usize, node: Node<'_, '_>) -> Result<()> {
-    *work_left = work_left
-        .checked_sub(node.descendants().len().saturating_add(node.range().len() / 64))
-        .ok_or_else(|| error("object graph traversal exceeds import work limit"))?;
+    *work_left = work_left.checked_sub(node.descendants().len().saturating_add(node.range().len() / 64)).ok_or_else(|| {
+        *work_left = 0;
+        error("object graph traversal exceeds import work limit")
+    })?;
     Ok(())
 }
 
@@ -596,7 +597,7 @@ fn caption_text(encoded: &str) -> Option<String> {
         return None;
     }
     let bytes = base64::engine::general_purpose::STANDARD.decode(encoded.chars().filter(|c| !c.is_whitespace()).collect::<String>()).ok()?;
-    utf16_json_text(&bytes).or_else(|| prefixed_utf8_text(&bytes))
+    utf16_json_text(&bytes).or_else(|| graphic::run(&bytes)).or_else(|| prefixed_utf8_text(&bytes))
 }
 
 /// Source Text that some saves store as a little-endian u64 byte count followed by UTF-16LE
@@ -661,6 +662,16 @@ pub fn read_input(mut reader: impl Read) -> Result<Vec<u8>> {
 
 /// Decode bounded gzip/plain XML without any filesystem or network access.
 pub fn read(bytes: &[u8], base_dir: Option<&str>, report: &mut Report) -> Result<Document> {
+    read_inner(bytes, base_dir, report, None)
+}
+
+/// Additional clip data for the timeline mapper, without changing the public raw document.
+pub(crate) fn read_inner(
+    bytes: &[u8],
+    base_dir: Option<&str>,
+    report: &mut Report,
+    graphics: Option<&mut BTreeMap<String, graphic::Graphic>>,
+) -> Result<Document> {
     let (limit, message) = input_limit(bytes);
     if bytes.len() > limit {
         return Err(error(message));
@@ -689,6 +700,7 @@ pub fn read(bytes: &[u8], base_dir: Option<&str>, report: &mut Report) -> Result
     // Scale with real document structure, not repeated references. Every visit still spends
     // subtree nodes and bytes, so a small document cannot request unbounded repeated decoding.
     let mut work_left = doc.descendants().len().saturating_mul(64).max(5_000_000);
+    let graphic_work = work_left;
     let links = link_groups(root, &mut work_left)?;
     let mut reader = Reader {
         objects: &objects,
@@ -702,6 +714,9 @@ pub fn read(bytes: &[u8], base_dir: Option<&str>, report: &mut Report) -> Result
         unsupported_effects: BTreeMap::new(),
         color_components: std::collections::HashSet::new(),
         decoded: DecodedText::default(),
+        graphics,
+        graphic_budget: MAX_RETAINED_TEXT,
+        graphic_work,
     };
     let mut sequences = Vec::new();
     for n in root.children().filter(|n| n.has_tag_name("Sequence")) {
@@ -970,6 +985,9 @@ struct Reader<'a, 'i, 'r> {
     /// The Lumetri components kept timeline clips reached, so the rest can be reported.
     color_components: std::collections::HashSet<roxmltree::NodeId>,
     decoded: DecodedText<'a, 'i>,
+    graphics: Option<&'r mut BTreeMap<String, graphic::Graphic>>,
+    graphic_budget: usize,
+    graphic_work: usize,
 }
 
 /// Text payloads (caption blocks, static Source Text) decoded once per payload: any number of
@@ -1216,6 +1234,30 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         let disabled =
             child(item, "ClipTrackItem").and_then(|c| child_text(c, "IsMuted")).is_some_and(|s| s.eq_ignore_ascii_case("true") || s == "1");
         let source = self.source(sub, clip, kind, &label, &mut parts, unsupported.is_some())?;
+        if kind == "video"
+            && parts.graphic
+            && unsupported.is_none()
+            && source.adjustment_layer.is_none()
+            && let Some(id) = item.attribute("ObjectID").filter(|s| !s.is_empty() && s.len() <= 1024)
+            && let Some(graphics) = self.graphics.as_deref_mut()
+            && self.graphic_budget > 0
+            && self.graphic_work > 0
+        {
+            // Retain only supported, static component chains. Bound all retained copies
+            // including repeated references. A failed optional decode leaves plain text intact.
+            match graphic::instance(item, self.objects, end - start, &mut self.graphic_work) {
+                Ok(g) => {
+                    if let Some(rest) = self.graphic_budget.checked_sub(g.retained_bytes()) {
+                        self.graphic_budget = rest;
+                        graphics.insert(id.into(), g);
+                    } else {
+                        self.graphic_budget = 0;
+                        warning(self.report, "graphic instance size limit reached; remaining layers omitted");
+                    }
+                }
+                Err(_) => warning(self.report, "unsupported graphic components; only recoverable static text retained"),
+            }
+        }
         Ok(Some(Item {
             object_id: item.attribute("ObjectID").unwrap_or("").into(),
             link: item.attribute("ObjectID").and_then(|id| self.links.get(id)).map(|id| (*id).to_string()),
@@ -1273,7 +1315,7 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         let is_text = matches!(match_name, Some("AE.ADBE Text" | "ADBE Text"));
         let is_shape = matches!(match_name, Some("AE.ADBE Shape" | "ADBE Shape"));
         parts.graphic |= is_text || is_shape;
-        if is_shape {
+        if is_shape && self.graphics.is_none() {
             warning(self.report, format!("{label}: native shape retained as a graphic canvas; opaque path/appearance data is not rendered"));
         }
         if is_text {

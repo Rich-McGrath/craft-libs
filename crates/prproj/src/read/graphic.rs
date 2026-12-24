@@ -19,8 +19,25 @@ pub struct Graphic {
     pub layers: Vec<GraphicLayer>,
 }
 
+impl Graphic {
+    /// Bound layer count, dynamic strings and repeated uses together, independently
+    /// of the size of a compressed file or a shared XML object.
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.layers
+            .iter()
+            .map(|l| {
+                let content = match &l.content {
+                    GraphicContent::Text { text, face } => text.len() + face.len(),
+                    GraphicContent::Rectangle { .. } => 0,
+                };
+                std::mem::size_of::<GraphicLayer>() + l.label.len() + content
+            })
+            .sum()
+    }
+}
+
 /// The transform subset confirmed on static graphic layers.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 #[non_exhaustive]
 pub struct GraphicLayer {
     /// Optional instance label, independent of the actual text.
@@ -36,7 +53,7 @@ pub struct GraphicLayer {
 /// Static values verified in a native graphic. Additional styling (including
 /// text size, text colour, strokes and shadows) is not reconstructed. Consumers
 /// should report that limitation, even on a successful read.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 #[non_exhaustive]
 pub enum GraphicContent {
     /// Single text run with its referenced font.
@@ -115,11 +132,29 @@ pub fn read_graphic(bytes: &[u8]) -> Result<Graphic> {
     if duration <= Tick::ZERO || !matches!(child_text(timing, "Start").as_deref(), None | Some("0")) {
         return Err(unsupported());
     }
+    let mut budget = usize::MAX;
+    layers(clip, &objects, [w, h], duration, &mut budget)
+}
+
+// T2's native project uses the same component chain on a timeline video clip.
+// Resolve each placement independently. Never treat component IDs as MOGRT control IDs.
+pub(super) fn instance<'a, 'i>(item: Node<'a, 'i>, objects: &Objects<'a, 'i>, duration: Tick, work: &mut usize) -> Result<Graphic> {
+    if !item.has_tag_name("VideoClipTrackItem") || child_text(item, "PixelAspectRatio").as_deref() != Some("1,1") {
+        return Err(unsupported());
+    }
+    let (w, h) = frame_rect_size(&child_text(item, "FrameRect").ok_or_else(unsupported)?)?;
+    frame_size(w, h)?;
+    let clip = child(item, "ClipTrackItem").ok_or_else(unsupported)?;
+    layers(clip, objects, [w, h], duration, work)
+}
+
+fn layers<'a, 'i>(clip: Node<'a, 'i>, objects: &Objects<'a, 'i>, [w, h]: [u32; 2], duration: Tick, work: &mut usize) -> Result<Graphic> {
     let chain = referred(child(clip, "ComponentOwner").and_then(|n| child(n, "Components")), &objects.ids, "ObjectRef")
         .filter(|n| n.has_tag_name("VideoComponentChain"))
         .and_then(|n| child(n, "ComponentChain"))
         .and_then(|n| child(n, "Components"))
         .ok_or_else(unsupported)?;
+    super::spend(work, chain)?;
     let mut layers = Vec::new();
     // No object may be revisited: repeated references must not amplify decoded payload sizes.
     let mut used = std::collections::HashSet::new();
@@ -130,10 +165,12 @@ pub fn read_graphic(bytes: &[u8]) -> Result<Graphic> {
         let filter = referred(Some(ptr), &objects.ids, "ObjectRef")
             .filter(|n| n.has_tag_name("VideoFilterComponent") && used.insert(n.id()))
             .ok_or_else(unsupported)?;
+        super::spend(work, filter)?;
         let component = child(filter, "Component").ok_or_else(unsupported)?;
         let mut params = BTreeMap::new();
         for p in child(component, "Params").ok_or_else(unsupported)?.children().filter(Node::is_element) {
             let param = referred(Some(p), &objects.ids, "ObjectRef").filter(|n| used.insert(n.id())).ok_or_else(unsupported)?;
+            super::spend(work, param)?;
             let id = child_text(param, "ParameterID").and_then(|s| s.parse::<u8>().ok()).ok_or_else(unsupported)?;
             if !p.has_tag_name("Param")
                 || !matches!(child_text(param, "IsTimeVarying").as_deref(), None | Some("false" | "0"))
@@ -151,6 +188,14 @@ pub fn read_graphic(bytes: &[u8]) -> Result<Graphic> {
         return Err(unsupported());
     }
     Ok(Graphic { canvas: [w, h], duration, layers })
+}
+
+/// In T2 the final printable string can be a font name. Prefer the text run
+/// over the generic caption envelope scan, even when a title has no letters.
+pub(super) fn run(bytes: &[u8]) -> Option<String> {
+    let record = Record(bytes);
+    let first = record.single(record.root()?, 0)?;
+    record.string(record.target(record.field(first, 0, 4)?)?)
 }
 
 fn payload(n: Node<'_, '_>) -> Option<Vec<u8>> {
@@ -273,8 +318,7 @@ impl Record<'_> {
     }
     fn text(&self) -> Option<GraphicContent> {
         let root = self.root()?;
-        let run = self.single(root, 0)?;
-        let text = self.string(self.target(self.field(run, 0, 4)?)?)?;
+        let text = run(self.0)?;
         let face = self.string(self.single(root, 1)?)?;
         Some(GraphicContent::Text { text, face })
     }

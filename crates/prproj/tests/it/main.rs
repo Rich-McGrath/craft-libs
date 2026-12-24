@@ -1,6 +1,6 @@
 //! craft-prproj integration tests: `import` through the public API.
 //!
-//! Fixtures are original synthetic documents written for these tests, not project data.
+//! The optional T2 check uses a private pinned export. Other fixtures are synthetic.
 
 mod hostile;
 mod mapping;

@@ -579,3 +579,39 @@ fn filing_many_items_into_many_bins_is_linear() {
     });
     assert!(in_their_bins && imported.project.root.children.len() == 100_000);
 }
+
+/// T2's own compressed inner project. Original blank graphic made under
+/// contributor direction in a separate observer session on 2026-12-23.
+/// Local only, no redistribution licence. No Adobe-installed content.
+#[test]
+fn static_graphic_values_belong_to_the_placed_clip_and_the_text_survives_unsupported_geometry() {
+    use std::io::Read as _;
+    let Some(root) = craft_testkit::corpus::pinned(
+        Some("CRAFT_PRPROJ_T2"),
+        "52e148bd1ff75f4040a2366f361648a14f4cf3c1b73da1235ed80404ac13a5aa\t02-native-graphic.prproj",
+    ) else {
+        return;
+    };
+    let input = std::fs::read(root.join("02-native-graphic.prproj")).unwrap();
+    let inspect = |bytes: &[u8]| {
+        let mut report = Report::default();
+        let imported = import(bytes, &options(&TestCatalog), &mut report).unwrap();
+        let seq = timeline(&imported, "Proxy Sequence");
+        let item = &seq.video_tracks[0].items[0];
+        (ext(&item.ext), report)
+    };
+    let (data, _) = inspect(&input);
+    let layers = &data["graphic"]["layers"];
+    assert_eq!(data["text"], "Field Notes  /  02");
+    assert_eq!(data["objectID"], "56");
+    assert_eq!(layers[0]["content"]["Rectangle"]["rgb"], serde_json::json!([0, 191, 200]));
+    assert_eq!(layers[0]["scale"], 25.);
+    assert_eq!(layers[1]["content"]["Text"]["text"], data["text"]);
+    assert_eq!(layers[1]["content"]["Text"]["face"], "MyriadPro-Regular");
+    let mut xml = String::new();
+    flate2::read::GzDecoder::new(input.as_slice()).read_to_string(&mut xml).unwrap();
+    let (lost, report) = inspect(xml.replace("AE.ADBE Shape", "unrecognized").as_bytes());
+    assert!(lost.get("graphic").is_none());
+    assert_eq!(lost["text"], data["text"]);
+    assert!(report.mentions("static text"));
+}

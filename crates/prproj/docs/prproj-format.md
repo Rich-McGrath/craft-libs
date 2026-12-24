@@ -314,3 +314,20 @@ The ordinary timeline reader and its warnings are unchanged.
   100,000 nodes, per-parameter encoded data at 1 MiB and layers at 64.
   Repeated component or parameter references, ambiguous tracks and unsupported
   transforms or layer kinds fail the whole conversion. No media is loaded.
+
+### Static layers on timeline placements
+
+Byte imports also check eligible graphic placements against the T2 subset.
+For each supported clip, the shared timeline's `Graphic` placeholder carries
+`ext.prproj.objectID` (the local track item), `graphic.canvas` and front-first
+`graphic.layers` alongside any recovered `text`. These are static layer values,
+including text, referenced face, rectangle dimensions, fill and transform.
+Budget exhaustion or unsupported geometry can leave just the text.
+The lower-level `read` and `import_document` path keeps the text only.
+
+Evidence comes from the original T2 export's nested project. It has no
+demonstrated link to a separate installed package. Matching template revisions
+and decoding edited After Effects controls still require a paired fixture.
+For the private regression, set `CRAFT_PRPROJ_T2` to the directory containing
+the original compressed `02-native-graphic.prproj` and `CRAFT_PRPROJ_T2_REQUIRED=1`
+before running `cargo test -p craft-prproj`. The test verifies the file digest.

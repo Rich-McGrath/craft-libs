@@ -9,7 +9,7 @@
 //!
 //! Ported from FilmCraft's Premiere import (storytold/filmcraft#4504, building on #2312).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use craft_timeline::build::{Builder, Imported, MediaSpec, gain_to_db, kind_from_ext, set_param, settings_for, transition_effect};
 use craft_timeline::fx;
@@ -22,7 +22,7 @@ use craft_timeline::path::file_name;
 use craft_timeline::report::Report;
 use craft_timeline::time::{FrameRate, Tick, TimeRange};
 
-use crate::read::{Document, Item, Marker, MarkerKind, Param, ProjectEntry, Sequence, SourceTransition, SyntheticMedia, Value, level_db, read};
+use crate::read::{Document, Item, Marker, MarkerKind, Param, ProjectEntry, Sequence, SourceTransition, SyntheticMedia, Value, level_db};
 use crate::{Error, Result};
 
 /// The key under which `ext` fields hold what the shared model has no place for.
@@ -33,7 +33,7 @@ const DEFAULT_NAME: &str = "Premiere project";
 const ADJUSTMENT_LAYER: &str = "Adjustment Layer";
 const GRAPHIC: &str = "Graphic";
 
-/// [`read`] a project and map it onto a shared interchange project.
+/// [`crate::read`] a project and map it onto a shared interchange project.
 ///
 /// `opts.base_dir` is the project's folder (relative media paths resolve against it),
 /// `opts.name` the project's name (else its first top-level sequence's), and `opts.catalog` the
@@ -44,18 +44,25 @@ pub fn import(bytes: &[u8], opts: &ImportOptions<'_>, report: &mut Report) -> Re
 
 /// [`import`] with an optional limit on distinct report messages from the mapping.
 pub fn import_with_report_limit(bytes: &[u8], opts: &ImportOptions<'_>, report: &mut Report, limit: Option<usize>) -> Result<Imported> {
-    let document = read(bytes, opts.base_dir, report)?;
-    map(&document, opts, report, limit)
+    let mut graphics = BTreeMap::new();
+    let document = crate::read::read_inner(bytes, opts.base_dir, report, Some(&mut graphics))?;
+    map(&document, opts, report, limit, graphics)
 }
 
-/// Map a document [`read`] already returned. An app that wants what the shared model cannot hold
+/// Map a document [`crate::read`] already returned. An app that wants what the shared model cannot hold
 /// (caption tracks, the media path fallbacks) reads the document first, keeps it, and imports it
 /// with this.
 pub fn import_document(document: &Document, opts: &ImportOptions<'_>, report: &mut Report) -> Result<Imported> {
-    map(document, opts, report, None)
+    map(document, opts, report, None, BTreeMap::new())
 }
 
-fn map(document: &Document, opts: &ImportOptions<'_>, report: &mut Report, limit: Option<usize>) -> Result<Imported> {
+fn map(
+    document: &Document,
+    opts: &ImportOptions<'_>,
+    report: &mut Report,
+    limit: Option<usize>,
+    graphics: BTreeMap<String, crate::Graphic>,
+) -> Result<Imported> {
     let top = top_level(document);
     let name = opts.name.map(str::to_string).or_else(|| top.first().map(|s| s.name.clone())).unwrap_or_else(|| DEFAULT_NAME.to_string());
     // A media path may have several panel masters. Preserve video if any of them has it.
@@ -68,6 +75,7 @@ fn map(document: &Document, opts: &ImportOptions<'_>, report: &mut Report, limit
     let mut imp = Imp {
         b: Builder::new(&name, opts.catalog),
         document,
+        graphics,
         report: &mut *report,
         limit,
         sequences: HashMap::new(),
@@ -128,6 +136,7 @@ fn overlaps(track: &Track, clip: &TrackItem) -> bool {
 struct Imp<'d, 'c, 'r> {
     b: Builder<'c>,
     document: &'d Document,
+    graphics: BTreeMap<String, crate::Graphic>,
     report: &'r mut Report,
     limit: Option<usize>,
     /// Sequence ObjectUID → its item.
@@ -399,7 +408,12 @@ impl<'d> Imp<'d, '_, '_> {
             let b = &mut self.b;
             c.link = Some(*links.entry(link).or_insert_with(|| b.link_id()));
         }
-        if let Some(text) = &item.text {
+        if let Some(native) = self.graphics.get(&item.object_id) {
+            c.ext = ext(serde_json::json!({
+                "text": item.text, "objectID":item.object_id,
+                "graphic":{"canvas":native.canvas, "layers":native.layers}
+            }));
+        } else if let Some(text) = &item.text {
             c.ext = ext(serde_json::json!({ "text": text }));
         }
         self.media_markers(source, &item.media_markers);
@@ -423,7 +437,11 @@ impl<'d> Imp<'d, '_, '_> {
             return Some(self.adjustment_layer(master, &item.label, settings, item.source_out));
         }
         if item.graphic || item.text.is_some() {
-            self.info("graphic clips are carried as placeholders; their layers are not imported");
+            if self.graphics.contains_key(&item.object_id) {
+                self.info("static graphic layer values retained in clip metadata; full styling is not available");
+            } else {
+                self.info("graphic clips are carried as placeholders; their layers are not imported");
+            }
             let duration = item.source_out.max(Tick(1));
             let uncarried = ItemKind::Uncarried {
                 what: GRAPHIC.to_string(),
