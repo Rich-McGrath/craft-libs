@@ -3648,6 +3648,7 @@ dependencies = [
 name = "craft-mogrt"
 version = "0.1.0"
 dependencies = [
+ "craft-aep",
  "craft-testkit",
  "craft-zip",
  "serde",

@@ -1,0 +1,166 @@
+use super::{Content, Layer, Shadow};
+use craft_aep::{
+    BlendMode, CompHeader, Interpolation, Justification, LayerType, ParamValue as V, Project, PropNode, Property, Rational, ShapeItem, ValueSource,
+};
+
+fn rgba([a, r, g, b]: [f64; 4]) -> Option<[f32; 4]> {
+    let c = [r, g, b, a];
+    c.iter().all(|v| (0.0..=1.).contains(v)).then(|| c.map(|v| v as f32))
+}
+
+fn shadow(project: &Project<'_, '_>, fx: &craft_aep::Effect<'_, '_>) -> Option<Shadow> {
+    if fx.match_name() != "ADBE Drop Shadow" || !fx.enabled()? {
+        return None;
+    }
+    let params = project.effect_params(fx);
+    if params.iter().any(|p| p.is_animated()) {
+        return None;
+    }
+    let param = |name: &str| params.iter().find(|p| p.match_name == name)?.value();
+    let number = |name: &str| match param(name)? {
+        V::Number(n) if n.is_finite() => Some(n),
+        _ => None,
+    };
+    let V::Argb(c) = param("ADBE Drop Shadow-0001")? else { return None };
+    let V::Bool(only) = param("ADBE Drop Shadow-0006")? else { return None };
+    let opacity = number("ADBE Drop Shadow-0002")? / 255. * 100.;
+    let direction = number("ADBE Drop Shadow-0003")?;
+    let distance = number("ADBE Drop Shadow-0004")?;
+    let softness = number("ADBE Drop Shadow-0005")?;
+    if !(0.0..=100.).contains(&opacity) || direction.abs() > 360. || !(0.0..=1000.).contains(&distance) || !(0.0..=1000.).contains(&softness) {
+        return None;
+    }
+    Some(Shadow { color: rgba(c)?, opacity, only, direction, distance, softness })
+}
+
+fn rectangle(layer: &craft_aep::Layer<'_, '_>) -> Option<Content> {
+    let groups = layer.shape_groups();
+    let [group] = groups.as_slice() else { return None };
+    let [ShapeItem::Rect { size: Some(size), .. }, ShapeItem::Stroke { stroke, .. }, ShapeItem::Fill { color, .. }] = group.items.as_slice() else {
+        return None;
+    };
+    if group.position.value != [0., 0.] || !size.value.iter().all(|v| (0.01..=16384.).contains(v)) {
+        return None;
+    }
+    for detail in &group.details {
+        if !matches!(detail,craft_aep::ShapeDetail::RectPosition{position,..} if position.value==[0.,0.]) {
+            return None;
+        }
+    }
+    // T4 omits default paint values. Both the source notes and the independent
+    // import confirm opaque red, white and a two-pixel stroke.
+    let fill = rgba(color.as_ref().map_or([1., 1., 0., 0.], |c| c.value))?;
+    let width = stroke.width.as_ref().map_or(2., |w| w.value);
+    let stroke = rgba(stroke.color.as_ref().map_or([1.; 4], |c| c.value))?;
+    if !(0.0..=1000.).contains(&width) {
+        return None;
+    }
+    Some(Content::Rectangle { size: size.value, fill, stroke, width })
+}
+
+fn linear_scale(p: Property<'_, '_>) -> Option<Vec<(i32, f64)>> {
+    let list = p.keys()?;
+    if list.len() > 512 || list.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut last = -1;
+    for k in list.keyframes() {
+        let t = k.time_units()?;
+        let values = k.value()?;
+        let v = *values.first()?;
+        if t <= last
+            || !(0.0..=10.).contains(&v)
+            || v != *values.get(1)?
+            || k.interpolation_in()? != Interpolation::Linear
+            || k.interpolation_out()? != Interpolation::Linear
+        {
+            return None;
+        }
+        out.push((t, v * 100.));
+        last = t;
+    }
+    (out.len() == list.len()).then_some(out)
+}
+
+pub(super) fn convert(project: &Project<'_, '_>, layer: craft_aep::Layer<'_, '_>, comp: &CompHeader, duration: Rational) -> Option<Layer> {
+    let h = layer.header()?;
+    let end = h.out_relative;
+    if h.is_three_d()
+        || h.is_guide()
+        || h.is_adjustment()
+        || !h.is_enabled()
+        || h.parent_id.is_some()
+        || h.blend_mode != BlendMode::Normal
+        || layer.track_matte().is_some()
+        || !layer.mask_atoms().is_empty()
+        || h.start.num != 0
+        || h.in_relative.num != 0
+        || end.den <= 0
+        || i128::from(end.num) * i128::from(duration.den) != i128::from(duration.num) * i128::from(end.den)
+        || h.stretch_den == 0
+        || u32::try_from(h.stretch).ok()? != h.stretch_den
+    {
+        return None;
+    }
+    let tr = layer.transform(comp.width.into(), comp.height.into())?;
+    let [x, y, _] = tr.position.value;
+    let scale = tr.scale_percent.value[0];
+    let rotation = tr.rotation_degrees.value;
+    let opacity = tr.opacity_percent.value;
+    if [tr.position.source, tr.rotation_degrees.source, tr.opacity_percent.source]
+        .iter()
+        .any(|s| !matches!(s, ValueSource::Stored | ValueSource::Default))
+        || tr.scale_percent.source == ValueSource::Unreadable
+        || tr.anchor_fraction.source != ValueSource::Default
+        || ![x, y, rotation].iter().all(|v| v.abs() <= 100_000.)
+        || !(0.0..=100.).contains(&opacity)
+        || !(0.0..=1000.).contains(&scale)
+        || scale != tr.scale_percent.value[1]
+    {
+        return None;
+    }
+    let mut animated = 0;
+    for (_, node) in layer.chunk().descendants() {
+        if node.is_list(b"tdbs") {
+            let p = Property::from_chunk(node)?;
+            if node.child(b"Utf8").is_some() {
+                return None;
+            }
+            animated += usize::from(p.is_animated());
+        }
+    }
+    let keys = if tr.scale_percent.source == ValueSource::Keyframed {
+        let PropNode::Property(p) = layer.properties()?.find(&["ADBE Transform Group", "ADBE Scale"])? else { return None };
+        linear_scale(p)?
+    } else {
+        vec![]
+    };
+    if animated != usize::from(!keys.is_empty()) {
+        return None;
+    }
+    let fx = layer.effects();
+    let content = match h.layer_type {
+        LayerType::Text => {
+            let d = layer.text_document()?;
+            if d.style_runs.len() != 1
+                || d.text_box.is_some()
+                || d.paragraphs.is_empty()
+                || d.paragraphs.iter().any(|p| p.justification != Justification::Center)
+                || !(1.0..=2048.).contains(&d.font_size)
+                || d.text.len() > 65536
+            {
+                return None;
+            }
+            let shadow = match fx.as_slice() {
+                [] => None,
+                [e] if h.is_effects_enabled() => Some(shadow(project, e)?),
+                _ => return None,
+            };
+            Content::Text { value: d.text, face: d.font?, size: d.font_size, fill: rgba(d.fill_argb)?, shadow }
+        }
+        LayerType::Shape if fx.is_empty() => rectangle(&layer)?,
+        _ => return None,
+    };
+    Some(Layer { id: h.id, position: [x, y], opacity, rotation, scale, keys, content })
+}

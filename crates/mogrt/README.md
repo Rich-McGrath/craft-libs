@@ -49,3 +49,24 @@ when running `cargo test -p craft-mogrt` to require all four SHA-256 checks.
 No packages are committed or downloaded. Tests without these private inputs
 report a missing corpus through craft-testkit. Mutations use those same
 exports. The contributing observer reported no redistribution licence.
+
+## Embedded composition subset
+
+Call `composition::decode(&report)` separately for supported After Effects
+templates. T1 and T3 match the control ID in CIF3/CCtl to a single CPrp
+record. CCId and CLId identify the composition and layer. The UTF-8 JSON
+path supplies match names and indices. T1 establishes the Drop Shadow
+colour, opacity and shadow-only paths. The effect stores half opacity as
+127.5 while the template slider uses 50 percent. T3 confirms the text path
+without an effect. T4 and the T1 groups have no property target. T4's
+rectangle omits the default red fill and white two-pixel stroke in the AEP.
+Its scale keys use source units and fractional scale. Source notes and
+the separate import survey confirm these defaults and timing.
+
+The conversion is opt-in and bounded to 16 MiB of project input, 100000
+chunks, depth 48, 512 controls, one composition and 32 full-duration
+layers, with up to 512 linear scale keys per layer. Only one layer per
+composition is covered by original exports. Reject ambiguous or missing
+targets and unsupported layers. Do not evaluate expressions, invoke effects
+externally, open linked files or register fonts. Unknown styling and layout
+can still differ. A successful decode does not imply exact visual parity.

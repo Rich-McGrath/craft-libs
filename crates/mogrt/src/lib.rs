@@ -7,6 +7,7 @@
 //! Successful inspection does not establish that a consumer can render the template.
 
 mod archive;
+pub mod composition;
 mod controls;
 mod definition;
 mod json;

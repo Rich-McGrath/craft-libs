@@ -169,3 +169,43 @@ fn ambiguous_member_case_and_deep_json_are_rejected() {
     json["extra"] = deep;
     assert!(matches!(read(repack(&serde_json::to_vec(&json).unwrap()), &Options::default()), Err(ReadError::LimitExceeded)));
 }
+
+#[test]
+fn composition_targets_do_not_depend_on_labels_or_original_ids() {
+    use craft_mogrt::composition::{Channel, Content, Unsupported, decode};
+    for (name, n) in [("01-lower-third.mogrt", 4), ("03-font-test.mogrt", 1), ("04-no-controls.mogrt", 0)] {
+        let Some(input) = fixture(name) else { return };
+        let mut r = read(input, &Options::default()).unwrap();
+        let c = decode(&r).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(c.controls.len(), n);
+        assert_eq!(c.layers.len(), 1);
+        let l = &c.layers[0];
+        assert!(c.controls.values().all(|t| t.layer == l.id));
+        if n == 0 {
+            assert!(matches!(l.content, Content::Rectangle { .. }));
+            assert_eq!(l.keys.len(), 2);
+            assert_eq!(l.keys[0], (0, 100.));
+            assert_eq!(l.keys[1].1, 8.);
+            assert_eq!(i64::from(l.keys[1].0) * 30, 149 * i64::from(c.timescale));
+            continue;
+        }
+        if n == 4 {
+            let Content::Text { shadow: Some(s), .. } = &l.content else { panic!("missing shadow") };
+            assert_eq!(s.distance, 5.);
+            assert_eq!(s.opacity, 50.);
+            assert_eq!(c.controls[&r.template.items[3].id].channel, Channel::Color);
+        }
+        let text = r.template.items.iter_mut().find(|i| matches!(i.role, Role::Editable { default: Value::Text(_), .. })).unwrap();
+        let orig = text.id.clone();
+        text.id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into();
+        text.label = "Changed".into();
+        let new = text.id.clone();
+        assert!(matches!(decode(&r), Err(Unsupported::Binding)));
+        let Some(Project::Aep { bytes, .. }) = &mut r.template.project else { panic!() };
+        let bytes = Arc::make_mut(bytes);
+        while let Some(i) = bytes.windows(orig.len()).position(|b| b == orig.as_bytes()) {
+            bytes[i..i + orig.len()].copy_from_slice(new.as_bytes())
+        }
+        assert_eq!(decode(&r).unwrap().controls[&new].channel, Channel::Text);
+    }
+}
