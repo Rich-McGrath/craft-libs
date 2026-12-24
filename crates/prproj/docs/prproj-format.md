@@ -308,7 +308,12 @@ The ordinary timeline reader and its warnings are unchanged.
   2 has a table with matching dimensions and a three-channel solid fill.
 * T2's text parameter 1 carries one run and one font. Following the relative
   offsets preserves the exact text independently of the editable layer label.
-  Text size, text fill and additional styling remain unverified in the payload.
+  Controlled single-run projects StyleA through StyleD confirm root slot 4
+  (absent left, 2 center, 1 right), line style slot 1 (float sizes 72 and
+  126, absent at 100 in T2) and style slot 2 (RGB byte slots 0–2 for
+  #C04020, absent for white). Position stays at (960,540) with zero anchor.
+  Run the optional local checks with CRAFT_PRPROJ_STYLES pointing at the
+  directory of original projects. Other styles and mixed runs are unverified.
   Consumers should report approximation of these properties.
 * The graphic entry point caps input and expanded data at 8 MiB each, XML at
   100,000 nodes, per-parameter encoded data at 1 MiB and layers at 64.

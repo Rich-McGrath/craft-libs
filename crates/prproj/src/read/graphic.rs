@@ -46,12 +46,25 @@ pub struct GraphicLayer {
     pub position: [f64; 2],
     /// Uniform scale in percent.
     pub scale: f64,
+    /// Single-run typography when confirmed by the style fixtures.
+    pub text_style: Option<TextAppearance>,
     /// One editable layer.
     pub content: GraphicContent,
 }
 
+/// Single-run text appearance from controlled Premiere exports.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TextAppearance {
+    /// Font size in source pixels.
+    pub size: f32,
+    /// Paragraph alignment (left, center, right).
+    pub alignment: u32,
+    /// Solid RGB text fill.
+    pub fill: [u8; 3],
+}
+
 /// Static values verified in a native graphic. Additional styling (including
-/// text size, text colour, strokes and shadows) is not reconstructed. Consumers
+/// strokes and shadows) is not reconstructed. Consumers
 /// should report that limitation, even on a successful read.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 #[non_exhaustive]
@@ -81,10 +94,7 @@ fn only<T>(mut nodes: impl Iterator<Item = T>) -> Option<T> {
     nodes.next().is_none().then_some(first)
 }
 
-/// Read a single static graphic from a gzip or plain project, without I/O.
-/// Requires one video track and clip, with up to 64 text and rectangle layers.
-/// Other structures return a parse error. No path from the project is opened.
-pub fn read_graphic(bytes: &[u8]) -> Result<Graphic> {
+fn graphic_bytes(bytes: &[u8]) -> Result<Cow<'_, [u8]>> {
     const LIMIT: usize = 8 * 1024 * 1024;
     if bytes.len() > LIMIT {
         return Err(error("graphic project exceeds 8 MiB input limit"));
@@ -99,6 +109,77 @@ pub fn read_graphic(bytes: &[u8]) -> Result<Graphic> {
     } else {
         Cow::Borrowed(bytes)
     };
+    Ok(data)
+}
+
+/// Independently read static text placements using T2's named text
+/// components. For partial projects only. The caller must match unique
+/// published values before using any result. No inference from layer order.
+pub fn read_text_placements(bytes: &[u8], canvas: [u32; 2]) -> Result<Vec<GraphicLayer>> {
+    frame_size(canvas[0], canvas[1])?;
+    let data = graphic_bytes(bytes)?;
+    let source = std::str::from_utf8(&data).map_err(|_| unsupported())?;
+    let doc = roxmltree::Document::parse_with_options(source, roxmltree::ParsingOptions { nodes_limit: 100_000, ..Default::default() })
+        .map_err(|_| unsupported())?;
+    let root = doc.root_element();
+    if !root.has_tag_name("PremiereData") {
+        return Err(unsupported());
+    }
+    let objects = Objects::index(root, None).map_err(|_| unsupported())?;
+    let mut used = std::collections::HashSet::new();
+    let mut result = Vec::new();
+    for node in root.children().filter(|n| n.has_tag_name("VideoFilterComponent")) {
+        if child_text(node, "MatchName").as_deref() != Some("AE.ADBE Text") {
+            continue;
+        }
+        if result.len() >= 64 {
+            return Err(unsupported());
+        }
+        let component = child(node, "Component").ok_or_else(unsupported)?;
+        let mut values = BTreeMap::new();
+        for p in child(component, "Params").ok_or_else(unsupported)?.children().filter(Node::is_element) {
+            let param = referred(Some(p), &objects.ids, "ObjectRef").filter(|n| used.insert(n.id())).ok_or_else(unsupported)?;
+            let Some(key) = child_text(param, "ParameterID").and_then(|s| s.parse::<u8>().ok()) else { continue };
+            if key > 9 {
+                continue;
+            }
+            if !matches!(child_text(param, "IsTimeVarying").as_deref(), None | Some("false" | "0"))
+                || child(param, "Keyframes").is_some()
+                || values.insert(key, param).is_some()
+            {
+                return Err(unsupported());
+            }
+        }
+        let text = payload(*values.get(&1).ok_or_else(unsupported)?).ok_or_else(unsupported)?;
+        let content = Record(&text).text().ok_or_else(unsupported)?;
+        let point = |key| -> Option<[f64; 2]> {
+            let v = static_parameter_value(*values.get(&key)?)?;
+            let (x, y) = v.split_once(':')?;
+            Some([x.parse::<f64>().ok()? * f64::from(canvas[0]), y.parse::<f64>().ok()? * f64::from(canvas[1])])
+        };
+        let scalar = |key| static_parameter_value(*values.get(&key)?).and_then(|s| s.parse::<f64>().ok());
+        let mut position = point(3).ok_or_else(unsupported)?;
+        let scale = scalar(4).ok_or_else(unsupported)?;
+        if !(0.0..=4000.0).contains(&scale) || scalar(7).is_some_and(|v| v != 0.) || scalar(8).is_some_and(|v| v != 100.) {
+            return Err(unsupported());
+        }
+        let anchor = point(9).ok_or_else(unsupported)?;
+        for (v, a) in position.iter_mut().zip(anchor) {
+            *v -= a * scale / 100.;
+            if !v.is_finite() || v.abs() > 1_000_000. {
+                return Err(unsupported());
+            }
+        }
+        result.push(GraphicLayer { label: String::new(), content, position, scale, text_style: Record(&text).style() });
+    }
+    Ok(result)
+}
+
+/// Read a single static graphic from a gzip or plain project, without I/O.
+/// Requires one video track and clip, with up to 64 text and rectangle layers.
+/// Other structures return a parse error. No path from the project is opened.
+pub fn read_graphic(bytes: &[u8]) -> Result<Graphic> {
+    let data = graphic_bytes(bytes)?;
     let source = std::str::from_utf8(&data).map_err(|_| unsupported())?;
     let doc = roxmltree::Document::parse_with_options(source, roxmltree::ParsingOptions { nodes_limit: 100_000, ..Default::default() })
         .map_err(|_| unsupported())?;
@@ -207,13 +288,19 @@ fn payload(n: Node<'_, '_>) -> Option<Vec<u8>> {
 }
 
 fn layer(params: &BTreeMap<u8, Node<'_, '_>>, name: Option<&str>, [w, h]: [u32; 2], label: String) -> Option<GraphicLayer> {
+    let mut text_style = None;
     let (id, content) = match name? {
         "AE.ADBE Shape" => {
             let size = rectangle(&payload(*params.get(&1)?)?)?;
             let rgb = Record(&payload(*params.get(&2)?)?).fill(size)?;
             (4u8, GraphicContent::Rectangle { size, rgb })
         }
-        "AE.ADBE Text" => (3, Record(&payload(*params.get(&1)?)?).text()?),
+        "AE.ADBE Text" => {
+            let data = payload(*params.get(&1)?)?;
+            let r = Record(&data);
+            text_style = r.style();
+            (3, r.text()?)
+        }
         _ => return None,
     };
     let get = |offset: u8| static_parameter_value(*params.get(&(id + offset))?);
@@ -239,7 +326,7 @@ fn layer(params: &BTreeMap<u8, Node<'_, '_>>, name: Option<&str>, [w, h]: [u32; 
     {
         return None;
     }
-    Some(GraphicLayer { label, position, scale, content })
+    Some(GraphicLayer { label, position, scale, content, text_style })
 }
 
 // T2 path: closed, four uncurved vertices. Reject any noncoincident handles.
@@ -272,10 +359,15 @@ impl Record<'_> {
         (delta >= 4 && at < self.0.len()).then_some(at)
     }
     fn field(&self, table: usize, slot: usize, width: usize) -> Option<usize> {
-        let header = table.checked_sub(self.word(table)?)?;
+        let distance = i32::from_le_bytes(*self.0.get(table..)?.first_chunk::<4>()?);
+        let header = table.checked_add_signed(-(i64::from(distance)) as isize)?;
+        if header >= self.0.len() {
+            return None;
+        }
         let short = |i| Some(usize::from(u16::from_le_bytes(*self.0.get(i..)?.first_chunk::<2>()?)));
         let index = 4 + slot * 2;
-        if index + 2 > short(header)? || header + short(header)? > table {
+        let end = header.checked_add(short(header)?)?;
+        if index + 2 > short(header)? || end > self.0.len() || (end > table && header < table.checked_add(short(header + 2)?)?) {
             return None;
         }
         let offset = short(header + index)?;
@@ -316,6 +408,35 @@ impl Record<'_> {
         }
         Some(std::str::from_utf8(tail.get(..len)?).ok()?.to_owned())
     }
+    // Size is absent at T2's default 100 and present as 72 in StyleA.
+    // Read only the single run, never a guessed offset in a binary blob.
+    fn style(&self) -> Option<TextAppearance> {
+        let root = self.root()?;
+        let line = self.single(root, 0)?;
+        let style = self.target(self.field(line, 1, 4)?)?;
+        let size = match self.field(style, 1, 4) {
+            Some(at) => f32::from_bits(self.word(at)? as u32),
+            None => 100.,
+        };
+        if !(1.0..=2000.).contains(&size) {
+            return None;
+        }
+        let alignment = match self.field(root, 4, 4).and_then(|p| self.word(p)).unwrap_or(0) {
+            0 => 0,
+            2 => 1,
+            1 => 2,
+            _ => return None,
+        };
+        // StyleB changed only the solid text fill from white to #C04020.
+        let fill = if let Some(pointer) = self.field(style, 2, 4) {
+            let rgb = self.target(pointer)?;
+            let channel = |slot| self.0.get(self.field(rgb, slot, 1)?).copied();
+            [channel(0)?, channel(1)?, channel(2)?]
+        } else {
+            [255; 3]
+        };
+        Some(TextAppearance { size, alignment, fill })
+    }
     fn text(&self) -> Option<GraphicContent> {
         let root = self.root()?;
         let text = run(self.0)?;
@@ -328,6 +449,21 @@ impl Record<'_> {
 mod tests {
     use super::*;
     use craft_testkit::hostile::{HammerConfig, hammer};
+
+    #[test]
+    fn private_style_originals() {
+        let Some(root) = std::env::var_os("CRAFT_PRPROJ_STYLES") else { return };
+        let red = [192, 64, 32];
+        for (name, size, alignment, fill) in
+            [("StyleA", 72., 1, [255; 3]), ("StyleB", 72., 1, red), ("StyleC", 126., 2, red), ("StyleD", 126., 0, red)]
+        {
+            let path = std::path::Path::new(&root).join(format!("{name}.prproj"));
+            let layers = read_text_placements(&std::fs::read(path).unwrap(), [1920, 1080]).unwrap();
+            assert_eq!(layers.len(), 1, "{name}");
+            assert_eq!(layers[0].position, [960., 540.]);
+            assert_eq!(layers[0].text_style, Some(TextAppearance { size, alignment, fill }), "{name}");
+        }
+    }
 
     #[test]
     fn a_curved_segment_cannot_be_flattened_to_its_bounding_box() {
