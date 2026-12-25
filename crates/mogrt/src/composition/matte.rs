@@ -26,7 +26,7 @@ pub(super) fn apply<'f, 'a>(
         }
         previous = Some(candidate);
     }
-    let rect = selected.and_then(|v| Rectangle::read(p, v, h, duration, matte.mode));
+    let rect = selected.and_then(|v| Rectangle::read(p, v, h, duration, matte.mode, true));
     for l in out {
         if let Some(mask) = rect.as_ref().and_then(|r| r.project(l, h, duration)) {
             l.masks.push(mask);
@@ -39,6 +39,7 @@ pub(super) fn apply<'f, 'a>(
 
 type XY = [f64; 2];
 struct Rectangle {
+    inner: Option<(i32, Box<Rectangle>)>,
     visible: Option<(i32, i32)>,
     center: XY,
     size: XY,
@@ -70,7 +71,14 @@ fn pair(a: XY, b: XY, f: f64) -> XY {
 }
 
 impl Rectangle {
-    fn read<'f, 'a>(p: &Project<'f, 'a>, l: craft_aep::Layer<'f, 'a>, h: &CompHeader, duration: Rational, mode: MatteMode) -> Option<Self> {
+    fn read<'f, 'a>(
+        p: &Project<'f, 'a>,
+        l: craft_aep::Layer<'f, 'a>,
+        h: &CompHeader,
+        duration: Rational,
+        mode: MatteMode,
+        allow_nested: bool,
+    ) -> Option<Self> {
         let inverted = match mode {
             MatteMode::Alpha => false,
             MatteMode::AlphaInverted => true,
@@ -114,6 +122,7 @@ impl Rectangle {
         if !scales.is_empty() {
             graph::timing::shift(l, clock, window.delay, &mut [], &mut scales).ok()?;
         }
+        let mut inner = None;
         let (size, center, alpha) = match info.layer_type {
             LayerType::Shape if tr.anchor_fraction.source == ValueSource::Default => {
                 let Content::Rectangle { size, fill, width, .. } = layers::rectangle(&l)? else { return None };
@@ -123,10 +132,24 @@ impl Rectangle {
                 (size, [0., 0.], fill[3])
             }
             LayerType::Av => {
-                let (w, h) = p.layer_source_size(&l)?;
-                let size = [f64::from(w), f64::from(h)];
+                let (w, height) = p.layer_source_size(&l)?;
+                let size = [f64::from(w), f64::from(height)];
+                if w == 0 || height == 0 {
+                    return None;
+                }
+                let source = p.layer_source(&l)?;
+                let alpha = if let Some(comp) = source.comp() {
+                    if !allow_nested {
+                        return None;
+                    }
+                    let child = Self::single_child(p, &comp, h, window.source)?;
+                    inner = Some((window.delay, Box::new(child)));
+                    1.
+                } else {
+                    source.footage()?.solid_argb?[0]
+                };
                 let a = tr.anchor_px(size[0], size[1]);
-                (size, [size[0] * 0.5 - a[0], size[1] * 0.5 - a[1]], p.layer_source(&l)?.footage()?.solid_argb?[0])
+                (size, [size[0] * 0.5 - a[0], size[1] * 0.5 - a[1]], alpha)
             }
             _ => return None,
         };
@@ -141,6 +164,7 @@ impl Rectangle {
             return None;
         }
         Some(Self {
+            inner,
             visible: window.visible,
             center,
             size,
@@ -155,20 +179,74 @@ impl Rectangle {
             inverted,
         })
     }
+    // A precomposition is a raster viewport. Admit a single visible child
+    // and never recurse into a second precomposition, even for cyclic input.
+    fn single_child<'f, 'a>(p: &Project<'f, 'a>, comp: &Comp<'f, 'a>, parent: &CompHeader, duration: Rational) -> Option<Self> {
+        let h = comp.header()?;
+        if h.time_base != parent.time_base
+            || h.pixel_aspect.num <= 0
+            || h.pixel_aspect.num != h.pixel_aspect.den
+            || !graph::covers(comp.duration_ratio()?, duration)
+        {
+            return None;
+        }
+        let mut child = None;
+        for (idx, l) in comp.layers().enumerate() {
+            let info = l.header()?;
+            if idx >= 128 || info.is_solo() {
+                return None;
+            }
+            if info.is_enabled() && !info.is_guide() {
+                if child.is_some() || info.blend_mode != craft_aep::BlendMode::Normal || info.is_auto_oriented() {
+                    return None;
+                }
+                child = Some(l);
+            }
+        }
+        Self::read(p, child?, &h, duration, MatteMode::Alpha, false)
+    }
+    fn alpha(&self, t: i32) -> Option<f64> {
+        if self.visible.is_some_and(|(a, b)| t < a || t >= b) {
+            return Some(0.);
+        }
+        let a = sample(&self.opacities, self.opacity, t, |x, y, f| x + (y - x) * f);
+        if let Some((delay, child)) = &self.inner {
+            return Some(a * child.alpha(t.checked_sub(*delay)?)?);
+        }
+        Some(a)
+    }
+    fn times(&self, delay: i32, out: &mut Vec<i32>) -> Option<()> {
+        // Preserve the last visible sample and the first hidden sample.
+        let mut add = |t: i32| {
+            let u = t.checked_add(delay)?;
+            if u >= 0 {
+                out.push(u)
+            }
+            Some(())
+        };
+        if let Some((a, b)) = self.visible {
+            if a > 0 {
+                add(a - 1)?;
+            }
+            add(a)?;
+            add(b - 1)?;
+            add(b)?;
+        }
+        for t in self.rotations.iter().chain(&self.opacities).map(|k| k.0).chain(self.scales.iter().chain(&self.positions).map(|k| k.0)) {
+            add(t)?;
+        }
+        if let Some((d, child)) = &self.inner {
+            child.times(*d, out)?;
+        }
+        Some(())
+    }
     fn project(&self, l: &Layer, h: &CompHeader, duration: Rational) -> Option<Mask> {
         if l.masks.len() >= 16 {
             return None;
         }
         let mut times = vec![0];
-        // The matte is transparent outside its half-open layer interval.
-        // Keep the last visible sample and the first hidden sample adjacent.
-        if let Some((a, b)) = self.visible {
-            if a > 0 {
-                times.extend([a - 1, a]);
-            }
-            times.extend([b - 1, b]);
-        }
-        if !self.rotations.is_empty() || !l.rotations.is_empty() || !l.keys.is_empty() || !l.horizontal_keys().is_empty() {
+        self.times(0, &mut times)?;
+        if self.inner.is_some() || !self.rotations.is_empty() || !l.rotations.is_empty() || !l.keys.is_empty() || !l.horizontal_keys().is_empty() {
             let step = usize::try_from(h.time_base.frame_duration).ok()?;
             let end = i32::try_from((i128::from(duration.num) * i128::from(h.time_base.timescale)).checked_div(i128::from(duration.den))?).ok()?;
             if step == 0 || end <= 0 || end as usize / step >= 512 {
@@ -177,12 +255,10 @@ impl Rectangle {
             times.extend((0..end).step_by(step));
             times.push(end);
         }
-        for curve in [&self.rotations[..], &self.opacities[..], &l.rotations[..], &l.keys[..], l.horizontal_keys()] {
+        for curve in [&l.rotations[..], &l.keys[..], l.horizontal_keys()] {
             times.extend(curve.iter().map(|v| v.0));
         }
-        for curve in [&self.scales, &self.positions, &l.positions] {
-            times.extend(curve.iter().map(|v| v.0));
-        }
+        times.extend(l.positions.iter().map(|v| v.0));
         times.sort_unstable();
         times.dedup();
         if times.len() > 512 {
@@ -198,10 +274,8 @@ impl Rectangle {
             let origin = sample(&l.positions, l.position, t, pair);
             let pos = sample(&self.positions, self.position, t, pair);
             let vertices = self.vertices(origin, pos, [sx, sy], angle, t)?;
-            if self.visible.is_some() || !self.opacities.is_empty() {
-                let alpha =
-                    if self.visible.is_some_and(|(start, end)| t < start || t >= end) { 0. } else { sample(&self.opacities, self.opacity, t, v) };
-                edges.push((t, [alpha, 0., 0.]));
+            if self.inner.is_some() || self.visible.is_some() || !self.opacities.is_empty() {
+                edges.push((t, [self.alpha(t)?, 0., 0.]));
             }
             keys.push((t, vertices));
         }
@@ -215,12 +289,36 @@ impl Rectangle {
             expansion: 0.,
         })
     }
+    fn local_corners(&self, t: i32) -> Option<[XY; 4]> {
+        let mut corners = [[0., 0.], [self.size[0], 0.], self.size, [0., self.size[1]]];
+        if let Some((delay, child)) = &self.inner {
+            let at = t.checked_sub(*delay)?;
+            let position = sample(&child.positions, child.position, at, pair);
+            let points = child.vertices([0.; 2], position, [1.; 2], 0., at)?;
+            let aligned = points[0][1] == points[1][1] && points[1][0] == points[2][0];
+            for (p, v) in corners.iter_mut().zip(points) {
+                for i in 0..2 {
+                    p[i] = v[i].clamp(0., self.size[i]);
+                    // Clipping a rotated rectangle may require more vertices.
+                    if !aligned && p[i] != v[i] {
+                        return None;
+                    }
+                }
+            }
+        }
+        for p in &mut corners {
+            for (i, v) in p.iter_mut().enumerate() {
+                *v += self.center[i] - self.size[i] * 0.5;
+            }
+        }
+        Some(corners)
+    }
     fn vertices(&self, origin: XY, pos: XY, [sx, sy]: XY, angle: f64, t: i32) -> Option<Vec<[f64; 6]>> {
         let scale = sample(&self.scales, self.scale, t, pair);
         let rotation = sample(&self.rotations, self.rotation, t, |a, b, f| a + (b - a) * f);
         let mut points = vec![];
-        for (u, v) in [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)] {
-            let a = turn([(self.center[0] + self.size[0] * u) * scale[0], (self.center[1] + self.size[1] * v) * scale[1]], rotation);
+        for [x, y] in self.local_corners(t)? {
+            let a = turn([x * scale[0], y * scale[1]], rotation);
             let b = turn([a[0] + pos[0] - origin[0], a[1] + pos[1] - origin[1]], -angle);
             let (x, y) = (b[0] / sx, b[1] / sy);
             if !(x.abs() <= 100_000. && y.abs() <= 100_000.) {
@@ -234,6 +332,7 @@ impl Rectangle {
 #[test]
 fn matte_corners_follow_relative_position_and_scale() {
     let rect = Rectangle {
+        inner: None,
         visible: None,
         center: [0., 0.],
         size: [100., 60.],
@@ -276,6 +375,7 @@ fn trimmed_alpha_matte_preserves_opacity_curve_and_exclusive_out() -> Result<(),
         content: Content::Rectangle { size: [100., 80.], fill: [1.; 4], stroke: [0.; 4], width: 0. },
     };
     let mut rect = Rectangle {
+        inner: None,
         visible: Some((20, 81)),
         center: [0., 0.],
         size: [100., 60.],
@@ -302,5 +402,65 @@ fn trimmed_alpha_matte_preserves_opacity_curve_and_exclusive_out() -> Result<(),
     assert_eq!(m.mode, "subtract");
     assert_eq!(m.sample_edges(0).0, 1.);
     assert_eq!(m.sample_edges(1).0, 0.);
+    Ok(())
+}
+#[test]
+fn single_plate_precomp_uses_child_bounds_and_outer_scale() -> Result<(), Reason> {
+    let Some(dir) = craft_testkit::corpus::pinned(Some("CRAFT_MOGRT_NATIVE"), include_str!("../../tests/it/native.tsv")) else { return Ok(()) };
+    let data = std::fs::read(dir.join("Export4/Native27.mogrt")).map_err(|_| Reason::Graph)?;
+    let report = crate::read(data.into(), &crate::Options::default()).map_err(|_| Reason::Graph)?;
+    let Some(crate::Project::Aep { bytes, composition_hint, .. }) = report.template.project else { return Err(Reason::Graph) };
+    let mut input = bytes.to_vec();
+    let read = |input: &[u8]| {
+        let f = craft_aep::parse(input).map_err(|_| Reason::Graph)?;
+        let p = Project::new(&f).ok_or(Reason::Graph)?;
+        let comp = p.all_items().into_iter().filter_map(|i| i.comp()).find(|c| c.name() == composition_hint).ok_or(Reason::Graph)?;
+        let l = comp.layers().find(|l| l.header().is_some_and(|h| h.layer_type == LayerType::Av)).ok_or(Reason::Graph)?;
+        Ok::<_, Reason>(Rectangle::read(
+            &p,
+            l,
+            &comp.header().ok_or(Reason::Graph)?,
+            comp.duration_ratio().ok_or(Reason::Graph)?,
+            MatteMode::Alpha,
+            true,
+        ))
+    };
+    // The unmodified precomp contains both text and a filled rectangle.
+    assert!(read(&input)?.is_none());
+    let offset = {
+        let f = craft_aep::parse(&input).map_err(|_| Reason::Graph)?;
+        let p = Project::new(&f).ok_or(Reason::Graph)?;
+        let l = p
+            .all_items()
+            .into_iter()
+            .filter_map(|i| i.comp())
+            .find_map(|c| c.layers().find(|l| l.header().is_some_and(|h| h.layer_type == LayerType::Text)))
+            .ok_or(Reason::Graph)?;
+        let body = l.chunk().child(b"ldta").ok_or(Reason::Graph)?.bytes().ok_or(Reason::Graph)?;
+        body.as_ptr() as usize - input.as_ptr() as usize
+    };
+    // Only the eye switch on the in-memory text layer changes.
+    input[offset + 39] &= !1;
+    let mut plate = read(&input)?.ok_or(Reason::Matte)?;
+    for (t, corner) in [(0, [720., 450.]), (149 * 1024, [840., 495.])] {
+        let pos = sample(&plate.positions, plate.position, t, pair);
+        let points = plate.vertices([0.; 2], pos, [1.; 2], 0., t).ok_or(Reason::Graph)?;
+        assert_eq!(points[0][..2], corner);
+        assert_eq!(plate.alpha(t), Some(1.));
+    }
+    // Composite alpha on the shifted child clock. A partially offscreen
+    // axis-aligned rectangle clips to its precomp's border before scaling.
+    plate.opacity = 0.5;
+    let (delay, child) = plate.inner.as_mut().ok_or(Reason::Matte)?;
+    *delay = 10;
+    child.opacities = vec![(0, 0.), (100, 1.)];
+    child.positions = vec![(0, [100., 540.])];
+    assert_eq!(plate.alpha(60), Some(0.25));
+    let points = plate.local_corners(60).ok_or(Reason::Matte)?;
+    assert_eq!(points[0][0], plate.center[0] - plate.size[0] * 0.5);
+    assert_eq!(points[1][0] - points[0][0], 340.);
+    let (_, child) = plate.inner.as_mut().ok_or(Reason::Matte)?;
+    child.rotation = 45.;
+    assert!(plate.local_corners(60).is_none());
     Ok(())
 }
