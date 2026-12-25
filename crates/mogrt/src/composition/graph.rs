@@ -29,23 +29,52 @@ pub(super) fn index<'f, 'a>(p: &craft_aep::Project<'f, 'a>, source: &Template) -
     Some((root, comps))
 }
 
-/// Only accept an exact full duration or an explicit zero-origin work area.
-/// The duration denominator can differ from the composition key clock.
-pub(super) fn playback(h: &CompHeader, full: Rational, declared: &crate::Ratio) -> Option<Rational> {
+/// Never retime keys. A shorter duration must identify an explicit work
+/// area or end on the same last frame as the full composition.
+pub(super) fn playback(h: &CompHeader, full: Rational, declared: &crate::Ratio, fps: Option<&crate::Ratio>) -> Result<Rational, R> {
     if declared.numerator == 0 || declared.denominator == 0 || full.num <= 0 || full.den <= 0 {
-        return None;
+        return Err(R::Duration);
     }
-    let same = |v: Rational| i128::from(v.num) * i128::from(declared.denominator) == i128::from(v.den) * i128::from(declared.numerator);
-    if same(full) {
-        return Some(full);
+    let declared_ticks = |v: Rational| i128::from(v.den) * i128::from(declared.numerator);
+    let source_ticks = |v: Rational| i128::from(v.num) * i128::from(declared.denominator);
+    if source_ticks(full) == declared_ticks(full) {
+        return Ok(full);
     }
-    let end = h.work_area_end_units?;
+    if h.work_area_start_units != 0 {
+        return Err(R::DurationWorkArea);
+    }
     let frame = h.time_base.frame_duration;
-    if h.work_area_start_units != 0 || frame == 0 || !end.is_multiple_of(frame) {
-        return None;
+    let clock = h.time_base.timescale;
+    let rate = fps.ok_or(R::DurationClock)?;
+    if frame == 0
+        || clock == 0
+        || rate.denominator == 0
+        || u128::from(frame) * u128::from(rate.numerator) != u128::from(clock) * u128::from(rate.denominator)
+    {
+        return Err(R::DurationClock);
     }
-    let trim = Rational { num: end.into(), den: h.time_base.timescale.into() };
-    (covers(full, trim) && same(trim)).then_some(trim)
+    if let Some(end) = h.work_area_end_units {
+        let trim = Rational { num: end.into(), den: clock.into() };
+        if !end.is_multiple_of(frame) || !covers(full, trim) {
+            return Err(R::DurationWorkArea);
+        }
+        if source_ticks(trim) == declared_ticks(trim) {
+            return Ok(trim);
+        }
+        if trim.reduced() != full.reduced() {
+            return Err(R::DurationWorkArea);
+        }
+    }
+    // Both count intervals are [0, end). A one-tick extension across a
+    // frame boundary creates another visible frame and must fail.
+    let frames = |num: u128, den: u128| (num * u128::from(clock)).div_ceil(den * u128::from(frame));
+    if frames(declared.numerator.into(), declared.denominator.into()) != frames(full.num as u128, full.den as u128) {
+        return Err(R::DurationFrames);
+    }
+    if declared_ticks(full) > source_ticks(full) {
+        return Err(R::Duration);
+    }
+    Ok(full)
 }
 
 pub(super) fn covers(span: Rational, duration: Rational) -> bool {

@@ -141,7 +141,7 @@ pub fn decode_detailed(report: &ReadReport) -> Result<Composition, DecodeError> 
     {
         return Err(R::Geometry.into());
     }
-    let duration = graph::playback(&h, ratio, duration).ok_or(R::Duration)?;
+    let duration = graph::playback(&h, ratio, duration, frame.fps.as_ref())?;
     let root = project.all_items().into_iter().find(|i| i.id() == Some(id) && i.comp().is_some()).ok_or(R::Root)?;
     let controls = bindings::read(root.chunk(), source).ok_or(R::Panel)?;
     let layers = graph::flatten(&project, &comps, id, graph::Scope { duration, text_only: false })?;

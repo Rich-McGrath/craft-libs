@@ -64,7 +64,7 @@ pub fn text_tracks(report: &ReadReport) -> Option<Composition> {
     let h = comp.header()?;
     let frame = source.frame.as_ref()?;
     let len = source.duration.as_ref()?;
-    let duration = graph::playback(&h, comp.duration_ratio()?, len)?;
+    let duration = graph::playback(&h, comp.duration_ratio()?, len, frame.fps.as_ref()).ok()?;
     if h.time_base.timescale == 0
         || u32::from(h.width) != frame.width
         || u32::from(h.height) != frame.height

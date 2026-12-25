@@ -37,17 +37,17 @@ fn shorter_zero_origin_work_area_keeps_original_key_times() {
     let baseline = decode(&report).unwrap();
     let end = 75 * 1024;
     report.template.duration = Some(craft_mogrt::Ratio { numerator: 5, denominator: 2 });
-    assert_eq!(decode_detailed(&report).unwrap_err().reason, Reason::Duration);
+    assert_eq!(decode_detailed(&report).unwrap_err().reason, Reason::DurationFrames);
     set_work_area(&mut report, 0, end);
     let trimmed = decode(&report).unwrap();
     assert_eq!(trimmed.layers[0].keys, baseline.layers[0].keys);
     assert_eq!(text_tracks(&report).unwrap().layers[0].positions, baseline.layers[0].positions);
     set_work_area(&mut report, 1024, end + 1024);
-    assert_eq!(decode_detailed(&report).unwrap_err().reason, Reason::Duration);
+    assert_eq!(decode_detailed(&report).unwrap_err().reason, Reason::DurationWorkArea);
     assert!(text_tracks(&report).is_none());
     set_work_area(&mut report, 0, end + 1);
     report.template.duration = Some(craft_mogrt::Ratio { numerator: u64::from(end + 1), denominator: 30720 });
-    assert_eq!(decode_detailed(&report).unwrap_err().reason, Reason::Duration);
+    assert_eq!(decode_detailed(&report).unwrap_err().reason, Reason::DurationWorkArea);
 }
 
 #[test]
@@ -127,7 +127,7 @@ fn detailed_failure_distinguishes_geometry_controls_and_source_bytes() {
     report.template.items[0].id.push('x');
     check(&report, Reason::Panel);
     report.template.duration.as_mut().unwrap().numerator += 1;
-    check(&report, Reason::Duration);
+    check(&report, Reason::DurationFrames);
     report.template.duration.as_mut().unwrap().numerator -= 1;
     report.template.frame.as_mut().unwrap().width += 1;
     check(&report, Reason::Geometry);
@@ -162,4 +162,22 @@ fn partial_text_keeps_only_unambiguous_defaults_in_the_right_coordinate_space() 
     assert!(!projected.layers[0].positions.is_empty());
     assert_eq!(projected.layers[0].positions, decode(&nested).unwrap().layers[0].positions);
     assert!(text_styles(&nested).values().any(|c| matches!(c, Content::Text { value, size:96.,.. } if value=="Orbit")));
+}
+
+#[test]
+fn identical_frame_counts_preserve_the_exact_key_clock() {
+    use craft_mogrt::composition::{Reason, decode_detailed, text_tracks};
+    let Some(mut report) = original("Export4/Native27.mogrt") else { return };
+    let baseline = decode(&report).unwrap();
+    report.template.duration = Some(craft_mogrt::Ratio { numerator: 153599, denominator: 30720 });
+    let rounded = decode_detailed(&report).unwrap();
+    assert_eq!(rounded.timescale, baseline.timescale);
+    assert_eq!(rounded.layers[0].positions, baseline.layers[0].positions);
+    assert_eq!(text_tracks(&report).unwrap().layers[0].keys, baseline.layers[0].keys);
+    report.template.duration.as_mut().unwrap().numerator = 152576;
+    assert_eq!(decode_detailed(&report).unwrap_err().reason, Reason::DurationFrames);
+    report.template.duration.as_mut().unwrap().numerator = 153599;
+    report.template.frame.as_mut().unwrap().fps = Some(craft_mogrt::Ratio { numerator: 24, denominator: 1 });
+    assert_eq!(decode_detailed(&report).unwrap_err().reason, Reason::DurationClock);
+    assert!(text_tracks(&report).is_none());
 }

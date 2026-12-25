@@ -109,12 +109,15 @@ key times. A varying parent scale combined with varying child position or
 scale falls outside this subset because their products need not be linear.
 Identical values throughout a linear key sequence count as a constant.
 
-When the declared duration is shorter than the project, require a frame-aligned
-work area starting at zero whose end agrees exactly with that duration.
+When the declared duration is shorter than the project, require matching
+frame rates and a zero-origin work area. Accept a frame-aligned work area
+ending exactly at the declared duration. For a full work area, also accept
+subframe rounding that preserves the exact count of visible frames.
 Compare rational values without rounding. Each contributing layer and nested
 composition must cover the whole interval. Keep subsequent source keys so
-interpolation before the cut stays intact. A timing mismatch at the root
-reports `duration`. In-memory variations of Native27 exercise the work area
+interpolation before the cut stays intact. Root timing failures distinguish
+`duration_clock`, `duration_work_area`, `duration_frames` and invalid or
+extended `duration`. In-memory variations of Native27 exercise the work area
 and rejection paths. No independently authored trimmed export has been verified.
 
 Reject repeated references, cycles and ambiguous roots. Scope the panel to the
