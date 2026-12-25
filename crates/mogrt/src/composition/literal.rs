@@ -178,6 +178,7 @@ impl Inspection {
 pub(super) enum Remap {
     Absolute { seconds: f64, rate: f64 },
     Ramp(Vec<(i32, f64)>),
+    Loop { before: bool, pingpong: bool },
     Value { offset: f64, factor: f64, stored: Option<f64> },
 }
 
@@ -185,6 +186,22 @@ impl Remap {
     pub fn parse(expr: &str, clock: u32, stored: Option<f64>) -> Option<Self> {
         if clock == 0 || expr.len() > 512 || expr.is_empty() {
             return None;
+        }
+        if let Some((name, args)) = expr.split_once('(')
+            && matches!(name.trim_ascii(), "loopIn" | "loopOut")
+        {
+            let args = args.strip_suffix(')')?.trim_ascii();
+            let mode = match args.split_once(',') {
+                None => args,
+                Some((s, n)) if !s.trim_ascii().is_empty() && n.trim_ascii() == "0" => s.trim_ascii(),
+                _ => return None,
+            };
+            let pingpong = match mode {
+                "" | "'cycle'" | "\"cycle\"" => false,
+                "'pingpong'" | "\"pingpong\"" => true,
+                _ => return None,
+            };
+            return Some(Self::Loop { before: name.trim_ascii() == "loopIn", pingpong });
         }
         if let Some((seconds, rate)) = affine(expr.as_bytes()) {
             return Some(Self::Absolute { seconds, rate });

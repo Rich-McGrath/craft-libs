@@ -9,7 +9,8 @@ mod tests {
     use super::*;
     #[test]
     fn mapping_never_rounds_a_key_or_wraps_an_offset() {
-        let mut window = Window { warp: None, scale: (3, 2), delay: 0, visible: None, source: Rational { num: 2, den: 1 }, remap: true };
+        let mut window =
+            Window { authored: vec![], warp: None, scale: (3, 2), delay: 0, visible: None, source: Rational { num: 2, den: 1 }, remap: true };
         assert_eq!(window.map(1024), Ok(1536));
         assert_eq!(window.map(1025), Err(R::Timing));
         window.scale = (1, 1);
@@ -36,11 +37,12 @@ pub(in crate::composition) struct Window {
     pub remap: bool,
     scale: (i32, i32),
     warp: Option<Warp>,
+    authored: Vec<(i32, f64)>,
 }
 
 impl Window {
     pub fn new(h: &LayerHeader, duration: Rational, clock: u32, partial: bool) -> Result<Self, R> {
-        let unchanged = Self { warp: None, visible: None, delay: 0, source: duration, remap: false, scale: (1, 1) };
+        let unchanged = Self { authored: vec![], warp: None, visible: None, delay: 0, source: duration, remap: false, scale: (1, 1) };
         if h.start.num == 0 && h.in_relative.num == 0 && super::covers(h.out_relative, duration) {
             return Ok(unchanged);
         }
@@ -74,6 +76,7 @@ impl Window {
             pts.push((tick, value));
         }
         let (start, end) = self.visible.unwrap_or((0, ticks(self.source, clock)?));
+        self.authored.clone_from(&pts);
         let warp = Warp::new(pts, start, end)?;
         let max = warp.0.iter().map(|v| v.1).fold(1., f64::max);
         self.source = Rational { num: max.ceil() as i64, den: clock.into() };
@@ -92,6 +95,7 @@ impl Window {
         let freq = f64::from(clock);
         let pts = match expr {
             Remap::Absolute { seconds, rate } => [start, end].map(|t| (t, seconds * freq + rate * f64::from(t))).to_vec(),
+            Remap::Loop { before, pingpong } => loop_points(&self.authored, start, end, before, pingpong)?,
             Remap::Ramp(keys) => keys.into_iter().map(|(t, s)| (t, s * freq)).collect(),
             Remap::Value { offset, factor, stored } => {
                 let mut points = match &self.warp {
@@ -252,6 +256,59 @@ fn sample<T: Clone>(keys: &[(i32, T)], at: f64, interp: impl Fn(&T, &T, f64) -> 
     let Some((b, y)) = keys.get(i) else { return Ok(x.clone()) };
     Ok(interp(x, y, (at - f64::from(*a)) / (f64::from(*b) - f64::from(*a))))
 }
+// Rebuild a finite cycle or ping-pong track over the visible interval.
+// Keep the last original key intact. Sample both sides of cyclic seams on
+// adjacent ticks so a discontinuity never becomes a full linear ramp.
+fn loop_points(keys: &[(i32, f64)], start: i32, end: i32, before: bool, pingpong: bool) -> Result<Vec<(i32, f64)>, R> {
+    if keys.len() < 2 || keys.len() > 512 || start >= end || keys.windows(2).any(|k| k[0].0 >= k[1].0) {
+        return Err(R::TimingRemap);
+    }
+    let first = i64::from(keys.first().ok_or(R::TimingRemap)?.0);
+    let last = i64::from(keys.last().ok_or(R::TimingRemap)?.0);
+    let period = last - first;
+    let lo = i64::from(start);
+    let hi = i64::from(end);
+    let left = if before { (lo - first).div_euclid(period).min(0) } else { 0 };
+    let right = if before { 0 } else { (hi - first).div_euclid(period).max(0) };
+    if right - left > 512 {
+        return Err(R::TimingRemap);
+    }
+    let mut times = std::collections::BTreeSet::from([lo, hi]);
+    for n in left..=right {
+        let reverse = pingpong && n % 2 != 0;
+        for &(t, _) in keys {
+            let delay = i64::from(t) - first;
+            let at = first + n * period + if reverse { period - delay } else { delay };
+            if (lo..=hi).contains(&at) {
+                times.insert(at);
+            }
+            if !pingpong && (delay == 0 || delay == period) {
+                for tick in [at - 1, at + 1] {
+                    if (lo..=hi).contains(&tick) {
+                        times.insert(tick);
+                    }
+                }
+            }
+        }
+        if times.len() > 512 {
+            return Err(R::TimingRemap);
+        }
+    }
+    times
+        .into_iter()
+        .map(|t| {
+            let source = if (before && t < first) || (!before && t > last) {
+                let phase = (t - first).rem_euclid(period);
+                if pingpong && (t - first).div_euclid(period) % 2 != 0 { last - phase } else { first + phase }
+            } else {
+                t
+            };
+            let value = sample(keys, source as f64, |a, b, f| blend(*a, *b, f))?;
+            Ok((i32::try_from(t).map_err(|_| R::TimingRemap)?, value))
+        })
+        .collect()
+}
+
 impl Warp {
     fn new(mut keys: Vec<(i32, f64)>, start: i32, end: i32) -> Result<Self, R> {
         if keys.is_empty() || start >= end || keys.windows(2).any(|p| p[0].0 >= p[1].0) {
@@ -355,9 +412,53 @@ impl Warp {
 mod warp_tests {
     use super::*;
     #[test]
+    fn loops_preserve_knots_and_first_boundary_without_interpolating_seams() -> Result<(), R> {
+        let keys = [(100, 0.), (150, 80.), (200, 100.)];
+        for (expr, samples) in [
+            ("loopOut()", [(100, 0.), (150, 80.), (200, 100.), (250, 80.), (300, 0.)]),
+            ("loopIn('cycle',0)", [(0, 0.), (50, 80.), (100, 0.), (150, 80.), (250, 100.)]),
+            ("loopOut(\"pingpong\")", [(100, 0.), (150, 80.), (200, 100.), (250, 80.), (300, 0.)]),
+            ("loopIn('pingpong')", [(0, 100.), (50, 80.), (100, 0.), (150, 80.), (250, 100.)]),
+        ] {
+            let mut window = Window {
+                visible: None,
+                delay: 0,
+                source: Rational { num: 1, den: 1 },
+                remap: true,
+                scale: (1, 1),
+                warp: Some(Warp::new(keys.to_vec(), 0, 350)?),
+                authored: keys.to_vec(),
+            };
+            window.remap_expression(Remap::parse(expr, 100, None).ok_or(R::TimingRemap)?, 100, Rational { num: 1, den: 1 })?;
+            let w = window.warp.ok_or(R::TimingRemap)?;
+            for (at, expected) in samples {
+                assert_eq!(w.source(at)?, expected);
+            }
+            if expr == "loopOut()" {
+                assert!((w.source(201)? - 1.6).abs() < 1e-8);
+                assert!((w.source(299)? - 99.6).abs() < 1e-8);
+            }
+        }
+        for bad in ["loopOut('offset')", "loopIn(,0)", "loopOut('cycle',3)", "loopIn('pingpong');x()", "loopOutDuration()"] {
+            assert!(Remap::parse(bad, 100, None).is_none());
+        }
+        assert!(loop_points(&keys, 0, i32::MAX, false, false).is_err());
+        assert!(loop_points(&keys[..1], 0, 100, false, true).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn numeric_remaps_retime_authored_motion_without_double_delay() -> Result<(), R> {
         let span = Rational { num: 5, den: 1 };
-        let base = Window { visible: Some((50, 250)), delay: 50, source: Rational { num: 2, den: 1 }, remap: false, scale: (1, 1), warp: None };
+        let base = Window {
+            authored: vec![],
+            visible: Some((50, 250)),
+            delay: 50,
+            source: Rational { num: 2, den: 1 },
+            remap: false,
+            scale: (1, 1),
+            warp: None,
+        };
         for (expr, want) in [
             ("time*2", [100., 300., 500.]),
             ("linear(time,1,2,4,0)", [400., 200., 0.]),
