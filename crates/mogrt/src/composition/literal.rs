@@ -521,6 +521,8 @@ pub(super) struct Inspection {
     pub width_keys: Vec<(i32, f64)>,
     pub grid: Option<craft_aep::Grid>,
     pub vector_gradient: Option<VectorGradient>,
+    pub vector_overlay: Option<([f32; 4], &'static str)>,
+    pub vector_shadow: Option<super::Shadow>,
     pub vector_blend: Option<&'static str>,
     pub width_response: Option<[f64; 17]>,
     pub glow_sources: [Option<(u32, u32, usize, usize)>; 2],

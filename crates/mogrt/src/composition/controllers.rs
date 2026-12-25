@@ -483,6 +483,77 @@ fn scalar(s: &str, load: impl FnOnce(Reference<'_>) -> Option<Track>) -> Option<
     keys.iter().all(|(_, v)| v.abs() <= 100_000.).then_some(keys)
 }
 
+// Geometry2 uses percent even for stored values below one.
+pub(super) fn transform_percent<'f, 'a>(
+    p: &Project<'f, 'a>,
+    layer: Layer<'f, 'a>,
+    h: &CompHeader,
+    prop: craft_aep::Property<'f, 'a>,
+    delay: i32,
+    l: &super::Layer,
+    tags: &mut Vec<&'static str>,
+) -> Option<Track> {
+    let mut base = if prop.is_animated() {
+        opacity_samples(prop, h.time_base.timescale, delay, tags)
+    } else {
+        prop.static_value().and_then(|v| v.first().map(|x| vec![(0, *x)]))
+    };
+    if prop.expression_enabled() != Some(true) {
+        return base;
+    }
+    let body = clean_color_expression(&prop.expression()?)?;
+    if let Some(v) = linked_scalar(p, layer, h, &body) {
+        return Some(vec![(0, v)]);
+    }
+    if let Some(mut keys) = vector_opacity(p, layer, h, prop, tags) {
+        for k in &mut keys {
+            k.1 *= 100.;
+        }
+        return Some(keys);
+    }
+    for (part, tag) in [
+        ("scale", "shape_formula_scale"),
+        ("effect(", "shape_formula_controller"),
+        ("value", "shape_formula_base"),
+        ("time", "shape_formula_time"),
+        ("index", "shape_formula_index"),
+        ("layer(", "shape_formula_layer"),
+        ("sourceRectAtTime", "shape_formula_bounds"),
+        ("key(", "shape_formula_key"),
+    ] {
+        if body.contains(part) {
+            tags.push(tag);
+        }
+    }
+    let mut expr = alias::expand(&body)?;
+    if expr.contains("thisLayer.transform.opacity") {
+        if expr.contains("value") {
+            return None;
+        }
+        expr = expr.replace("thisLayer.transform.opacity", "value");
+        base = Some(if l.opacities.is_empty() { vec![(0, l.opacity)] } else { l.opacities.clone() });
+    }
+    let mut issue = None;
+    let mut reads = 0;
+    let result = numeric::project(
+        &expr,
+        (h.time_base.timescale, h.time_base.frame_duration, i32::try_from(h.duration_units).ok()?),
+        &mut issue,
+        base,
+        &[],
+        |r| {
+            reads += 1;
+            if reads > 8 {
+                return None;
+            }
+            read(p, layer, h, r)
+        },
+    );
+    if let Some(tag) = issue {
+        tags.push(tag);
+    }
+    result
+}
 fn opacity_samples(prop: craft_aep::Property<'_, '_>, clock: u32, delay: i32, diag: &mut Vec<&'static str>) -> Option<Track> {
     let rate = prop.time_scale()?;
     if rate == 0 || clock == 0 {

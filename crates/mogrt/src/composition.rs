@@ -11,6 +11,7 @@ pub use text_tracks::{
     graphic_tracks, panel_summary, text_projection_details, text_projection_summary, text_styles, text_tracks, verified_text_targets,
 };
 mod formula;
+mod geometry;
 mod graph;
 mod layers;
 mod literal;

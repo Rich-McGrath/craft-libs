@@ -427,7 +427,7 @@ fn visit(
 
 // Only a single visible path is being recovered here. Two concurrent
 // opacity curves multiply into a nonlinear function, which we cannot flatten.
-fn inherit_opacity(l: &mut Layer, parent: f64, keys: &[(i32, f64)]) -> Option<()> {
+pub(super) fn inherit_opacity(l: &mut Layer, parent: f64, keys: &[(i32, f64)]) -> Option<()> {
     if parent == 100. && keys.is_empty() {
         return Some(());
     }
@@ -448,6 +448,33 @@ fn inherit_opacity(l: &mut Layer, parent: f64, keys: &[(i32, f64)]) -> Option<()
 }
 
 type PositionKey = (i32, [f64; 2]);
+
+// Apply the effect before the layer transform. A changing scale also
+// moves the local origin when the effect pivot is away from zero.
+pub(super) fn effect_scale(l: &mut Layer, pivot: [f64; 2], keys: Vec<(i32, f64)>, h: &CompHeader, duration: Rational) -> Result<(), R> {
+    let pos = std::mem::take(&mut l.positions);
+    let rotations = std::mem::take(&mut l.rotations);
+    let widths = std::mem::take(&mut l.literal.width_keys);
+    let scales = std::mem::replace(&mut l.keys, keys);
+    let [x, y] = l.position;
+    let motion = sampled::Motion {
+        origin: [x, y, 0.],
+        positions: &pos,
+        anchor: [0.; 3],
+        anchors: &[],
+        scale: std::mem::replace(&mut l.scale, l.keys[0].1),
+        scales: &scales,
+        width: l.literal.width.take(),
+        widths: &widths,
+        rotation: std::mem::take(&mut l.rotation),
+        rotations: &rotations,
+        opacity: 100.,
+        fades: &[],
+    };
+    l.positions = l.keys.iter().map(|(t, s)| (*t, pivot.map(|p| p * (1. - s / 100.)))).collect();
+    l.position = l.positions[0].1;
+    motion.apply(l, h.time_base, duration)
+}
 
 // Text is placed at the text origin. Project that origin using the same
 // transform as a child at (0,0), without changing the authored style.

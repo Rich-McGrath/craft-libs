@@ -290,6 +290,14 @@ fn recover(
         }
         if shapes && !projected.is_empty() {
             support::append(&project, &comps, root, duration, &mut projected);
+            let settings = craft_aep::ProjectSettings::read(&file);
+            if settings.linearize || settings.blend_linear {
+                for (_, l) in &mut projected {
+                    if l.literal.fx_channels.contains("vector_plate") {
+                        l.literal.fx_channels.insert("vector_linear_blend");
+                    }
+                }
+            }
         }
         projected.sort_by(|a, b| a.0.cmp(&b.0));
         let layers = projected.into_iter().map(|(_, l)| l).collect::<Vec<_>>();

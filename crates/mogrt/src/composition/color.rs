@@ -319,7 +319,7 @@ fn style_switch(v: craft_aep::Property<'_, '_>) -> &'static str {
     }
 }
 
-fn overlay_tags(node: craft_aep::PropNode<'_, '_>, tags: &mut std::collections::BTreeSet<&'static str>) {
+fn overlay_tags(switch_group: bool, node: craft_aep::PropNode<'_, '_>, tags: &mut std::collections::BTreeSet<&'static str>) {
     use craft_aep::PropNode;
     let g = match node {
         PropNode::Group(g) => g,
@@ -332,14 +332,19 @@ fn overlay_tags(node: craft_aep::PropNode<'_, '_>, tags: &mut std::collections::
             return;
         }
     };
-    // PropGroup has raw flags. Only Effect::enabled defines switch
-    // semantics, so never infer that an overlay is active from flags.
+    // Only the exact style switch group has verified eye semantics.
     tags.insert(match g.flags() {
         Some(0) => "overlay_flags_zero",
         Some(1) => "overlay_flags_one",
         _ => "overlay_flags_other",
     });
-    if !matches!(g.get("solidFill/enabled"), Some(PropNode::Property(_))) {
+    if switch_group {
+        tags.insert(match g.flags() {
+            Some(1) => "overlay_switch_on",
+            Some(0 | 2) => "overlay_switch_off",
+            _ => "overlay_switch_unresolved",
+        });
+    } else if !matches!(g.get("solidFill/enabled"), Some(PropNode::Property(_))) {
         tags.insert("overlay_switch_unresolved");
     }
     for e in g.entries().into_iter().take(32) {
@@ -442,6 +447,47 @@ fn animator_color(ctx: &Context<'_, '_, '_>, animators: craft_aep::PropGroup<'_,
     item.literal.fill_source = source;
     Ok(())
 }
+// aep-format §3.12b, cases 950–960 and 988. The switch is the group
+// itself. An absent child called "enabled" is normal in this layout.
+fn shape_overlay(ctx: &Context<'_, '_, '_>, g: craft_aep::PropGroup<'_, '_>) -> Result<(Color, &'static str), &'static str> {
+    use craft_aep::PropNode::Property;
+    let scalar = |key, default| match g.get(key) {
+        None => Some(default),
+        Some(Property(v)) if !v.is_animated() && v.expression_enabled() != Some(true) => match v.static_value()?.as_slice() {
+            [x] => Some(*x),
+            _ => None,
+        },
+        _ => None,
+    };
+    if g.get("solidFill/mode").is_some() {
+        return Err("shape_overlay_blend_unknown");
+    }
+    let mode = match scalar("solidFill/mode2", 1.) {
+        Some(1.) => "normal",
+        Some(5.) => "multiply",
+        Some(11.) => "screen",
+        Some(16.) => "overlay",
+        Some(29.) => "color",
+        _ => return Err("shape_overlay_blend_unknown"),
+    };
+    let alpha = scalar("solidFill/opacity", 100.).filter(|x| (0.0..=100.).contains(x)).ok_or("shape_overlay_opacity_unknown")?;
+    let Some(Property(prop)) = g.get("solidFill/color") else { return Err("shape_overlay_color_missing") };
+    if prop.is_animated() {
+        return Err("shape_overlay_keys");
+    }
+    let mut color = if prop.expression_enabled() == Some(true) {
+        ctx.formula_color(&prop.expression().ok_or("shape_overlay_expression")?).map_err(|_| "shape_overlay_expression")?.0
+    } else {
+        let values = prop.static_value().ok_or("shape_overlay_unknown")?;
+        let [_, r, g, b] = values.as_slice() else { return Err("shape_overlay_unknown") };
+        [(*r / 255.) as f32, (*g / 255.) as f32, (*b / 255.) as f32, 1.]
+    };
+    color[3] = (alpha / 100.) as f32;
+    if !color.iter().all(|x| (0.0..=1.).contains(x)) {
+        return Err("shape_overlay_range");
+    }
+    Ok((color, mode))
+}
 fn style_tags(ctx: &Context<'_, '_, '_>, owner: craft_aep::Layer<'_, '_>, items: &mut [Layer]) {
     use craft_aep::PropNode::{Group, Property};
     let Some(root) = owner.properties() else { return };
@@ -480,7 +526,28 @@ fn style_tags(ctx: &Context<'_, '_, '_>, owner: craft_aep::Layer<'_, '_>, items:
     for entry in styles.entries().into_iter().take(32) {
         let tag = match entry.match_name.trim_end_matches("/enabled") {
             "solidFill" => {
-                overlay_tags(entry.node, &mut tags);
+                overlay_tags(entry.match_name == "solidFill/enabled", entry.node, &mut tags);
+                if styles.flags() == Some(1)
+                    && entry.match_name == "solidFill/enabled"
+                    && let Group(g) = entry.node
+                    && g.flags() == Some(1)
+                {
+                    for item in items.iter_mut().filter(|l| l.literal.vector_gradient.is_some()) {
+                        if item.composition != ctx.id || owner.header().is_none_or(|o| o.id != item.id) {
+                            item.literal.fx_channels.insert("shape_parent_overlay");
+                            continue;
+                        }
+                        match shape_overlay(ctx, g) {
+                            Ok(result) => {
+                                item.literal.vector_overlay = Some(result);
+                                item.literal.fx_channels.insert("shape_overlay_projected");
+                            }
+                            Err(tag) => {
+                                item.literal.fx_channels.insert(tag);
+                            }
+                        }
+                    }
+                }
                 "style_color_overlay"
             }
             "gradientFill" => {

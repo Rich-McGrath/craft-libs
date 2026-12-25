@@ -222,6 +222,16 @@ impl Layer {
         self.literal.vector_blend
     }
 }
+impl Layer {
+    /// Layer-local enabled Color Overlay, in display RGB and unit opacity.
+    pub fn vector_overlay(&self) -> Option<([f32; 4], &'static str)> {
+        self.literal.vector_overlay
+    }
+    /// Single verified drop shadow on a recovered path.
+    pub fn take_vector_shadow(&mut self) -> Option<Shadow> {
+        self.literal.vector_shadow.take()
+    }
+}
 fn vector_blend(mode: BlendMode) -> Option<&'static str> {
     match mode {
         BlendMode::Add => Some("add"),
@@ -541,7 +551,7 @@ fn vector_plate<'f, 'a>(
         (groups, group_at(layer, 0).ok_or(R::Graph)?, 0)
     };
     let g = groups.get(index).ok_or(R::LayerLimit)?;
-    if !masks.is_empty() || !matches!(g.position.source, ValueSource::Default | ValueSource::Stored) {
+    if masks.len() >= 16 || !matches!(g.position.source, ValueSource::Default | ValueSource::Stored) {
         return Err(R::Transform);
     }
     let mut shapes = None;
@@ -652,7 +662,10 @@ fn vector_plate<'f, 'a>(
     if keys.len() > 1 {
         literal.fx_channels.insert("vector_plate_motion");
     }
-    masks.push(super::masks::Mask { mode: "add", inverted: false, opacity: 1., feather: 0., expansion: 0., keys, edges: vec![] });
+    if !masks.is_empty() {
+        literal.fx_channels.insert("vector_layer_masks");
+    }
+    masks.insert(0, super::masks::Mask { mode: "add", inverted: false, opacity: 1., feather: 0., expansion: 0., keys, edges: vec![] });
     Ok(Content::Rectangle { size: extent.map(|x| x * 2.), fill, stroke, width })
 }
 
@@ -1055,6 +1068,13 @@ pub(super) fn convert(
     };
     if !anchors.is_empty() || anchor[..2] != [0., 0.] {
         super::graph::anchor_text(&mut result, anchor, &anchors, comp.time_base, duration)?;
+    }
+    if result.literal.fx_channels.contains("vector_base_geometry") {
+        super::geometry::apply(project, layer, comp, window.delay, &mut result, duration)?;
+        result.literal.vector_shadow = projected_shadow(project, &fx, window.delay, comp.time_base.timescale);
+        if result.literal.vector_shadow.is_some() {
+            result.literal.fx_channels.insert("vector_native_shadow");
+        }
     }
     Ok(result)
 }
