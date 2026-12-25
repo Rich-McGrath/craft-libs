@@ -110,7 +110,7 @@ pub(super) fn append<'f, 'a>(p: &Project<'f, 'a>, comps: &graph::Index<'f, 'a>, 
             if !h.is_enabled() || h.is_guide() || h.is_null_object() {
                 continue;
             }
-            if h.layer_type == LayerType::Shape && l.effects().is_empty() {
+            if h.layer_type == LayerType::Shape && (!solo || h.is_solo()) && !h.is_adjustment() && l.effects().is_empty() {
                 shapes.push((h.id, false));
             } else if h.layer_type == LayerType::Av
                 && !h.is_adjustment()
@@ -201,8 +201,18 @@ pub(super) fn append<'f, 'a>(p: &Project<'f, 'a>, comps: &graph::Index<'f, 'a>, 
                                 if group.items.iter().any(|i| matches!(i, craft_aep::ShapeItem::Stroke { .. })) {
                                     report(out, "vector_outline_only");
                                 }
-                                if group.items.iter().any(|i| matches!(i, craft_aep::ShapeItem::GradientFill { .. })) {
+                                if let Some(index) = group.items.iter().position(|i| matches!(i, craft_aep::ShapeItem::GradientFill { .. })) {
                                     report(out, "vector_gradient_only");
+                                    if let Some(h) = comp.header() {
+                                        let mut tags = std::collections::BTreeSet::new();
+                                        if let Err(reason) = crate::composition::layers::vector_gradient::read(p, source, &h, group, index, &mut tags)
+                                        {
+                                            report(out, reason);
+                                        }
+                                        for tag in tags {
+                                            report(out, tag);
+                                        }
+                                    }
                                 }
                                 report(out, "vector_no_fill");
                             }
@@ -294,7 +304,7 @@ pub(super) fn append<'f, 'a>(p: &Project<'f, 'a>, comps: &graph::Index<'f, 'a>, 
                 if layers.len() != 1 {
                     continue;
                 }
-                let Some(l) = layers.pop() else { continue };
+                let Some(mut l) = layers.pop() else { continue };
                 let gradient = l.literal.ramp.is_some() || l.literal.radial.is_some();
                 let stored_parent = solid && l.omitted_parent_expression() && stored_spatial_only(&l.omitted_channels());
                 if solid {
@@ -350,6 +360,16 @@ pub(super) fn append<'f, 'a>(p: &Project<'f, 'a>, comps: &graph::Index<'f, 'a>, 
                     && !l.omitted_channels().contains(&"timing");
                 let vector =
                     !solid && l.literal.fx_channels.contains("vector_plate") && !l.masks.is_empty() && !l.omitted_channels().contains(&"timing");
+                if l.literal.vector_gradient.is_some()
+                    && (!vector || l.omitted_matte() || l.literal.fx_channels.contains("solid_parent_opacity_unresolved"))
+                {
+                    report(out, "gradient_unresolved_coverage");
+                    if !l.literal.fx_channels.contains("vector_native_stroke") {
+                        continue;
+                    }
+                    l.literal.vector_gradient = None;
+                    l.literal.fx_channels.insert("vector_gradient_omitted");
+                }
                 if vector && !behind(&order, &back) && l.literal.fx_channels.contains("solid_parent_opacity_unresolved") {
                     report(out, "vector_ancestor_opacity");
                     for &tag in &l.literal.fx_channels {

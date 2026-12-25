@@ -509,12 +509,17 @@ impl Remap {
     }
 }
 
+pub type GradientStops = Vec<(f64, [f32; 4])>;
+// Radial, start, end, stops, opacity and provenance of the color record.
+pub type VectorGradient = (bool, [f64; 2], [f64; 2], GradientStops, f64, &'static str);
+
 pub type RadialRamp = ([f32; 4], [f32; 4], [f64; 2], f64);
 
 #[derive(Default, Debug)]
 pub(super) struct Inspection {
     pub width: Option<f64>,
     pub width_keys: Vec<(i32, f64)>,
+    pub vector_gradient: Option<VectorGradient>,
     pub vector_blend: Option<&'static str>,
     pub width_response: Option<[f64; 17]>,
     pub glow_sources: [Option<(u32, u32, usize, usize)>; 2],

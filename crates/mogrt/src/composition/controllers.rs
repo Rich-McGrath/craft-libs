@@ -66,6 +66,70 @@ fn reference(s: &str) -> Option<(Reference<'_>, &str)> {
     Some((Reference { composition, layer, effect, param }, tail.strip_prefix(".value").unwrap_or(tail).trim_ascii()))
 }
 
+fn path_reference(s: &str) -> Option<[Pick<'_>; 3]> {
+    let (layer, tail) = argument(s.strip_prefix("thisComp.").unwrap_or(s).strip_prefix("layer")?)?;
+    let (group, tail) = argument(tail.strip_prefix(".content")?)?;
+    let (item, tail) = argument(tail.strip_prefix(".content")?)?;
+    matches!(tail, ".path" | ".path.value").then_some([layer, group, item])
+}
+
+#[test]
+fn path_reference_needs_a_complete_selector() {
+    assert_eq!(
+        path_reference("thisComp.layer('L').content(1).content('Path 1').path"),
+        Some([Pick::Name("L"), Pick::Index(1), Pick::Name("Path 1")])
+    );
+    assert_eq!(path_reference("layer(2).content(1).content(3).path.value"), Some([Pick::Index(2), Pick::Index(1), Pick::Index(3)]));
+    for s in [
+        "layer(1).content(1).content(1).path + 1",
+        "layer(1).content(1).content(1).path.valueAtTime(0)",
+        "layer(1).content(1).content(1).position",
+        "layer(index).content(1).content(2).path",
+    ] {
+        assert!(path_reference(s).is_none());
+    }
+}
+
+pub(super) fn linked_path<'f, 'a>(
+    p: &Project<'f, 'a>,
+    layer: Layer<'f, 'a>,
+    h: &CompHeader,
+    expr: &str,
+) -> Result<(craft_aep::PropGroup<'f, 'a>, i32), &'static str> {
+    let body = clean_color_expression(expr).ok_or("gradient_link_alias")?;
+    let [which, group, item] = path_reference(&body).ok_or("gradient_link_syntax")?;
+    let (src, _) = owner(p, layer, h, None, Some(which)).ok_or("gradient_link_owner")?;
+    let info = src.header().ok_or("gradient_link_header")?;
+    if info.layer_type != craft_aep::LayerType::Shape || info.stretch_den == 0 || u32::try_from(info.stretch).ok() != Some(info.stretch_den) {
+        return Err("gradient_link_clock");
+    }
+    let delay = super::graph::timing::ticks(info.start, h.time_base.timescale).map_err(|_| "gradient_link_clock")?;
+    let mut node = src.properties().ok_or("gradient_link_properties")?;
+    for (pick, key, kind, err) in [
+        (group, "ADBE Root Vectors Group", "ADBE Vector Group", "gradient_link_group"),
+        (item, "ADBE Vectors Group", "ADBE Vector Shape - Group", "gradient_link_item"),
+    ] {
+        let Some(PropNode::Group(contents)) = node.get(key) else {
+            return Err(err);
+        };
+        let entries = contents.entries();
+        if entries.len() > 128 {
+            return Err(err);
+        }
+        let mut selected = None;
+        for (i, e) in entries.into_iter().enumerate() {
+            let PropNode::Group(child) = e.node else {
+                return Err(err);
+            };
+            if pick.matches(i + 1, child.user_name().as_deref()) && (e.match_name != kind || selected.replace(child).is_some()) {
+                return Err(err);
+            }
+        }
+        node = selected.ok_or(err)?;
+    }
+    Ok((node, delay))
+}
+
 type Track = Vec<(i32, f64)>;
 fn exactly<T>(mut iter: impl Iterator<Item = T>) -> Option<T> {
     let v = iter.next()?;

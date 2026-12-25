@@ -1,5 +1,7 @@
 #[path = "color.rs"]
 pub(super) mod color;
+#[path = "vector_gradient.rs"]
+pub(super) mod vector_gradient;
 use super::{Content, Layer, Reason as R, Shadow};
 use craft_aep::{BlendMode, CompHeader, Justification, LayerType, ParamValue as V, Project, PropNode, Rational, ShapeItem, ValueSource};
 
@@ -347,7 +349,8 @@ fn vector_plate<'f, 'a>(
     let mut shapes = None;
     let mut stroke_style = None;
     let mut fill = None;
-    for item in &g.items {
+    let mut gradient = None;
+    for (index, item) in g.items.iter().enumerate() {
         match item {
             ShapeItem::Path { paths, .. } if shapes.is_none() => shapes = Some(paths),
             ShapeItem::Fill { color: Some(c), .. } if c.source == ValueSource::Stored && fill.is_none() => fill = rgba(c.value),
@@ -357,13 +360,20 @@ fn vector_plate<'f, 'a>(
                     literal.fx_channels.insert("vector_stroke_omitted");
                 }
             }
-            ShapeItem::GradientFill { .. } => {
-                literal.fx_channels.insert("vector_gradient_omitted");
-            }
+            ShapeItem::GradientFill { .. } if gradient.is_none() => gradient = Some(index),
             _ => return Err(R::Shape),
         }
     }
-    if fill.is_none() && stroke_style.is_none() {
+    if let Some(index) = gradient {
+        if fill.is_none()
+            && let Ok(grad) = vector_gradient::read(p, layer, h, g, index, &mut literal.fx_channels)
+        {
+            literal.vector_gradient = Some(grad);
+        } else {
+            literal.fx_channels.insert("vector_gradient_omitted");
+        }
+    }
+    if fill.is_none() && stroke_style.is_none() && literal.vector_gradient.is_none() {
         return Err(R::Source);
     }
     let fill = fill.unwrap_or([0.; 4]);
@@ -381,11 +391,32 @@ fn vector_plate<'f, 'a>(
         return Err(R::Graph);
     };
     let prop = oms.child_list(b"tdbs").and_then(craft_aep::Property::from_chunk).ok_or(R::Graph)?;
+    let mut linked = None;
     if prop.expression_enabled() == Some(true) {
-        return Err(R::Expression);
+        if literal.vector_gradient.is_none() {
+            return Err(R::Expression);
+        }
+        vector_gradient::path_hints(prop, &mut literal.fx_channels);
+        match vector_gradient::linked_keys(p, layer, h, prop, g.position.value, literal) {
+            Ok(keys) => {
+                linked = Some(keys);
+                literal.fx_channels.insert("gradient_linked_path");
+            }
+            Err(tag) => {
+                // Partial mode only. Keep the stored contour as a labelled
+                // approximation, subject to the same safety checks below.
+                literal.fx_channels.insert(tag);
+                literal.fx_channels.insert("gradient_stored_path");
+                literal.skipped_animation = true;
+            }
+        }
     }
-    let times = if prop.is_animated() { vector_frames(prop, h.time_base.timescale, paths.len(), literal)? } else { vec![(0, false)] };
-    let (keys, extent) = vector_keys(paths, times, delay, g.position.value)?;
+    let (keys, extent) = if let Some(keys) = linked {
+        keys
+    } else {
+        let times = if prop.is_animated() { vector_frames(prop, h.time_base.timescale, paths.len(), literal)? } else { vec![(0, false)] };
+        vector_keys(paths, times, delay, g.position.value)?
+    };
     literal.fx_channels.insert("vector_plate");
     if keys.len() > 1 {
         literal.fx_channels.insert("vector_plate_motion");
