@@ -248,22 +248,50 @@ fn visit(
                 || t.scale_percent.source == ValueSource::Unreadable
                 || t.rotation_degrees.value != 0.
                 || t.scale_percent.value[0] != t.scale_percent.value[1]
-                || t.opacity_percent.value != 100.
+                || !(0.0..=100.).contains(&t.opacity_percent.value)
+                || (scope.path.is_none() && t.opacity_percent.value != 100.)
             {
                 return Err(R::NestedTransform);
             }
             let keys = layers::scale_keys(layer, t.scale_percent.source).ok_or(R::Animation)?;
-            let positions =
+            let mut positions =
                 layers::linear_keys(layer, t.position.source, "ADBE Position", |v| Some([*v.first()?, *v.get(1)?])).ok_or(R::Animation)?;
-            if super::literal::scan(layer, false, scope.path.is_some(), false).ok_or(R::Expression)?.animated
-                != usize::from(!keys.is_empty()) + usize::from(!positions.is_empty())
-            {
+            let scan = super::literal::scan(layer, false, scope.path.is_some(), false, &h).ok_or(if scope.path.is_some() {
+                R::ParentExpression
+            } else {
+                R::Expression
+            })?;
+            if scan.animated != usize::from(!keys.is_empty()) + usize::from(!positions.is_empty()) {
                 return Err(R::Animation);
+            }
+            let inherited = scan.opacity.unwrap_or(t.opacity_percent.value);
+            let mut fades = scan.opacity_keys;
+            if scan.opacity_rate != 0. {
+                if !super::formula::zero_clock(&h) || duration.den <= 0 {
+                    return Err(R::ParentExpression);
+                }
+                let ticks = i128::from(duration.num) * i128::from(h.time_base.timescale);
+                let den = i128::from(duration.den);
+                if ticks <= 0 || ticks % den != 0 {
+                    return Err(R::ParentExpression);
+                }
+                let end = i32::try_from(ticks / den).map_err(|_| R::ParentExpression)?;
+                let last = inherited + scan.opacity_rate * f64::from(end) / f64::from(h.time_base.timescale);
+                if !(0.0..=100.).contains(&last) {
+                    return Err(R::ParentExpression);
+                }
+                fades.extend([(0, inherited), (end, last)]);
+            }
+            let mut origin = t.position.value;
+            if let Some(first) = scan.position.first() {
+                origin = [first.1[0], first.1[1], 0.];
+                positions = scan.position;
             }
             let a = t.anchor_px(nh.width.into(), nh.height.into());
             for mut l in visit(p, comps, child, seen, depth + 1, scope)? {
-                project(&mut l, a, t.position.value, t.scale_percent.value[0], &keys).ok_or(R::NestedTransform)?;
-                translate(&mut l, t.position.value, &positions).ok_or(R::NestedTransform)?;
+                inherit_opacity(&mut l, inherited, &fades).ok_or(R::NestedTransform)?;
+                project(&mut l, a, origin, t.scale_percent.value[0], &keys).ok_or(R::NestedTransform)?;
+                translate(&mut l, origin, &positions).ok_or(R::NestedTransform)?;
                 out.push(l);
             }
         }
@@ -272,6 +300,28 @@ fn visit(
         }
     }
     Ok(out)
+}
+
+// Only a single visible path is being recovered here. Two concurrent
+// opacity curves multiply into a nonlinear function, which we cannot flatten.
+fn inherit_opacity(l: &mut Layer, parent: f64, keys: &[(i32, f64)]) -> Option<()> {
+    if parent == 100. && keys.is_empty() {
+        return Some(());
+    }
+    let base = l.opacity;
+    if keys.is_empty() {
+        for (_, v) in &mut l.opacities {
+            *v *= parent / 100.;
+        }
+    } else {
+        if !l.opacities.is_empty() {
+            return None;
+        }
+        l.opacities = keys.iter().map(|(t, v)| (*t, base * (v / 100.))).collect();
+    }
+    l.opacity *= parent / 100.;
+    l.literal.opacity = Some(l.opacity);
+    Some(())
 }
 
 type PositionKey = (i32, [f64; 2]);
@@ -418,6 +468,15 @@ mod tests {
         assert_eq!((l.composition, l.id), (2, 17));
     }
 
+    #[test]
+    fn nested_fades_multiply_once_and_reject_nonlinear_products() {
+        let mut l = child();
+        l.opacity = 60.;
+        assert!(super::inherit_opacity(&mut l, 0., &[(0, 0.), (50, 50.)]).is_some());
+        assert!(super::inherit_opacity(&mut l, 50., &[]).is_some());
+        assert_eq!(l.opacities, [(0, 0.), (50, 15.)]);
+        assert!(super::inherit_opacity(&mut l, 0., &[(0, 0.), (50, 100.)]).is_none());
+    }
     #[test]
     fn constant_linear_keys_at_either_level_preserve_the_other_curve() {
         let mut l = child();

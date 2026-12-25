@@ -153,18 +153,42 @@ pub(super) fn convert(
     {
         return Err(R::Transform);
     }
-    let literal = super::literal::scan(layer, true, partial, dependent).ok_or(R::Expression)?;
+    let mut literal = super::literal::scan(layer, true, partial, dependent, comp).ok_or_else(|| {
+        if partial && !dependent && layer.source_text_property().is_some_and(|p| p.expression_enabled() == Some(true)) {
+            return R::SourceTextExpression;
+        }
+        if partial
+            && let Some(craft_aep::PropNode::Property(p)) = layer.properties().and_then(|g| g.find(&["ADBE Transform Group", "ADBE Position"]))
+            && p.expression_enabled() == Some(true)
+        {
+            return R::PositionExpression;
+        }
+        R::Expression
+    })?;
     let animated = literal.animated;
     let rotation = literal.rotation.unwrap_or(rotation);
     let opacity = literal.opacity.unwrap_or(opacity);
     let keys = scale_keys(layer, tr.scale_percent.source).ok_or(R::Animation)?;
-    let positions = linear_keys(layer, tr.position.source, "ADBE Position", |v| Some([*v.first()?, *v.get(1)?])).ok_or(R::Animation)?;
+    let mut positions = linear_keys(layer, tr.position.source, "ADBE Position", |v| Some([*v.first()?, *v.get(1)?])).ok_or(R::Animation)?;
     let mut rotations = linear_keys(layer, tr.rotation_degrees.source, "ADBE Rotate Z", |v| v.first().copied()).ok_or(R::Animation)?;
     let mut opacities =
         linear_keys(layer, tr.opacity_percent.source, "ADBE Opacity", |v| v.first().filter(|x| (0.0..=1.).contains(*x)).map(|x| x * 100.))
             .ok_or(R::Animation)?;
     if animated != mask_curves + [keys.len(), positions.len(), rotations.len(), opacities.len()].iter().filter(|n| **n > 0).count() {
         return Err(R::Animation);
+    }
+    if !literal.opacity_keys.is_empty() {
+        opacities = std::mem::take(&mut literal.opacity_keys);
+    }
+    if !literal.rotation_keys.is_empty() {
+        rotations = std::mem::take(&mut literal.rotation_keys);
+    }
+    let mut position = [x, y];
+    if let Some(first) = literal.position.first() {
+        position = first.1;
+        if literal.position.len() > 1 {
+            positions = std::mem::take(&mut literal.position);
+        }
     }
     for (keys, start, rate, limit) in
         [(&mut rotations, rotation, literal.rotation_rate, -100_000.0..=100_000.0), (&mut opacities, opacity, literal.opacity_rate, 0.0..=100.0)]
@@ -229,7 +253,7 @@ pub(super) fn convert(
         rotations,
         opacities,
         id: h.id,
-        position: [x, y],
+        position,
         opacity,
         rotation,
         scale,

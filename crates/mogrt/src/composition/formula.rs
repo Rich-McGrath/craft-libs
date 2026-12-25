@@ -1,0 +1,130 @@
+//! Closed-form interpolation for a bounded, non-executable expression subset.
+//! Breakpoints are in composition seconds, converted once to native time.
+use super::literal::{affine, decimal};
+use craft_aep::CompHeader;
+
+pub(super) fn body(raw: &[u8]) -> Option<&str> {
+    if raw.len() > 512 {
+        return None;
+    }
+    let text = std::str::from_utf8(raw).ok()?.trim_ascii();
+    Some(text.strip_suffix(';').unwrap_or(text).trim_ascii_end())
+}
+
+fn number(s: &str, base: f64) -> Option<f64> {
+    match s.trim_ascii() {
+        "value" => Some(base),
+        x => decimal(x.as_bytes()),
+    }
+}
+
+fn pair(s: &str, base: [f64; 2]) -> Option<[f64; 2]> {
+    if s.trim_ascii() == "value" {
+        return Some(base);
+    }
+    let (x, y) = s.trim_ascii().strip_prefix('[')?.strip_suffix(']')?.split_once(',')?;
+    Some([decimal(x.trim_ascii().as_bytes())?, decimal(y.trim_ascii().as_bytes())?])
+}
+
+fn unit(t: f64, scale: u32) -> Option<i32> {
+    let n = t * f64::from(scale);
+    (scale > 0 && (n - n.round()).abs() < 1e-6 && n >= 0. && n <= f64::from(i32::MAX)).then(|| n.round() as i32)
+}
+
+fn ramp(s: &str, scale: u32) -> Option<(i32, i32, &str)> {
+    let args = s.strip_prefix("linear(")?.strip_suffix(')')?;
+    let mut args = args.splitn(4, ',').map(str::trim_ascii);
+    if args.next()? != "time" {
+        return None;
+    }
+    let a = unit(decimal(args.next()?.as_bytes())?, scale)?;
+    let b = unit(decimal(args.next()?.as_bytes())?, scale)?;
+    (b > a).then_some((a, b, args.next()?))
+}
+
+pub(super) fn scalar(s: &str, base: f64, scale: u32) -> Option<Vec<(i32, f64)>> {
+    if let Some(args) = s.strip_prefix("clamp(").and_then(|v| v.strip_suffix(')')) {
+        let mut parts = args.split(',').map(str::trim_ascii);
+        let (y, m) = affine(parts.next()?.as_bytes())?;
+        let lo = decimal(parts.next()?.as_bytes())?;
+        let hi = decimal(parts.next()?.as_bytes())?;
+        if parts.next().is_some() || lo > hi {
+            return None;
+        }
+        if m == 0. {
+            return Some(vec![(0, y.clamp(lo, hi))]);
+        }
+        let (first, last) = if m > 0. { (lo, hi) } else { (hi, lo) };
+        let a = unit(((first - y) / m).max(0.), scale)?;
+        let b = unit(((last - y) / m).max(0.), scale)?;
+        if a == b {
+            return Some(vec![(0, last)]);
+        }
+        return Some(vec![(a, y.clamp(lo, hi)), (b, last)]);
+    }
+    if let Some(rest) = s.strip_prefix("value") {
+        let rest = rest.trim_ascii_start();
+        if rest.is_empty() {
+            return Some(vec![(0, base)]);
+        }
+        let (op, rhs) = rest.split_at_checked(1)?;
+        let k = decimal(rhs.trim_ascii().as_bytes())?;
+        let x = match op {
+            "+" => base + k,
+            "-" => base - k,
+            "*" => base * k,
+            "/" if k != 0. => base / k,
+            _ => return None,
+        };
+        return (x.abs() <= 100_000.).then_some(vec![(0, x)]);
+    }
+    let (a, b, endpoints) = ramp(s, scale)?;
+    let (x, y) = endpoints.split_once(',')?;
+    Some(vec![(a, number(x, base)?), (b, number(y, base)?)])
+}
+
+pub(super) type Motion = Vec<(i32, [f64; 2])>;
+pub(super) fn position(s: &str, base: [f64; 2], comp: &CompHeader) -> Option<Motion> {
+    if s.starts_with("linear(") {
+        if !zero_clock(comp) {
+            return None;
+        }
+        let (a, b, endpoints) = ramp(s, comp.time_base.timescale)?;
+        let endpoints = endpoints.trim_ascii();
+        let i = if endpoints.starts_with('[') { endpoints.find(']')? + 1 } else { endpoints.find(',')? };
+        let (first, last) = endpoints.split_at(i);
+        return Some(vec![(a, pair(first, base)?), (b, pair(last.trim_ascii_start().strip_prefix(',')?, base)?)]);
+    }
+    let p = if let Some(rest) = s.strip_prefix("value") {
+        let offset = pair(rest.trim_ascii_start().strip_prefix('+')?, base)?;
+        [base[0] + offset[0], base[1] + offset[1]]
+    } else {
+        pair(s, base)?
+    };
+    p.iter().all(|v| v.abs() <= 100_000.).then_some(vec![(0, p)])
+}
+pub(super) fn zero_clock(comp: &CompHeader) -> bool {
+    comp.display_start.is_some_and(|v| v.num == 0 && v.den > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_exact_breakpoints_and_bounded_inputs() {
+        assert_eq!(scalar("linear(time, 0.5, 2, value, 75)", 25., 100), Some(vec![(50, 25.), (200, 75.)]));
+        assert_eq!(scalar("clamp(100-time*50,0,80)", 0., 100), Some(vec![(40, 80.), (200, 0.)]));
+        assert_eq!(scalar("value / 2", 80., 100), Some(vec![(0, 40.)]));
+        for bad in [
+            "value/0",
+            "linear(time,0,0,1,2)",
+            "linear(time,0.001,1,2,3)",
+            "clamp(time,5,1)",
+            "clamp(time,1,2,3)",
+            "value;run()",
+            "linear(time,0,1,1,9);foo()",
+        ] {
+            assert!(scalar(bad, 10., 100).is_none(), "{bad}");
+        }
+    }
+}

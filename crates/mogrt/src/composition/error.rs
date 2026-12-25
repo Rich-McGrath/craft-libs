@@ -49,6 +49,9 @@ pub enum Reason {
     Transform,
     Animation,
     Expression,
+    ParentExpression,
+    SourceTextExpression,
+    PositionExpression,
     Shape,
     Text,
     Effect,
@@ -98,6 +101,9 @@ impl Reason {
             Self::Transform => "transform",
             Self::Animation => "animation",
             Self::Expression => "expression",
+            Self::ParentExpression => "parent_expression",
+            Self::SourceTextExpression => "source_text_expression",
+            Self::PositionExpression => "position_expression",
             Self::Shape => "shape",
             Self::Text => "text",
             Self::Effect => "effect",
@@ -116,8 +122,10 @@ impl From<Reason> for DecodeError {
             ProjectBytes | ProjectLimit => Unsupported::Project,
             Root | Geometry | Duration | DurationWorkArea | DurationClock | DurationFrames => Unsupported::Composition,
             Panel | PanelMissing | PanelId | PanelConflict | PanelPath | PanelTarget | PanelType | Target | Channel => Unsupported::Binding,
-            Graph | LayerHeader | LayerLimit | LayerType | Mask | Matte | Timing | Composite | Transform | Animation | Expression | Shape | Text
-            | Effect | Source | NestedTransform | Empty => Unsupported::Layer,
+            Graph | LayerHeader | LayerLimit | LayerType | Mask | Matte | Timing | Composite | Transform | Animation | Expression
+            | ParentExpression | SourceTextExpression | PositionExpression | Shape | Text | Effect | Source | NestedTransform | Empty => {
+                Unsupported::Layer
+            }
         };
         Self { stage, reason }
     }

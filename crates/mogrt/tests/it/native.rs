@@ -259,6 +259,10 @@ fn partial_instances_and_controller_links_follow_only_proven_layer_ids() {
         let mut copy = children[i].clone();
         if text {
             bytes(&mut children[i], b"ldta")[39] &= !1;
+            let input = list(list(&mut children[i], b"btds").unwrap(), b"tdbs").unwrap();
+            bytes(input, b"tdb4")[120] = 1;
+            let Body::List { children: attrs, .. } = &mut input.body else { panic!() };
+            attrs.push(Chunk::data(*b"Utf8", b"value.toString();".to_vec()));
             let prop = list(list(&mut copy, b"btds").unwrap(), b"tdbs").unwrap();
             bytes(prop, b"tdb4")[120] = 1;
             let Body::List { children: fields, .. } = &mut prop.body else { panic!() };
@@ -315,4 +319,64 @@ fn identical_frame_counts_preserve_the_exact_key_clock() {
     report.template.frame.as_mut().unwrap().fps = Some(craft_mogrt::Ratio { numerator: 24, denominator: 1 });
     assert_eq!(decode_detailed(&report).unwrap_err().reason, Reason::DurationClock);
     assert!(text_tracks(&report).is_none());
+}
+
+#[test]
+fn original_opacity_projects_clamped_segments_and_preserves_strict_rejection() {
+    use craft_aep::{Body, Chunk};
+    fn substitute(c: &mut Chunk<'static>, expr: &str) -> bool {
+        if c.is(b"Utf8") && c.bytes() == Some(b"62.5") {
+            c.body = Body::Data(expr.as_bytes().to_vec().into());
+            return true;
+        }
+        c.children_mut().iter_mut().any(|v| substitute(v, expr))
+    }
+    let Some(source) = original("Export5/Expression28.mogrt") else { return };
+    for (formula, expected) in [
+        ("linear(time, 1, 3, 0, 90);", vec![(30720, 0.), (92160, 90.)]),
+        ("clamp(time*50, 10, 90)", vec![(6144, 10.), (55296, 90.)]),
+        ("linear(time,1,3,0,120)", vec![]),
+        ("linear(time,1,3,0,90);alert()", vec![]),
+    ] {
+        let mut report = source.clone();
+        let Some(craft_mogrt::Project::Aep { bytes, .. }) = &mut report.template.project else { panic!() };
+        let mut f = craft_aep::parse(bytes).unwrap().into_owned();
+        assert!(f.chunks.iter_mut().any(|v| substitute(v, formula)));
+        *bytes = craft_aep::write(&f).unwrap().into();
+        assert!(decode(&report).is_err());
+        let c = craft_mogrt::composition::text_tracks(&report);
+        if expected.is_empty() {
+            assert!(c.is_none());
+        } else {
+            assert_eq!(c.unwrap().layers[0].opacities, expected);
+        }
+    }
+}
+
+#[test]
+fn original_text_position_ramp_retains_exact_composition_clock() {
+    use craft_aep::{Body, Chunk, PropNode};
+    fn inject(c: &mut Chunk<'static>, target: &Chunk<'static>) -> bool {
+        if c != target {
+            return c.children_mut().iter_mut().any(|v| inject(v, target));
+        }
+        let Body::List { children, .. } = &mut c.body else { panic!() };
+        let Body::Data(b) = &mut children.iter_mut().find(|v| v.is(b"tdb4")).unwrap().body else { panic!() };
+        b.to_mut()[120] = 1;
+        children.push(Chunk::data(*b"Utf8", b"linear(time,0.5,2,[100,200],[600,400])".to_vec()));
+        true
+    }
+    let Some(mut report) = original("Export5/Expression28.mogrt") else { return };
+    let Some(craft_mogrt::Project::Aep { bytes, composition_hint, .. }) = &mut report.template.project else { panic!() };
+    let mut f = craft_aep::parse(bytes).unwrap().into_owned();
+    let p = craft_aep::Project::new(&f).unwrap();
+    let comp = p.all_items().into_iter().filter_map(|i| i.comp()).find(|c| c.name() == *composition_hint).unwrap();
+    let l = comp.layers().find(|l| l.text_document().is_some()).unwrap();
+    let PropNode::Property(prop) = l.properties().unwrap().find(&["ADBE Transform Group", "ADBE Position"]).unwrap() else { panic!() };
+    let target = prop.chunk().as_chunk().unwrap().clone().into_owned();
+    assert!(f.chunks.iter_mut().any(|v| inject(v, &target)));
+    *bytes = craft_aep::write(&f).unwrap().into();
+    assert!(decode(&report).is_err());
+    let c = craft_mogrt::composition::text_tracks(&report).unwrap();
+    assert_eq!(c.layers[0].positions, [(15360, [100., 200.]), (61440, [600., 400.])]);
 }

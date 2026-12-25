@@ -1,8 +1,9 @@
 //! Strict placement accepts a decimal literal. Partial placement can also
 //! project a small affine function of time. No scripting engine or calls.
-use craft_aep::{Layer, PropNode, Property};
+use super::formula;
+use craft_aep::{CompHeader, Layer, PropNode, Property};
 
-fn decimal(raw: &[u8]) -> Option<f64> {
+pub(super) fn decimal(raw: &[u8]) -> Option<f64> {
     if raw.len() > 32 {
         return None;
     }
@@ -22,7 +23,7 @@ fn decimal(raw: &[u8]) -> Option<f64> {
 
 // At most eight additive terms, with one global time occurrence. A product
 // has at most two operands and a divisor must be constant and nonzero.
-fn affine(raw: &[u8]) -> Option<(f64, f64)> {
+pub(super) fn affine(raw: &[u8]) -> Option<(f64, f64)> {
     if raw.len() > 128 {
         return None;
     }
@@ -74,6 +75,9 @@ fn affine(raw: &[u8]) -> Option<(f64, f64)> {
 #[derive(Default, Debug)]
 pub(super) struct Inspection {
     pub animated: usize,
+    pub position: formula::Motion,
+    pub opacity_keys: Vec<(i32, f64)>,
+    pub rotation_keys: Vec<(i32, f64)>,
     pub skipped_effects: bool,
     pub opacity: Option<f64>,
     pub rotation: Option<f64>,
@@ -81,7 +85,7 @@ pub(super) struct Inspection {
     pub rotation_rate: f64,
 }
 
-pub(super) fn scan(layer: Layer<'_, '_>, leaf: bool, partial: bool, dependent: bool) -> Option<Inspection> {
+pub(super) fn scan(layer: Layer<'_, '_>, leaf: bool, partial: bool, dependent: bool, comp: &CompHeader) -> Option<Inspection> {
     let mut result = Inspection::default();
     // In partial mode isolate animation on the effect stack. Never ignore
     // an expression on a transform, mask, source text or time mapping.
@@ -124,41 +128,73 @@ pub(super) fn scan(layer: Layer<'_, '_>, leaf: bool, partial: bool, dependent: b
         if dependent && partial && leaf && std::ptr::eq(node.as_chunk()?, layer.source_text_property()?.chunk().as_chunk()?) {
             continue;
         }
-        if !leaf
-            || sources.next().is_some()
-            || p.is_animated()
-            || p.dims()? != 1
-            || node.children().filter(|n| n.is(b"tdb4")).count() != 1
-            || node.children().filter(|n| n.is(b"cdat")).count() != 1
-        {
+        if sources.next().is_some() || node.children().filter(|n| n.is(b"tdb4")).count() != 1 {
             return None;
         }
         let flags = p.expression_flags()?;
-        // Expression28 has 76/77 both zero. Use the dedicated presence
-        // and disable bytes together with exactly one source field.
         if flags.byte_120 != 1 || flags.byte_119 > 1 {
             return None;
         }
         let raw = source.bytes()?;
-        let (value, rate) = if partial { affine(raw)? } else { (decimal(raw)?, 0.) };
+        if partial && flags.disabled() {
+            continue;
+        }
+        let expr = formula::body(raw)?;
+        if partial && expr == "value" {
+            continue;
+        }
+        if p.is_animated() || node.children().filter(|n| n.is(b"cdat")).count() != 1 {
+            return None;
+        }
         let is_target = |name| {
             let PropNode::Property(prop) = layer.properties()?.find(&["ADBE Transform Group", name])? else { return None };
             // Same node in the parsed file. Identical property values alone
             // cannot distinguish an effect from a transform channel.
             std::ptr::eq(node.as_chunk()?, prop.chunk().as_chunk()?).then_some(())
         };
-        if is_target("ADBE Opacity").is_some() && (0.0..=100.).contains(&value) {
-            if !flags.disabled() {
-                result.opacity = Some(value);
-                result.opacity_rate = rate;
-            }
-        } else if is_target("ADBE Rotate Z").is_some() {
-            if !flags.disabled() {
-                result.rotation = Some(value);
-                result.rotation_rate = rate;
-            }
-        } else {
+        if partial && is_target("ADBE Position").is_some() && matches!(p.dims()?, 2 | 3) {
+            let pos = layer.transform(comp.width.into(), comp.height.into())?.position.value;
+            result.position = formula::position(expr, [pos[0], pos[1]], comp)?;
+            continue;
+        }
+        if (!leaf && !partial) || p.dims()? != 1 {
             return None;
+        }
+        let opacity = is_target("ADBE Opacity").is_some();
+        if !opacity && (!leaf || is_target("ADBE Rotate Z").is_none()) {
+            return None;
+        }
+        let mut keys = Vec::new();
+        let (value, rate) = if !partial {
+            (decimal(raw)?, 0.)
+        } else if let Some(line) = affine(expr.as_bytes()) {
+            line
+        } else {
+            let tr = layer.transform(comp.width.into(), comp.height.into())?;
+            let base = if opacity { tr.opacity_percent.value } else { tr.rotation_degrees.value };
+            keys = formula::scalar(expr, base, comp.time_base.timescale)?;
+            if keys.len() > 1 && !formula::zero_clock(comp) {
+                return None;
+            }
+            (keys.first()?.1, 0.)
+        };
+        if opacity && (!(0.0..=100.).contains(&value) || keys.iter().any(|k| !(0.0..=100.).contains(&k.1))) {
+            return None;
+        }
+        if flags.disabled() {
+            continue;
+        }
+        if keys.len() == 1 {
+            keys.clear();
+        }
+        if opacity {
+            result.opacity = Some(value);
+            result.opacity_rate = rate;
+            result.opacity_keys = keys;
+        } else {
+            result.rotation = Some(value);
+            result.rotation_rate = rate;
+            result.rotation_keys = keys;
         }
     }
     Some(result)

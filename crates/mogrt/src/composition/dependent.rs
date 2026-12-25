@@ -32,7 +32,10 @@ fn reference(raw: &[u8]) -> Option<(Option<&str>, Selector<'_>)> {
         let (comp, rest) = quoted(text.strip_prefix("comp(")?.trim_ascii_start())?;
         (Some(comp), rest.strip_prefix(')')?)
     };
-    let arg = rest.strip_prefix(".layer(")?.strip_suffix(").text.sourceText")?.trim_ascii();
+    let rest = rest.strip_suffix(".toString()").unwrap_or(rest);
+    let rest = rest.strip_suffix(".value").unwrap_or(rest);
+    let layer = rest.strip_prefix(".layer(")?;
+    let arg = layer.strip_suffix(").text.sourceText").or_else(|| layer.strip_suffix(").text(\"Source Text\")"))?.trim_ascii();
     let layer = if arg.starts_with(['"', '\'']) {
         let (name, tail) = quoted(arg)?;
         if !tail.is_empty() {
@@ -72,12 +75,28 @@ pub(super) fn resolve(comps: &graph::Index<'_, '_>, root: u32, source: Target) -
         return Err("target");
     }
     let p = controller.source_text_property().ok_or("controller_property")?;
-    if p.is_animated()
-        || p.chunk().child(b"Utf8").is_some()
-        || p.expression_flags().is_some_and(|f| f.byte_120 == 1)
-        || controller.text_document_count() != 1
-    {
-        return Err("controller_expression");
+    if p.is_animated() || controller.text_document_count() != 1 {
+        return Err("controller_keyframes");
+    }
+    if p.chunk().child(b"Utf8").is_some() || p.expression_flags().is_some_and(|f| f.byte_120 == 1) {
+        let flags = p.expression_flags().ok_or("controller_flags")?;
+        if flags.byte_120 != 1 || flags.byte_119 > 1 {
+            return Err("controller_flags");
+        }
+        if !flags.disabled() {
+            let text = expression(controller).and_then(super::formula::body).ok_or("controller_expression")?;
+            if !matches!(text, "value" | "value.toString()") {
+                return Err(if matches!(text, "value.toUpperCase()" | "value.toString().toUpperCase()") {
+                    "controller_uppercase"
+                } else if text.contains(".toUpperCase(") {
+                    "controller_uppercase_expression"
+                } else if text.contains(".toLowerCase(") {
+                    "controller_lowercase_expression"
+                } else {
+                    "controller_expression"
+                });
+            }
+        }
     }
     let comp_name = src.name().filter(|name| comps.values().filter(|c| c.name().as_ref() == Some(name)).count() == 1);
     let name = controller.name().filter(|name| src.layers().filter(|l| l.name().as_ref() == Some(name)).count() == 1);
@@ -126,13 +145,14 @@ mod tests {
     fn only_whole_direct_references() {
         assert_eq!(reference(br#"thisComp.layer("A").text.sourceText;"#), Some((None, Selector::Name("A"))));
         assert_eq!(reference(b"comp('B').layer(2).text.sourceText"), Some((Some("B"), Selector::Index(2))));
+        assert_eq!(reference(b"thisComp.layer(1).text.sourceText.value"), Some((None, Selector::Index(1))));
         for bad in [
             "thisComp.layer(0).text.sourceText",
             "thisComp.layer(01).text.sourceText",
             "thisComp.layer(index).text.sourceText",
             "thisComp.layer(1).text.sourceText;call()",
             "thisComp.layer('A'+x).text.sourceText",
-            "thisComp.layer(1).text.sourceText.value",
+            "thisComp.layer(1).text.sourceText.value.foo",
         ] {
             assert!(reference(bad.as_bytes()).is_none());
         }
