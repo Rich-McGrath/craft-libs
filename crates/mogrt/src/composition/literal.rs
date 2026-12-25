@@ -264,7 +264,25 @@ fn inspect(layer: Layer<'_, '_>, leaf: bool, partial: bool, dependent: bool, com
             Some(())
         };
         if parse().is_none() {
-            if leaf || !partial || raw.len() > 4096 || raw.is_empty() || raw.contains(&0) || std::str::from_utf8(raw).is_err() {
+            if !partial || raw.len() > 4096 || raw.is_empty() || raw.contains(&0) || std::str::from_utf8(raw).is_err() {
+                return None;
+            }
+            // Unrelated animators and expression-driven geometry can still
+            // retain their authored tracks in a partial projection. Never
+            // accept an invalid literal as an opacity or rotation value.
+            if auxiliary {
+                result.skipped_animation = true;
+                continue;
+            }
+            if leaf {
+                let vector = ["ADBE Position", "ADBE Scale", "ADBE Anchor Point"].iter().any(|name| is_target(name).is_some());
+                let scalar = ["ADBE Rotate Z", "ADBE Opacity"].iter().any(|name| is_target(name).is_some());
+                let expr = std::str::from_utf8(raw).ok()?;
+                let referenced = ["thisComp.", "thisLayer.", "effect(", "comp(", "transform.", "wiggle("].iter().any(|token| expr.contains(token));
+                if vector || (scalar && (p.is_animated() || referenced)) {
+                    result.skipped_animation = true;
+                    continue;
+                }
                 return None;
             }
             let remap = !transform_only

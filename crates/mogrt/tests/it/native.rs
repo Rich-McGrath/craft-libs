@@ -374,14 +374,14 @@ fn original_opacity_projects_clamped_segments_and_preserves_strict_rejection() {
 #[test]
 fn original_text_position_ramp_retains_exact_composition_clock() {
     use craft_aep::{Body, Chunk, PropNode};
-    fn inject(c: &mut Chunk<'static>, target: &Chunk<'static>) -> bool {
+    fn inject(c: &mut Chunk<'static>, target: &Chunk<'static>, expr: &[u8]) -> bool {
         if c != target {
-            return c.children_mut().iter_mut().any(|v| inject(v, target));
+            return c.children_mut().iter_mut().any(|v| inject(v, target, expr));
         }
         let Body::List { children, .. } = &mut c.body else { panic!() };
         let Body::Data(b) = &mut children.iter_mut().find(|v| v.is(b"tdb4")).unwrap().body else { panic!() };
         b.to_mut()[120] = 1;
-        children.push(Chunk::data(*b"Utf8", b"linear(time,0.5,2,[100,200],[600,400])".to_vec()));
+        children.push(Chunk::data(*b"Utf8", expr.to_vec()));
         true
     }
     let Some(mut report) = original("Export5/Expression28.mogrt") else { return };
@@ -392,9 +392,18 @@ fn original_text_position_ramp_retains_exact_composition_clock() {
     let l = comp.layers().find(|l| l.text_document().is_some()).unwrap();
     let PropNode::Property(prop) = l.properties().unwrap().find(&["ADBE Transform Group", "ADBE Position"]).unwrap() else { panic!() };
     let target = prop.chunk().as_chunk().unwrap().clone().into_owned();
-    assert!(f.chunks.iter_mut().any(|v| inject(v, &target)));
+    let mut extra = f.clone();
+    assert!(extra.chunks.iter_mut().any(|v| inject(v, &target, b"wiggle(1,2)")));
+    assert!(f.chunks.iter_mut().any(|v| inject(v, &target, b"linear(time,0.5,2,[100,200],[600,400])")));
     *bytes = craft_aep::write(&f).unwrap().into();
     assert!(decode(&report).is_err());
     let c = craft_mogrt::composition::text_tracks(&report).unwrap();
     assert_eq!(c.layers[0].positions, [(15360, [100., 200.]), (61440, [600., 400.])]);
+    assert!(!c.layers[0].omitted_animation());
+    let Some(craft_mogrt::Project::Aep { bytes, .. }) = &mut report.template.project else { panic!() };
+    *bytes = craft_aep::write(&extra).unwrap().into();
+    assert!(decode(&report).is_err());
+    let partial = craft_mogrt::composition::text_tracks(&report).unwrap();
+    assert!(partial.layers[0].positions.is_empty());
+    assert!(partial.layers[0].omitted_animation());
 }
