@@ -139,6 +139,7 @@ fn active_effects(layer: craft_aep::Layer<'_, '_>) -> bool {
 
 #[derive(Default)]
 struct PlateMotion {
+    path: Vec<craft_aep::PathVertex>,
     opacity: Vec<(i32, f64)>,
     sizes: super::formula::Motion,
     group: super::formula::Motion,
@@ -271,6 +272,33 @@ fn plates<'f, 'a>(
             }
         }
         let PropNode::Group(contents) = v.get("ADBE Vectors Group")? else { return None };
+        // One closed, filled path can be projected directly. Its handles
+        // are absolute layer points until the receiver transform is applied.
+        if groups.len() == 1 && shape.items.iter().any(|i| matches!(i, craft_aep::ShapeItem::Path { .. })) {
+            use craft_aep::ShapeItem;
+            let mut alpha = None;
+            for item in &shape.items {
+                match item {
+                    ShapeItem::Path { paths, .. } if motion.path.is_empty() => {
+                        let [s] = paths.as_slice() else { return None };
+                        if s.open || s.closed_flag != 1 || !(2..=512).contains(&s.vertex_count()) || !s.points.len().is_multiple_of(3) {
+                            return None;
+                        }
+                        motion.path = s.vertices((1., 1.));
+                    }
+                    ShapeItem::Fill { color: Some(c), .. } if alpha.is_none() && c.source == ValueSource::Stored => alpha = Some(c.value[0] as f32),
+                    ShapeItem::GradientFill { .. } => omitted.push("matte_gradient_alpha"),
+                    ShapeItem::Stroke { .. } => omitted.push("matte_stroke"),
+                    _ => return None,
+                }
+            }
+            if !matches!(shape.position.source, ValueSource::Default | ValueSource::Stored) {
+                return None;
+            }
+            omitted.push("matte_bezier_path");
+            motions.push(motion);
+            return Some(([0.; 2], shape.position.value, alpha?));
+        }
         let PropNode::Group(rect) = contents.get("ADBE Vector Shape - Rect")? else { return None };
         let Some(craft_aep::ShapeItem::Rect { size: Some(size), .. }) = shape.items.first_mut() else { return None };
         let Some(craft_aep::ShapeDetail::RectPosition { position, .. }) = shape.details.first_mut() else { return None };
@@ -350,7 +378,23 @@ fn shape_features(l: craft_aep::Layer<'_, '_>, reasons: &mut Vec<&'static str>) 
         tag("multiple_groups")
     }
     for g in groups.iter().take(16) {
+        if g.items.iter().filter(|i| matches!(i, ShapeItem::Path { .. })).count() > 1 {
+            tag("matte_multiple_paths");
+        }
         for item in g.items.iter().take(16) {
+            if let ShapeItem::Path { paths, .. } = item {
+                match paths.as_slice() {
+                    [] => tag("matte_path_empty"),
+                    [s] if s.open || s.closed_flag != 1 => tag("matte_path_open"),
+                    [s] if !(2..=512).contains(&s.vertex_count()) || !s.points.len().is_multiple_of(3) => tag("matte_path_limit"),
+                    _ => (),
+                }
+            }
+            if let ShapeItem::Fill { color: Some(c), .. } = item
+                && c.source != ValueSource::Stored
+            {
+                tag("matte_fill_unstored");
+            }
             if let ShapeItem::Stroke { stroke, .. } = item {
                 if stroke.width.is_none() {
                     tag("default_width")
@@ -430,8 +474,10 @@ fn describe<'f, 'a>(
     let Some(info) = l.header() else { return vec!["header"] };
     let mut reasons = Vec::new();
     match mode {
-        MatteMode::Alpha | MatteMode::AlphaInverted => (),
-        MatteMode::Luma | MatteMode::LumaInverted => reasons.push("luma"),
+        MatteMode::Alpha => (),
+        MatteMode::AlphaInverted => reasons.push("matte_inverse"),
+        MatteMode::Luma => reasons.push("luma"),
+        MatteMode::LumaInverted => reasons.extend(["luma", "matte_inverse"]),
         _ => reasons.push("mode"),
     }
     for (blocked, tag) in [
@@ -603,9 +649,19 @@ impl Rectangle {
             _ => return None,
         };
         let info = l.header()?;
-        let effects = active_effects(l);
+        // Controllers publish values to expressions, but do not contribute
+        // pixels to an alpha matte. Expression coverage is checked below.
+        let effects = active_effects(l)
+            && l.effects().iter().any(|e| {
+                e.enabled() != Some(false)
+                    && !matches!(
+                        e.match_name(),
+                        "ADBE Color Control" | "ADBE Slider Control" | "ADBE Checkbox Control" | "ADBE Point Control" | "ADBE Angle Control"
+                    )
+            });
         if effects {
             trace.details.push("matte_active_effect");
+            trace.details.extend(effect_channels(p, l, true));
         }
         for (blocked, reason) in [
             (info.is_three_d(), "matte_3d"),
@@ -703,7 +759,7 @@ impl Rectangle {
                         return None;
                     }
                     let child = Self::single_child(p, &comp, h, window.source)?;
-                    if !child.additional.is_empty() {
+                    if !child.additional.is_empty() || child.motions.iter().any(|m| !m.path.is_empty()) {
                         return None;
                     }
                     omitted.extend_from_slice(&child.omitted);
@@ -957,6 +1013,9 @@ impl Rectangle {
         if times.len() > 512 {
             return None;
         }
+        if self.motions.get(self.part).is_some_and(|m| m.path.len() * times.len() > 8192) {
+            return None;
+        }
         let mut keys = vec![];
         let mut edges = vec![];
         for t in times {
@@ -1022,8 +1081,7 @@ impl Rectangle {
     fn vertices(&self, origin: XY, pos: XY, [sx, sy]: XY, angle: f64, t: i32) -> Option<Vec<[f64; 6]>> {
         let scale = sample(&self.scales, self.scale, t, pair);
         let rotation = sample(&self.rotations, self.rotation, t, |a, b, f| a + (b - a) * f);
-        let mut points = vec![];
-        for [x, y] in self.local_corners(t)? {
+        let project = |[x, y]: XY| {
             let a = turn([x * scale[0], y * scale[1]], rotation);
             let pt = [a[0] + pos[0], a[1] + pos[1]];
             let projected = self.parent.as_ref().map_or(pt, |p| inherit(p, t, pt));
@@ -1032,7 +1090,27 @@ impl Rectangle {
             if !(x.abs() <= 100_000. && y.abs() <= 100_000.) {
                 return None;
             }
-            points.push([x, y, 0., 0., 0., 0.]);
+            Some([x, y])
+        };
+        let mut points = vec![];
+        if let Some(m) = self.motions.get(self.part).filter(|m| !m.path.is_empty()) {
+            let d = sample(&m.group, [0.; 2], t, pair);
+            let map = |[x, y]: XY| project([x + self.center[0] + d[0], y + self.center[1] + d[1]]);
+            for v in &m.path {
+                let [x, y] = map(v.position)?;
+                let [a, b] = map(v.in_handle)?;
+                let [c, d] = map(v.out_handle)?;
+                let point = [x, y, a - x, b - y, c - x, d - y];
+                if point.iter().any(|v| v.abs() > 100_000.) {
+                    return None;
+                }
+                points.push(point);
+            }
+        } else {
+            for p in self.local_corners(t)? {
+                let [x, y] = project(p)?;
+                points.push([x, y, 0., 0., 0., 0.]);
+            }
         }
         Some(points)
     }
@@ -1062,7 +1140,18 @@ fn matte_corners_follow_relative_position_and_scale() {
     let pts = rect.vertices([50., 20.], [100., 50.], [2., 3.], 0., 0);
     assert!(pts.is_some_and(|p| p[0][..2] == [0., 0.] && p[2][..2] == [50., 20.]));
     assert!(rect.vertices([0.; 2], [0.; 2], [0., 1.], 0., 0).is_none());
-    let moving = Rectangle { scales: vec![(0, [1., 1.]), (100, [3., -3.])], rotations: vec![(0, 0.), (100, 180.)], ..rect };
+    let path = vec![
+        craft_aep::PathVertex { position: [12., 6.], in_handle: [8., 0.], out_handle: [16., 12.] },
+        craft_aep::PathVertex { position: [36., 6.], in_handle: [36., 6.], out_handle: [36., 6.] },
+        craft_aep::PathVertex { position: [12., 30.], in_handle: [12., 30.], out_handle: [12., 30.] },
+    ];
+    let group = vec![(0, [0.; 2]), (10, [12., 6.])];
+    let curve = Rectangle { motions: vec![PlateMotion { path, group, ..Default::default() }], ..rect };
+    let pts = curve.vertices([50., 20.], [100., 50.], [2., 3.], 0., 0);
+    assert!(pts.is_some_and(|v| v[0] == [31., 12., -2., -2., 2., 2.]));
+    let pts = curve.vertices([50., 20.], [100., 50.], [2., 3.], 0., 5);
+    assert!(pts.is_some_and(|v| v.len() == 3 && v[0] == [34., 13., -2., -2., 2., 2.] && v[1] == [46., 13., 0., 0., 0., 0.]));
+    let moving = Rectangle { motions: vec![], scales: vec![(0, [1., 1.]), (100, [3., -3.])], rotations: vec![(0, 0.), (100, 180.)], ..curve };
     let pts = moving.vertices([0.; 2], [0.; 2], [1.; 2], 0., 50);
     assert!(pts.is_some_and(|v| (v[0][0] + 30.).abs() < 1e-6 && (v[0][1] + 100.).abs() < 1e-6));
 }

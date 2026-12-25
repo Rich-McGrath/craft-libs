@@ -15,22 +15,56 @@ fn solid_rect(width: u32, height: u32, argb: [f32; 4]) -> Option<Content> {
     Some(Content::Rectangle { size: [width.into(), height.into()], fill: rgba(argb.map(f64::from))?, stroke: [0.; 4], width: 0. })
 }
 
+// masks::read decodes normalized paths using the canvas. Solids use
+// source dimensions and a centered origin. Only vertices translate.
+fn solid_path(path: &mut [[f64; 6]], canvas: [f64; 2], size: [f64; 2]) -> Result<(), R> {
+    for axis in 0..2 {
+        if canvas[axis] <= 0. || size[axis] <= 0. {
+            return Err(R::Mask);
+        }
+        let ratio = size[axis] / canvas[axis];
+        for v in path.iter_mut() {
+            v[axis] = v[axis] * ratio - size[axis] * 0.5;
+            v[axis + 2] *= ratio;
+            v[axis + 4] *= ratio;
+            if !v.iter().all(|x| x.is_finite() && x.abs() <= 100_000.) {
+                return Err(R::Mask);
+            }
+        }
+    }
+    Ok(())
+}
+
 // Only typed embedded solid sources can supply background colors.
 fn solid<'f, 'a>(p: &Project<'f, 'a>, layer: craft_aep::Layer<'f, 'a>) -> Result<Content, R> {
     let source = p.layer_source(&layer).and_then(|s| s.footage()).filter(|s| s.is_solid).ok_or(R::Source)?;
-    if layer.track_matte().is_some() || !layer.mask_atoms().is_empty() {
-        return Err(R::Mask);
-    }
     let info = layer.header().ok_or(R::LayerHeader)?;
     if info.is_auto_oriented() {
         return Err(R::Transform);
     }
-    if info.is_effects_enabled()
-        && layer.effects().iter().any(|fx| {
-            fx.enabled() != Some(false) && (fx.enabled() != Some(true) || !matches!(fx.match_name(), "ADBE Fill" | "ADBE Tint" | "ADBE Ramp"))
-        })
-    {
-        return Err(R::Effect);
+    if info.is_effects_enabled() {
+        let effects = layer.effects();
+        // Use the same budget as color::project. Controllers can supply
+        // the colors, but do not themselves change pixels.
+        if effects.len() > 128
+            || effects.iter().any(|fx| match fx.enabled() {
+                Some(false) => false,
+                Some(true) => !matches!(
+                    fx.match_name(),
+                    "ADBE Fill"
+                        | "ADBE Tint"
+                        | "ADBE Ramp"
+                        | "ADBE Color Control"
+                        | "ADBE Slider Control"
+                        | "ADBE Checkbox Control"
+                        | "ADBE Point Control"
+                        | "ADBE Angle Control"
+                ),
+                None => true,
+            })
+        {
+            return Err(R::Effect);
+        }
     }
     solid_rect(source.width, source.height, source.solid_argb.ok_or(R::Source)?).ok_or(R::Source)
 }
@@ -283,7 +317,7 @@ pub(super) fn convert(
     dependent: bool,
 ) -> Result<Layer, R> {
     let window = check(layer, duration, comp.time_base.timescale, partial)?;
-    let (masks, mask_curves) = super::masks::read(layer, comp, window.delay)?;
+    let (mut masks, mask_curves) = super::masks::read(layer, comp, window.delay)?;
     let h = layer.header().ok_or(R::LayerHeader)?;
     let tr = layer.transform(comp.width.into(), comp.height.into()).ok_or(R::Transform)?;
     let plate = if partial && h.layer_type == LayerType::Av { Some(solid(project, layer)?) } else { None };
@@ -302,6 +336,9 @@ pub(super) fn convert(
     // Source anchors use fractions of the plate size. A native rectangle's
     // local origin is already at its center.
     let anchor = if let Some(Content::Rectangle { size: [w, h], .. }) = &plate {
+        for (_, path) in masks.iter_mut().flat_map(|m| &mut m.keys) {
+            solid_path(path, [f64::from(comp.width), f64::from(comp.height)], [*w, *h])?;
+        }
         let [x, y, z] = tr.anchor_px(*w, *h);
         [x - w * 0.5, y - h * 0.5, z]
     } else {
@@ -465,6 +502,13 @@ pub(super) fn convert(
 
 #[cfg(test)]
 mod position_tests {
+    #[test]
+    fn solid_masks_use_source_coordinates_and_relative_handles() {
+        let mut path = [[0., 0., 4., 8., -4., -8.], [1920., 1080., 0., 0., 0., 0.]];
+        assert!(super::solid_path(&mut path, [1920., 1080.], [960., 270.]).is_ok());
+        assert_eq!(path, [[-480., -135., 2., 2., -2., -2.], [480., 135., 0., 0., 0., 0.]]);
+        assert!(super::solid_path(&mut path, [0., 1080.], [960., 270.]).is_err());
+    }
     #[test]
     fn solid_uses_stored_argb_and_real_source_dimensions() {
         use super::{Content, solid_rect};

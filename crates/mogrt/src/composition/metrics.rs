@@ -27,7 +27,9 @@ pub fn graphic_tracks_with_metrics(report: &ReadReport, measure: Measure) -> Opt
 pub(super) fn measure_text(l: craft_aep::Layer<'_, '_>) -> Option<Bounds> {
     use craft_aep::Justification;
     let f = ACTIVE.with_borrow(|a| a.as_ref().map(|v| v.0))?;
-    if l.text_document_count() != 1 || l.source_text_property()?.expression_enabled() == Some(true) {
+    // Partial projections may only have the stored, pre-expression string.
+    // Its measured bounds estimate the default layout, never a live text result.
+    if l.text_document_count() != 1 {
         return None;
     }
     let d = l.text_document()?;
@@ -54,4 +56,12 @@ pub(super) fn measure_text(l: craft_aep::Layer<'_, '_>) -> Option<Bounds> {
         }
     });
     b
+}
+
+impl super::Layer {
+    /// Relative uniform scale at 2^((i-8)/4) times the stored ink width.
+    /// Only available for bounded single-line width expressions.
+    pub fn width_response(&self) -> Option<[f64; 17]> {
+        self.literal.width_response
+    }
 }

@@ -509,11 +509,18 @@ impl Remap {
     }
 }
 
+pub type RadialRamp = ([f32; 4], [f32; 4], [f64; 2], f64);
+
 #[derive(Default, Debug)]
 pub(super) struct Inspection {
     pub width: Option<f64>,
     pub width_keys: Vec<(i32, f64)>,
+    pub width_response: Option<[f64; 17]>,
+    pub glow_sources: [Option<(u32, u32, usize, usize)>; 2],
+    pub glow_end: Option<[f32; 4]>,
+    pub glow: Option<([f32; 4], f64, f64, f64)>,
     pub ramp: Option<([f32; 4], [f32; 4], f64, f64)>,
+    pub radial: Option<RadialRamp>,
     pub fill_source: Option<(u32, u32, usize, usize)>,
     pub fx_channels: std::collections::BTreeSet<&'static str>,
     pub skipped_matte: bool,

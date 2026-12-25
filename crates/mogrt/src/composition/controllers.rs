@@ -142,7 +142,14 @@ fn field<'f, 'a>(
     }
     Some((owner, field.clone()))
 }
-fn clean_color_expression(mut src: &str) -> Option<String> {
+pub(super) fn linked_scalar<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader, s: &str) -> Option<f64> {
+    let body = clean_color_expression(s)?;
+    let track = scalar(&body, |r| read(p, layer, h, r))?;
+    let n = track.first()?.1;
+    (n.is_finite() && track.iter().all(|(_, value)| *value == n)).then_some(n)
+}
+
+pub(super) fn clean_color_expression(mut src: &str) -> Option<String> {
     if src.len() > 4096 {
         return None;
     }
@@ -534,6 +541,12 @@ pub(super) fn apply<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompH
     {
         scan.scale = track;
         scan.projected |= 16;
+        if !spatial_only {
+            scan.width_response = vector_expr::width_response(layer);
+            if scan.width_response.is_some() {
+                scan.fx_channels.insert("scale_width_response");
+            }
+        }
     }
     let Some(group) = layer.properties() else { return };
     let mut key_failure = false;

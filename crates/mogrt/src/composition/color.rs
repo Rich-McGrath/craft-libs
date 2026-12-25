@@ -7,7 +7,29 @@ type Source = (u32, u32, usize, usize);
 type Color = [f32; 4];
 type Paint = (Color, Option<Source>);
 
+#[path = "glow.rs"]
+mod glow;
+#[path = "hsl.rs"]
+mod hsl;
+
 impl Layer {
+    /// Glow A color, radius in layer pixels, gain and normalized threshold.
+    pub fn glow(&self) -> Option<([f32; 4], f64, f64, f64)> {
+        self.literal.glow
+    }
+    /// Second color for an active two-color glow.
+    pub fn glow_end(&self) -> Option<[f32; 4]> {
+        self.literal.glow_end
+    }
+    /// Source composition, layer, effect and parameter for colors A and B.
+    pub fn glow_sources(&self) -> [Option<(u32, u32, usize, usize)>; 2] {
+        self.literal.glow_sources
+    }
+
+    /// Center and edge colors, layer-local center and radius in pixels.
+    pub fn solid_radial(&self) -> Option<literal::RadialRamp> {
+        self.literal.radial
+    }
     /// Static linear ramp on an unmasked solid. The native gradient spans
     /// the layer bounds, so source endpoint spacing is approximate.
     pub fn solid_ramp(&self) -> Option<([f32; 4], [f32; 4], f64, f64)> {
@@ -35,6 +57,20 @@ fn literal_color(s: &str) -> Option<Color> {
     parts.next().is_none().then_some(out)
 }
 
+enum Ramp {
+    Linear(Color, Color, f64, f64),
+    Radial(Color, Color, [f64; 2], f64),
+}
+fn radial_radius(a: [f64; 2], b: [f64; 2]) -> Option<f64> {
+    let radius = (b[0] - a[0]).hypot(b[1] - a[1]);
+    (a.iter().all(|v| v.abs() <= 1_000_000.) && (0.001..=1_000_000.).contains(&radius)).then_some(radius)
+}
+#[test]
+fn radial_distance_uses_layer_pixels() {
+    assert_eq!(radial_radius([10., 50.], [40., 90.]), Some(50.));
+    assert_eq!(radial_radius([10., 50.], [10., 50.]), None);
+    assert_eq!(radial_radius([10., 50.], [f64::NAN, 50.]), None);
+}
 struct Context<'b, 'f, 'a> {
     p: &'b Project<'f, 'a>,
     owner: craft_aep::Layer<'f, 'a>,
@@ -72,7 +108,18 @@ impl Context<'_, '_, '_> {
         let raw =
             x.stored().and_then(|prop| prop.chunk().child(b"Utf8")).and_then(|n| n.bytes()).filter(|v| v.len() <= 4096).ok_or("color_expression")?;
         let s = std::str::from_utf8(raw).map_err(|_| "color_expression")?;
+        self.formula_color(s)
+    }
+    fn formula_color(&self, s: &str) -> Result<Paint, &'static str> {
         if let Some(c) = literal_color(s) {
+            return Ok((c, None));
+        }
+        if s.contains("hslToRgb") {
+            let body = controllers::clean_color_expression(s).ok_or("color_hsl_outer_alias")?;
+            let c = hsl::resolve(&body, |src| {
+                let (_, f, _) = controllers::linked_color(self.p, self.owner, src)?;
+                static_color(&f).ok_or("color_hsl_target")
+            })?;
             return Ok((c, None));
         }
         let (owner, field, slot) = controllers::linked_color(self.p, self.owner, s)?;
@@ -88,7 +135,13 @@ impl Context<'_, '_, '_> {
         Ok((c, src))
     }
 
-    fn ramp(&self, fields: &[EffectParam<'_, '_>], size: [f64; 2]) -> Option<([f32; 4], [f32; 4], f64, f64)> {
+    fn ramp(
+        &self,
+        fields: &[EffectParam<'_, '_>],
+        size: [f64; 2],
+        original: Color,
+        tags: &mut std::collections::BTreeSet<&'static str>,
+    ) -> Result<Ramp, &'static str> {
         let mut points = fields.iter().filter(|f| f.kind == ParamKind::Point);
         let mut colors = fields.iter().filter(|f| f.kind == ParamKind::Color);
         let mut menus = fields.iter().filter(|f| f.kind == ParamKind::Popup);
@@ -99,28 +152,51 @@ impl Context<'_, '_, '_> {
             }
             f.point_px(size[0], size[1])
         };
-        let (a, b) = (point()?, point()?);
-        let first = self.paint(colors.next()?).ok()?.0;
-        let last = self.paint(colors.next()?).ok()?.0;
-        let menu = menus.next()?;
-        if points.next().is_some()
-            || colors.next().is_some()
-            || menus.next().is_some()
-            || menu.is_animated()
-            || expression(menu)
-            || !menu.popup_selected_item()?.eq_ignore_ascii_case("Linear Ramp")
-        {
-            return None;
+        let a = point().ok_or("solid_ramp_point")?;
+        let b = point().ok_or("solid_ramp_point")?;
+        let first = self.paint(colors.next().ok_or("solid_ramp_fields")?)?.0;
+        let last = self.paint(colors.next().ok_or("solid_ramp_fields")?)?.0;
+        let menu = menus.next().ok_or("solid_ramp_menu")?;
+        if points.next().is_some() || colors.next().is_some() || menus.next().is_some() {
+            return Err("solid_ramp_fields");
         }
-        if fields
-            .iter()
-            .filter(|f| matches!(f.kind, ParamKind::FloatSlider | ParamKind::IntSlider | ParamKind::FixedSlider))
-            .any(|f| number(f) != Some(0.))
-        {
-            return None;
+        if menu.is_animated() || expression(menu) {
+            return Err("solid_ramp_shape_driven");
         }
-        let (angle, offset) = ramp_transform(size, a, b)?;
-        Some((first, last, angle, offset))
+        let shape = menu.popup_selected_item().ok_or("solid_ramp_menu")?;
+        let radial = shape.eq_ignore_ascii_case("Radial Ramp");
+        if !radial && !shape.eq_ignore_ascii_case("Linear Ramp") {
+            return Err("solid_ramp_shape");
+        }
+        let mut blend = None;
+        for f in fields.iter().filter(|f| matches!(f.kind, ParamKind::FloatSlider | ParamKind::IntSlider | ParamKind::FixedSlider)) {
+            let v = number(f).ok_or("solid_ramp_mix_driven")?;
+            // Ramp's two controls have distinct stored units. A borrowed
+            // definition may be localized, so the typed ranges disambiguate.
+            if f.name.eq_ignore_ascii_case("Ramp Scatter") || f.valid_max() == Some(512.) {
+                if v != 0. {
+                    tags.insert("solid_ramp_scatter_approximate");
+                }
+            } else if f.name.eq_ignore_ascii_case("Blend With Original") || f.valid_max() == Some(1.) {
+                let Some(max) = f.valid_max().filter(|max| matches!(*max, 1. | 100.)) else { return Err("solid_ramp_blend_units") };
+                if !(0.0..=max).contains(&v) || blend.replace((v / max) as f32).is_some() {
+                    return Err("solid_ramp_blend_range");
+                }
+            } else if v != 0. {
+                return Err("solid_ramp_mix_unknown");
+            }
+        }
+        let blend = blend.unwrap_or(0.);
+        if blend > 0. {
+            tags.insert("solid_ramp_blend");
+        }
+        let first = mix((first, None), (original, None), blend).0;
+        let last = mix((last, None), (original, None), blend).0;
+        if radial {
+            return Ok(Ramp::Radial(first, last, a, radial_radius(a, b).ok_or("solid_ramp_bounds")?));
+        }
+        let (angle, offset) = ramp_transform(size, a, b).ok_or("solid_ramp_bounds")?;
+        Ok(Ramp::Linear(first, last, angle, offset))
     }
 
     fn fill(&self, fields: &[EffectParam<'_, '_>]) -> Result<Filter, &'static str> {
@@ -212,6 +288,9 @@ fn category(name: &str) -> Option<&'static str> {
         "ADBE Glo2" | "ADBE Glow" => "glow",
         "ADBE Ramp" | "ADBE 4ColorGradient" => "gradient",
         "ADBE Color Control" => "color_control",
+        "ADBE Tritone" | "ADBE Colorama" => "color_palette",
+        "ADBE Solid Composite" => "solid_composite_effect",
+        "ADBE Change To Color" | "ADBE Change Color" => "color_replace",
         "ADBE Hue Saturation" | "ADBE Color Balance 2" | "ADBE HUE SATURATION" => "color_adjustment",
         "ADBE Fractal Noise" | "ADBE Turbulent Noise" => "noise_generator",
         "ADBE Stroke" | "ADBE Vegas" => "stroke_effect",
@@ -280,16 +359,144 @@ fn overlay_tags(node: craft_aep::PropNode<'_, '_>, tags: &mut std::collections::
         });
     }
 }
-fn style_tags(owner: craft_aep::Layer<'_, '_>, items: &mut [Layer]) {
-    let Some(craft_aep::PropNode::Group(styles)) = owner.properties().and_then(|p| p.get("ADBE Layer Styles")) else { return };
+fn selector_value(name: &str, value: &[f64], advanced: bool) -> Result<(), &'static str> {
+    match (name, value) {
+        ("ADBE Text Percent Start" | "ADBE Text Percent Offset", [0.]) => Ok(()),
+        ("ADBE Text Percent End" | "ADBE Text Selector Max Amount", [100.]) => Ok(()),
+        ("ADBE Text Range Units" | "ADBE Text Range Mode" | "ADBE Text Range Shape", [1.]) => Ok(()),
+        ("ADBE Text Percent Start" | "ADBE Text Percent End" | "ADBE Text Percent Offset", _) => Err("animator_selector_range"),
+        ("ADBE Text Index Start" | "ADBE Text Index End" | "ADBE Text Index Offset", _) => Err("animator_selector_index"),
+        _ => Err(if advanced { "animator_selector_advanced" } else { "animator_selector_unknown" }),
+    }
+}
+#[test]
+fn text_selector_rejects_partial_ranges_and_unknown_modifiers() {
+    assert!(selector_value("ADBE Text Percent Start", &[0.], false).is_ok());
+    assert!(selector_value("ADBE Text Percent End", &[100.], false).is_ok());
+    for (name, x) in [
+        ("ADBE Text Percent Start", 5.),
+        ("ADBE Text Percent End", 99.),
+        ("ADBE Text Percent Offset", 10.),
+        ("ADBE Text Index End", 100.),
+        ("ADBE Text Selector Max Amount", 37.),
+        ("ADBE Text Range Shape", 2.),
+        ("unknown", 1.),
+    ] {
+        assert!(selector_value(name, &[x], false).is_err());
+    }
+}
+fn default_range(group: craft_aep::PropGroup<'_, '_>) -> Result<(), &'static str> {
+    use craft_aep::PropNode::{Group, Property};
+    let Some(Group(selectors)) = group.get("ADBE Text Selectors") else { return Err("animator_selectors_missing") };
+    let entries = selectors.entries();
+    let [selector] = entries.as_slice() else { return Err("animator_selector_count") };
+    if selector.match_name != "ADBE Text Selector" {
+        return Err("animator_selector_kind");
+    }
+    let Group(range) = selector.node else { return Err("animator_selector_type") };
+    let mut groups = vec![(range, false)];
+    let mut budget = 64usize;
+    while let Some((g, advanced)) = groups.pop() {
+        for entry in g.entries() {
+            budget = budget.checked_sub(1).ok_or("animator_selector_limit")?;
+            if let Group(sub) = entry.node
+                && !advanced
+                && entry.match_name == "ADBE Text Range Advanced"
+            {
+                groups.push((sub, true));
+                continue;
+            }
+            let Property(v) = entry.node else { return Err("animator_selector_other") };
+            if v.expression_enabled() == Some(true) || v.is_animated() {
+                return Err("animator_selector_driven");
+            }
+            if v.flags() == Some(3) {
+                continue;
+            }
+            let value = v.static_value().ok_or("animator_selector_unreadable")?;
+            selector_value(&entry.match_name, &value, advanced)?;
+        }
+    }
+    Ok(())
+}
+fn animator_color(ctx: &Context<'_, '_, '_>, animators: craft_aep::PropGroup<'_, '_>, items: &mut [Layer]) -> Result<(), &'static str> {
+    use craft_aep::PropNode::{Group, Property};
+    let entries = animators.entries();
+    let [entry] = entries.as_slice() else { return Err("animator_fill_multiple") };
+    let Group(group) = entry.node else { return Err("animator_group") };
+    let Some(Group(props)) = group.get("ADBE Text Animator Properties") else { return Err("animator_properties") };
+    let Some(Property(prop)) = props.get("ADBE Text Fill Color") else { return Err("animator_color") };
+    if props.entries().len() != 1 || prop.is_animated() {
+        return Err("animator_fill_stack");
+    }
+    let expr = prop.expression().filter(|s| s.len() <= 4096).ok_or("animator_expression")?;
+    let (color, source) = ctx.formula_color(&expr)?;
+    default_range(group)?;
+    let id = ctx.owner.header().ok_or("animator_owner")?.id;
+    let [item] = items else { return Err("animator_scope") };
+    if item.composition != ctx.id || item.id != id {
+        return Err("animator_scope");
+    }
+    let Content::Text { fill, .. } = &mut item.content else { return Err("animator_scope") };
+    fill[..3].copy_from_slice(&color[..3]);
+    item.literal.fill_source = source;
+    Ok(())
+}
+fn style_tags(ctx: &Context<'_, '_, '_>, owner: craft_aep::Layer<'_, '_>, items: &mut [Layer]) {
+    use craft_aep::PropNode::{Group, Property};
+    let Some(root) = owner.properties() else { return };
     let mut tags = std::collections::BTreeSet::new();
+    if let Some(Group(text)) = root.get("ADBE Text Properties")
+        && let Some(Group(animators)) = text.get("ADBE Text Animators")
+    {
+        for a in animators.entries().into_iter().take(32) {
+            let Group(group) = a.node else { continue };
+            let Some(Group(properties)) = group.get("ADBE Text Animator Properties") else { continue };
+            for p in properties.entries().into_iter().take(32) {
+                tags.insert(match p.match_name.as_str() {
+                    "ADBE Text Fill Color" => match p.node {
+                        Property(v) if v.expression_enabled() == Some(true) => "animator_fill_formula",
+                        Property(v) if v.is_animated() => "animator_fill_keys",
+                        _ => "animator_fill",
+                    },
+                    "ADBE Text Fill Hue" | "ADBE Text Fill Saturation" | "ADBE Text Fill Brightness" => "animator_fill_hsb",
+                    "ADBE Text Stroke Color" => "animator_stroke",
+                    _ => "animator_other",
+                });
+            }
+        }
+        if tags.contains("animator_fill_formula") {
+            tags.insert(match animator_color(ctx, animators, items) {
+                Ok(()) => "animator_fill_estimated",
+                Err(tag) => tag,
+            });
+        }
+    }
+    for item in items.iter_mut() {
+        item.literal.fx_channels.extend(&tags);
+    }
+    tags.clear();
+    let Some(Group(styles)) = root.get("ADBE Layer Styles") else { return };
     for entry in styles.entries().into_iter().take(32) {
         let tag = match entry.match_name.trim_end_matches("/enabled") {
             "solidFill" => {
                 overlay_tags(entry.node, &mut tags);
                 "style_color_overlay"
             }
-            "gradientFill" => "style_gradient_overlay",
+            "gradientFill" => {
+                if let Group(g) = entry.node {
+                    for e in g.entries().into_iter().take(32) {
+                        tags.insert(match e.match_name.as_str() {
+                            "gradientFill/gradient" => "overlay_gradient_record",
+                            "gradientFill/enabled" => "overlay_gradient_switch",
+                            "gradientFill/opacity" => "overlay_gradient_opacity",
+                            "gradientFill/angle" => "overlay_gradient_angle",
+                            _ => "overlay_gradient_other",
+                        });
+                    }
+                }
+                "style_gradient_overlay"
+            }
             "dropShadow" => "style_shadow",
             "outerGlow" | "innerGlow" => "style_glow",
             "frameFX" => "style_stroke",
@@ -310,7 +517,7 @@ fn style_tags(owner: craft_aep::Layer<'_, '_>, items: &mut [Layer]) {
 }
 
 fn unresolved_color(p: &Project<'_, '_>, fx: &craft_aep::Effect<'_, '_>) -> Option<&'static str> {
-    if matches!(fx.match_name(), "ADBE Fill" | "ADBE Tint" | "ADBE Color Control" | "ADBE Drop Shadow") {
+    if matches!(fx.match_name(), "ADBE Fill" | "ADBE Tint" | "ADBE Color Control" | "ADBE Drop Shadow" | "ADBE Glo2" | "ADBE Glow") {
         return None;
     }
     let mut found = false;
@@ -381,7 +588,7 @@ pub(in super::super) fn project<'f, 'a>(
     _h: &CompHeader,
     items: &mut [Layer],
 ) {
-    style_tags(owner, items);
+    style_tags(&Context { p, owner, comps, slot: 0, id }, owner, items);
     if !owner.header().is_some_and(|h| h.is_effects_enabled()) {
         return;
     }
@@ -393,26 +600,114 @@ pub(in super::super) fn project<'f, 'a>(
         if fx.enabled() != Some(true) {
             continue;
         }
-        for tag in [category(fx.match_name()), unresolved_color(p, fx)].into_iter().flatten() {
-            for item in items.iter_mut() {
+        if items.iter().any(|item| item.composition != id) {
+            let tag = match fx.match_name() {
+                "ADBE Fill" => "ancestor_fill",
+                "ADBE Tint" => "ancestor_tint",
+                "ADBE Ramp" => "ancestor_ramp",
+                "ADBE Glo2" | "ADBE Glow" => "ancestor_glow",
+                "ADBE Color Control" => "ancestor_color_control",
+                name => category(name).unwrap_or("ancestor_other_effect"),
+            };
+            for item in items.iter_mut().filter(|item| item.composition != id) {
                 item.literal.fx_channels.insert(tag);
             }
         }
+        for tag in [category(fx.match_name()), unresolved_color(p, fx)].into_iter().flatten() {
+            for item in items.iter_mut() {
+                // The dedicated solid path reports its own exact outcome. Do
+                // not mark a successfully evaluated HSL ramp unresolved.
+                if fx.match_name() == "ADBE Ramp"
+                    && tag.starts_with("unresolved_color_")
+                    && matches!(item.content, Content::Rectangle { .. })
+                    && item.composition == id
+                    && owner.header().is_some_and(|h| h.id == item.id && h.layer_type == craft_aep::LayerType::Av)
+                {
+                    continue;
+                }
+                item.literal.fx_channels.insert(tag);
+            }
+        }
+        if matches!(fx.match_name(), "ADBE Glo2" | "ADBE Glow") {
+            let ctx = Context { p, owner, comps, slot, id };
+            glow::project(&ctx, &p.effect_params(fx), items, _h);
+            continue;
+        }
         if fx.match_name() == "ADBE Ramp" {
             for item in items.iter_mut() {
-                let Content::Rectangle { size, .. } = &item.content else { continue };
+                let Content::Rectangle { size, fill, .. } = &item.content else { continue };
                 if item.composition != id || owner.header().is_none_or(|h| h.id != item.id || h.layer_type != craft_aep::LayerType::Av) {
                     continue;
                 }
                 let ctx = Context { p, owner, comps, slot, id };
-                if effects.iter().filter(|fx| fx.enabled() != Some(false)).count() == 1
-                    && let Some(ramp) = ctx.ramp(&p.effect_params(fx), *size)
-                {
-                    item.literal.ramp = Some(ramp);
-                    item.literal.skipped_effects = false;
-                    item.literal.fx_channels.insert("solid_linear_ramp");
+                let ramp = if effects.iter().enumerate().any(|(i, fx)| {
+                    i != slot
+                        && fx.enabled() != Some(false)
+                        && !matches!(
+                            fx.match_name(),
+                            "ADBE Color Control" | "ADBE Slider Control" | "ADBE Checkbox Control" | "ADBE Point Control" | "ADBE Angle Control"
+                        )
+                }) {
+                    Err("solid_ramp_stack")
                 } else {
-                    item.literal.skipped_animation = true;
+                    let fields = p.effect_params(fx);
+                    let ramp = ctx.ramp(&fields, *size, *fill, &mut item.literal.fx_channels);
+                    if ramp.is_err() {
+                        for f in fields.iter().filter(|f| f.kind == ParamKind::Color).take(2) {
+                            if let Err(tag) = ctx.paint(f) {
+                                item.literal.fx_channels.insert("solid_ramp_color");
+                                item.literal.fx_channels.insert(tag);
+                                if let Some(s) = f.stored().and_then(|v| v.expression()).filter(|s| s.len() <= 4096) {
+                                    for (token, kind) in [
+                                        ("effect(", "color_effect_path"),
+                                        ("if", "color_if"),
+                                        ("?", "color_choice"),
+                                        ("value", "color_value_ref"),
+                                        ("linear(", "color_linear"),
+                                        ("rgbToHsl(", "color_rgb_to_hsl"),
+                                        (";", "color_statement"),
+                                        ("*=", "color_scale_assign"),
+                                        ("]", "color_index"),
+                                        ("var ", "color_declared"),
+                                        ("Math.", "color_math"),
+                                        ("[0]", "color_hue"),
+                                        ("[1]", "color_sat"),
+                                        ("[2]", "color_light"),
+                                        ("[3]", "color_alpha"),
+                                        (",", "color_list"),
+                                        ("hslToRgb(", "color_hsl"),
+                                        ("*", "color_mul"),
+                                        ("+", "color_add"),
+                                        ("-", "color_sub"),
+                                        ("=", "color_assign"),
+                                        ("[", "color_array"),
+                                        ("content(", "color_content"),
+                                    ] {
+                                        if s.contains(token) {
+                                            item.literal.fx_channels.insert(kind);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ramp
+                };
+                match ramp {
+                    Ok(Ramp::Radial(a, b, center, radius)) => {
+                        item.literal.radial = Some((a, b, center, radius));
+                        item.literal.skipped_effects = false;
+                        item.literal.fx_channels.insert("solid_radial_ramp");
+                    }
+                    Ok(Ramp::Linear(a, b, angle, offset)) => {
+                        item.literal.ramp = Some((a, b, angle, offset));
+                        item.literal.skipped_effects = false;
+                        item.literal.fx_channels.insert("solid_linear_ramp");
+                    }
+                    Err(tag) => {
+                        item.literal.fx_channels.insert(tag);
+                        item.literal.skipped_animation = true;
+                    }
                 }
             }
             continue;

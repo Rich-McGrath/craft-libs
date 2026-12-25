@@ -290,7 +290,10 @@ fn recover(
         let layers = projected.into_iter().map(|(_, l)| l).collect::<Vec<_>>();
         for (id, t) in bindings {
             if let Channel::FillSource { effect, parameter } = t.channel
-                && layers.iter().any(|l| l.literal.fill_source == Some((t.composition, t.layer, effect, parameter)))
+                && layers.iter().any(|l| {
+                    let key = Some((t.composition, t.layer, effect, parameter));
+                    l.literal.fill_source == key || l.literal.glow_sources.contains(&key)
+                })
             {
                 controls.insert(id.clone(), *t);
             }

@@ -172,7 +172,7 @@ fn arm(s: &str) -> Option<&str> {
     let s = s.trim_ascii().trim_end_matches(';').trim_ascii_end();
     let s = if let Some(rest) = s.strip_prefix('{') { rest.strip_suffix('}')? } else { s };
     let s = s.trim_ascii().trim_end_matches(';');
-    (!s.contains(';')).then_some(s)
+    Some(s)
 }
 impl<F: FnMut(&str) -> Option<Value>> Eval<F> {
     fn constant(&mut self, s: &str, d: u8) -> Option<f64> {
@@ -181,6 +181,12 @@ impl<F: FnMut(&str) -> Option<Value>> Eval<F> {
         values.iter().all(|k| k.1 == x).then_some(x)
     }
     fn select(&mut self, test: &str, left: &str, right: &str, d: u8) -> Option<Value> {
+        let yes = self.condition(test, d)?;
+        let a = self.expr(left, d)?;
+        let b = self.expr(right, d)?;
+        Some(if yes { a } else { b })
+    }
+    fn condition(&mut self, test: &str, d: u8) -> Option<bool> {
         for op in ["<=", ">=", "==", "!=", "<", ">"] {
             if let Some((a, b)) = test.trim_ascii().split_once(op) {
                 let x = self.constant(a, d)?;
@@ -193,9 +199,7 @@ impl<F: FnMut(&str) -> Option<Value>> Eval<F> {
                     "<" => x < y,
                     _ => x > y,
                 };
-                let a = self.expr(left, d)?;
-                let b = self.expr(right, d)?;
-                return Some(if yes { a } else { b });
+                return Some(yes);
             }
         }
         None
@@ -269,6 +273,11 @@ impl<F: FnMut(&str) -> Option<Value>> Eval<F> {
             };
             return Some(Value::Pair([x, y]));
         }
+        if let Some(arg) = s.strip_prefix("Math.round(") {
+            let n = self.constant(arg.strip_suffix(')')?, depth + 1)?;
+            let floor = n.floor();
+            return n.is_finite().then(|| scalar(if n - floor < 0.5 { floor } else { floor + 1. }));
+        }
         if let Some(i) = arg
             && (s.starts_with("Math.min(") || s.starts_with("Math.max("))
             && s.ends_with(')')
@@ -286,6 +295,35 @@ impl<F: FnMut(&str) -> Option<Value>> Eval<F> {
         }
         (self.lookup)(s)
     }
+    fn bind(&mut self, item: &str) -> Option<()> {
+        let (lhs, rhs) = item.split_once('=')?;
+        let lhs = lhs.trim_ascii();
+        let name = ["var ", "const ", "let "].iter().find_map(|k| lhs.strip_prefix(k)).unwrap_or(lhs).trim_ascii();
+        if self.bindings.len() > 12
+            || name.is_empty()
+            || name.len() > 64
+            || name.as_bytes()[0].is_ascii_digit()
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || matches!(name, "thisComp" | "thisLayer" | "comp" | "effect" | "transform")
+            || self.bindings.iter().any(|(n, _)| n == name)
+        {
+            return None;
+        }
+        let v = self.expr(rhs, 0)?;
+        self.bindings.push((name.into(), v));
+        Some(())
+    }
+    fn branch(&mut self, s: &str) -> Option<Value> {
+        let start = self.bindings.len();
+        let mut items = arm(s)?.split(';').map(str::trim_ascii);
+        let result = items.next_back()?;
+        for item in items {
+            self.bind(item)?;
+        }
+        let value = self.expr(result, 0);
+        self.bindings.truncate(start);
+        value
+    }
     fn run(&mut self, s: &str) -> Option<formula::Motion> {
         if s.len() > 4096 || s.contains("++") || s.contains("--") {
             return None;
@@ -294,10 +332,22 @@ impl<F: FnMut(&str) -> Option<Value>> Eval<F> {
         while !rest.trim_ascii().is_empty() {
             rest = rest.trim_ascii();
             if let Some(test) = rest.strip_prefix("if").and_then(|x| x.trim_ascii_start().strip_prefix('(')) {
-                let (cond, arms) = test.split_once(")")?;
+                let mut level = 0;
+                let end = test.find(|c| {
+                    match c {
+                        '(' => level += 1,
+                        ')' => level -= 1,
+                        _ => {}
+                    }
+                    level < 0
+                })?;
+                let (cond, arms) = (&test[..end], &test[end + 1..]);
                 let (yes, no) = arms.split_once("else")?;
 
-                let Value::Pair([x, y]) = self.select(cond, arm(yes)?, arm(no)?, 0)? else {
+                let take = self.condition(cond, 0)?;
+                let a = self.branch(yes)?;
+                let b = self.branch(no)?;
+                let Value::Pair([x, y]) = (if take { a } else { b }) else {
                     return None;
                 };
                 return crate::composition::layers::join_positions(&x, &y);
@@ -310,24 +360,66 @@ impl<F: FnMut(&str) -> Option<Value>> Eval<F> {
                 };
                 return crate::composition::layers::join_positions(&x, &y);
             }
-            let (lhs, rhs) = item.split_once('=')?;
-            let lhs = lhs.trim_ascii();
-            let name = ["var ", "const ", "let "].iter().find_map(|k| lhs.strip_prefix(k)).unwrap_or(lhs).trim_ascii();
-            if self.bindings.len() > 12
-                || name.is_empty()
-                || name.len() > 64
-                || name.as_bytes()[0].is_ascii_digit()
-                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                || matches!(name, "thisComp" | "thisLayer" | "comp" | "effect" | "transform")
-                || self.bindings.iter().any(|(n, _)| n == name)
-            {
-                return None;
-            }
-            let v = self.expr(rhs, 0)?;
-            self.bindings.push((name.into(), v));
+            self.bind(item)?;
         }
         None
     }
+}
+// Sample only an isolated layer's own width. An outside reference,
+// a nonuniform scale, or a varying clock makes this estimate unavailable.
+fn response(body: &str, width: f64) -> Option<[f64; 17]> {
+    if [".height", ".top", ".left"].iter().any(|k| body.contains(k))
+        || !body.contains("sourceRectAtTime")
+        || !body.contains(".width")
+        || body.len() > 1024
+    {
+        return None;
+    }
+    let mut curve = [0.; 17];
+    for (i, sample) in curve.iter_mut().enumerate() {
+        let w = width * 2f64.powf((i as f64 - 8.) / 4.);
+        let mut eval = Eval {
+            bindings: vec![],
+            budget: 64,
+            lookup: |s: &str| {
+                let field = s.strip_prefix("thisLayer.").unwrap_or(s).strip_prefix("sourceRectAtTime(")?;
+                let (args, tail) = field.split_once(')')?;
+                if !matches!(args.trim_ascii(), "" | "0" | "time" | "time, false" | "time,false") {
+                    return None;
+                }
+                match tail {
+                    ".width" => Some(scalar(w)),
+                    "" => Some(Value::Box([0., 0., w, 0.])),
+                    _ => None,
+                }
+            },
+        };
+        let result = eval.run(body)?;
+        let [(_, [x, y])] = result.as_slice() else { return None };
+        if x != y || !(0.1..=1000.).contains(x) {
+            return None;
+        }
+        *sample = *x;
+    }
+    let base = curve[8];
+    if curve[0] == curve[16] || curve.windows(2).any(|p| p[1] > p[0]) {
+        return None;
+    }
+    Some(curve.map(|v| v / base))
+}
+
+pub(super) fn width_response(layer: Layer<'_, '_>) -> Option<[f64; 17]> {
+    let PropNode::Property(prop) = layer.properties()?.find(&["ADBE Transform Group", "ADBE Scale"])? else { return None };
+    let body = std::str::from_utf8(prop.chunk().child(b"Utf8")?.bytes()?).ok()?;
+    response(body, super::super::measure_text(layer)?[2])
+}
+
+#[test]
+fn width_response_requires_monotone_uniform_self_fit() -> Result<(), &'static str> {
+    let c = response("w=thisLayer.sourceRectAtTime().width; n=Math.min(100,10000/w); [n,n]", 100.).ok_or("missing curve")?;
+    assert_eq!([c[0], c[8], c[12], c[16]], [1., 1., 0.5, 0.25]);
+    assert!(response("w=sourceRectAtTime().width;[w,w]", 100.).is_none());
+    Ok(())
 }
 pub(super) fn resolve<'f, 'a>(
     p: &Project<'f, 'a>,
@@ -480,6 +572,9 @@ pub(super) fn diagnostics<'f, 'a>(
         return None;
     }
     let body = std::str::from_utf8(raw).ok()?;
+    if !position && body.contains("sourceRectAtTime") && layer.source_text_property().is_some_and(|t| t.expression_enabled() == Some(true)) {
+        scan.fx_channels.insert("scale_text_expression");
+    }
     let expanded = super::alias::expand(body);
     metric_tags(
         expanded.as_deref().unwrap_or(body),
@@ -503,6 +598,21 @@ pub(super) fn diagnostics<'f, 'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn width_branch_locals_are_isolated() {
+        let mut e = Eval { budget: 64, bindings: vec![], lookup: |_: &str| None };
+        assert_eq!(e.run("w=240; if (w>100) {r=Math.round(100/w*100); [r,r]} else {r=100;[r,r]}"), Some(vec![(0, [42., 42.])]));
+        assert_eq!(e.bindings.len(), 1);
+    }
+    #[test]
+    fn rounded_fit_uses_js_ties_and_nested_condition() {
+        let mut e = Eval { budget: 64, bindings: vec![], lookup: |_: &str| None };
+        assert_eq!(
+            e.run("w=200; n=Math.round(10100/w); if (Math.round(w)>100) {[n, Math.round(-1.5)];} else {[100,100];}"),
+            Some(vec![(0, [51., -1.])])
+        );
+        assert!(e.run("Math.round(1/0)").is_none());
+    }
     #[test]
     fn bounded_scale_conditionals_use_both_dimensions() {
         let mut e = Eval { budget: 64, bindings: vec![("value".into(), pair([100., 100.]))], lookup: |_: &str| None };

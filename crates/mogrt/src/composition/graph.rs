@@ -302,7 +302,8 @@ fn visit(
             let layers::Axes { width, widths, keys } = layers::expression_axes(&scan, layers::Axes { width, widths, keys });
             let rotation = parent::expression_angles(&scan, &mut extra, t.rotation_degrees.value, &h)?;
             let inherited = scan.opacity.or_else(|| authored_fades.first().map(|k| k.1)).unwrap_or(t.opacity_percent.value);
-            let mut fades = if authored_fades.is_empty() { scan.opacity_keys.clone() } else { authored_fades };
+            let uses_expression_fades = authored_fades.is_empty();
+            let mut fades = if uses_expression_fades { scan.opacity_keys.clone() } else { authored_fades };
             if scan.opacity_rate != 0. {
                 if !super::formula::zero_clock(&h) || duration.den <= 0 {
                     return Err(R::ParentExpression);
@@ -331,6 +332,20 @@ fn visit(
             let child_scope = Scope { duration: window.source, ..scope };
             for mut l in visit(p, comps, child, seen, depth + 1, child_scope)? {
                 window.apply(&mut l)?;
+                // An opacity formula rejected by the literal parser may have
+                // been resolved by a published controller. Check each parent
+                // separately before the flattened channel flags are merged.
+                if partial
+                    && matches!(l.content, super::Content::Rectangle { .. })
+                    && scan.skipped_parent_expression
+                    && scan.omitted_channels().contains(&"opacity")
+                {
+                    l.literal.fx_channels.insert(if scan.opacity.is_some() && scan.projected & 2 != 0 && uses_expression_fades {
+                        "solid_parent_opacity_projected"
+                    } else {
+                        "solid_parent_opacity_unresolved"
+                    });
+                }
                 l.literal.inherit(&scan, scan.animated > accounted, partial && info.is_auto_oriented(), partial && !layer.effects().is_empty());
                 let m = sampled::Motion {
                     anchor: a,
