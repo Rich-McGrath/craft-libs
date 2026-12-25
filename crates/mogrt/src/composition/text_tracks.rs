@@ -217,7 +217,12 @@ fn recover(
                     }
                     let dependent = dest != *target;
                     for (path, order) in paths {
-                        let mut selected = match graph::flatten(&project, &comps, root, graph::Scope { duration, path: Some(&path), dependent }) {
+                        let mut selected = match graph::flatten(
+                            &project,
+                            &comps,
+                            root,
+                            graph::Scope { duration, path: Some(&path), dependent, shape_group: None },
+                        ) {
                             Ok(layers) => layers,
                             Err(e) => {
                                 failure.get_or_insert(e.code());
@@ -317,7 +322,7 @@ fn recover(
         if !seen.insert(id) {
             return None;
         }
-        let Ok(mut layer) = layers::convert(&project, l, &h, duration, true, false) else { continue };
+        let Ok(mut layer) = layers::convert(&project, l, &h, duration, true, false, None) else { continue };
         layer.composition = root;
         controls.insert(id.to_owned(), Target { composition: root, layer: info.id, channel: Channel::Text });
         tracks.push(layer);

@@ -136,6 +136,14 @@ pub struct ShapeGroup {
     pub details: Vec<ShapeDetail>,
 }
 
+impl ShapeGroup {
+    /// Decode one shape group from an explicitly selected vector-group node.
+    /// Nested groups stay as items so callers can bound traversal depth.
+    pub fn from_group(group: PropGroup<'_, '_>) -> Option<Self> {
+        matches!(group.get("ADBE Vectors Group"), Some(PropNode::Group(_))).then(|| group_of(&group))
+    }
+}
+
 const COLOR_SCALE: f64 = 1.0 / 255.0;
 
 fn number(group: &PropGroup<'_, '_>, name: &str) -> Option<Tracked<f64>> {

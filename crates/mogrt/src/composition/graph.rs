@@ -125,6 +125,7 @@ pub(super) struct Scope<'s> {
     pub duration: Rational,
     pub path: Option<&'s [u32]>,
     pub dependent: bool,
+    pub shape_group: Option<(usize, usize)>,
 }
 
 type Route = (Vec<u32>, Vec<usize>);
@@ -227,7 +228,7 @@ fn visit(
         // Only an explicitly selected partial leaf can be a solid. Normal
         // composition traversal still requires an actual nested composition.
         if info.layer_type != LayerType::Av || scope.path.is_some_and(|path| path.len() == depth + 1) {
-            let mut value = layers::convert(p, layer, &h, duration, scope.path.is_some(), scope.dependent)?;
+            let mut value = layers::convert(p, layer, &h, duration, scope.path.is_some(), scope.dependent, scope.shape_group)?;
             value.composition = id;
             out.push(value);
         } else {

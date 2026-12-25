@@ -14,16 +14,18 @@ pub fn gradient_status(group: PropGroup<'_, '_>) -> &'static str {
     let mut pending = false;
     let mut closed = false;
     for (i, child) in group.chunk().children().enumerate() {
-        if i >= 256 || child.is_opaque_list() {
+        if i >= 256 || closed || child.is_opaque_list() {
             return "gradient_malformed";
         }
         if child.is(b"tdmn") {
-            if pending || closed {
+            if pending {
                 return "gradient_malformed";
             }
-            let Some(raw) = child.bytes() else { return "gradient_malformed" };
+            // A truncated match name could hide an authored override and
+            // incorrectly select the default. See aep-format.md, property tree.
+            let Some(raw) = child.bytes().filter(|data| data.len() == 40) else { return "gradient_malformed" };
             let name = crate::bytes::until_nul(raw);
-            if name.is_empty() || !name.is_ascii() {
+            if name.is_empty() || !name.is_ascii() || raw[name.len()..].iter().any(|&v| v != 0) {
                 return "gradient_malformed";
             }
             if name == COLORS.as_bytes() && std::mem::replace(&mut found, true) {
@@ -36,6 +38,8 @@ pub fn gradient_status(group: PropGroup<'_, '_>) -> &'static str {
                 return "gradient_malformed";
             }
             pending = false;
+        } else if pending {
+            return "gradient_malformed";
         }
     }
     if pending || !closed {
@@ -80,6 +84,19 @@ mod tests {
         assert_eq!(status(vec![]), Some("gradient_malformed"));
         assert_eq!(status(vec![name(COLORS), end()]), Some("gradient_malformed"));
         assert_eq!(status(vec![end(), name(COLORS)]), Some("gradient_malformed"));
+    }
+
+    #[test]
+    fn damaged_match_names_cannot_hide_a_color_record() {
+        let truncated = Chunk::data(*b"tdmn", b"ADBE Vector Grad Colo".to_vec());
+        let damaged = name("ADBE Vector Grad Colo\0s");
+        for bad in [truncated, damaged] {
+            assert_eq!(status(vec![bad, Chunk::list(*b"GCst", vec![]), end()]), Some("gradient_malformed"));
+        }
+        let data = || Chunk::data(*b"tdsb", vec![0; 4]);
+        assert_eq!(status(vec![data(), end()]), Some("gradient_default"));
+        assert_eq!(status(vec![end(), data()]), Some("gradient_malformed"));
+        assert_eq!(status(vec![name(COLORS), data(), Chunk::list(*b"GCst", vec![]), end()]), Some("gradient_malformed"));
     }
 
     #[test]

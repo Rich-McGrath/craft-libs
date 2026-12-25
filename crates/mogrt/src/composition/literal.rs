@@ -519,6 +519,7 @@ pub type RadialRamp = ([f32; 4], [f32; 4], [f64; 2], f64);
 pub(super) struct Inspection {
     pub width: Option<f64>,
     pub width_keys: Vec<(i32, f64)>,
+    pub grid: Option<craft_aep::Grid>,
     pub vector_gradient: Option<VectorGradient>,
     pub vector_blend: Option<&'static str>,
     pub width_response: Option<[f64; 17]>,

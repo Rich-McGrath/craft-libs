@@ -205,7 +205,7 @@ pub fn decode_detailed(report: &ReadReport) -> Result<Composition, DecodeError> 
     let (duration, key_time) = graph::playback(&h, ratio, duration, frame.fps.as_ref())?;
     let root = project.all_items().into_iter().find(|i| i.id() == Some(id) && i.comp().is_some()).ok_or(R::Root)?;
     let controls = bindings::read(root.chunk(), source, false)?.links;
-    let layers = graph::flatten(&project, &comps, id, graph::Scope { duration, path: None, dependent: false })?;
+    let layers = graph::flatten(&project, &comps, id, graph::Scope { duration, path: None, dependent: false, shape_group: None })?;
     if layers.is_empty() {
         return Err(R::Empty.into());
     }

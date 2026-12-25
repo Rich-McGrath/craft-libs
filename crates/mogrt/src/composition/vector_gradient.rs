@@ -150,13 +150,11 @@ pub(in crate::composition) fn read<'f, 'a>(
     layer: craft_aep::Layer<'f, 'a>,
     h: &CompHeader,
     g: &ShapeGroup,
+    owner: craft_aep::PropGroup<'f, 'a>,
     index: usize,
     tags: &mut std::collections::BTreeSet<&'static str>,
 ) -> Result<VectorGradient, &'static str> {
-    let Some(PropNode::Group(props)) = layer
-        .properties()
-        .and_then(|q| q.find(&["ADBE Root Vectors Group", "ADBE Vector Group", "ADBE Vectors Group", "ADBE Vector Graphic - G-Fill"]))
-    else {
+    let Some(PropNode::Group(props)) = owner.find(&["ADBE Vectors Group", "ADBE Vector Graphic - G-Fill"]) else {
         return Err("gradient_properties");
     };
     let status = craft_aep::gradient_status(props);
@@ -230,9 +228,7 @@ pub(in crate::composition) fn read<'f, 'a>(
         other => alpha(other),
     };
     let mut group = Some(1.);
-    if let Some(transform) =
-        layer.properties().and_then(|root| root.find(&["ADBE Root Vectors Group", "ADBE Vector Group", "ADBE Vector Transform Group"]))
-    {
+    if let Some(transform) = owner.get("ADBE Vector Transform Group") {
         let PropNode::Group(transform) = transform else {
             return Err("gradient_transform");
         };

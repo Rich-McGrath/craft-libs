@@ -26,6 +26,7 @@ mod effects;
 mod error;
 mod footage;
 mod gradient;
+mod grid;
 mod header;
 pub mod index;
 mod keys;
@@ -50,6 +51,7 @@ pub use effects::{DefinitionSource, Effect, EffectDefinitions, EffectParam, Laye
 pub use error::AepError;
 pub use footage::{Footage, PsdLayer, SequenceInfo};
 pub use gradient::gradient_status;
+pub use grid::{Grid, grid};
 pub use header::{BlendMode, CompHeader, LayerHeader, LayerType, LightType, Quality, Rational, Renderer};
 pub use index::{Draft, Node, NodeWalk, Nodes, Root, TreeIndex};
 pub use keys::{ExpressionFlags, Interpolation, KeyEase, KeyframeKind, SpatialKey};

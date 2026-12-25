@@ -26,21 +26,21 @@ fn stored_spatial_only(tags: &[&str]) -> bool {
         && !tags.iter().any(|&s| matches!(s, "timing" | "effect" | "orientation" | "unknown"))
 }
 
-// Expand beyond the text ancestors only through full-canvas, identity
+// Expand beyond the text ancestors only through verified full-canvas
 // precomps. Their canvas clip is equivalent to the final canvas clip.
 // Exclude matte sources and soloed-out siblings even if enabled.
-fn full_canvas(comps: &graph::Index<'_, '_>, root: u32, path: &[u32]) -> Option<()> {
+fn full_canvas<'f, 'a>(comps: &graph::Index<'f, 'a>, root: u32, path: &[u32], grid: Option<&Project<'f, 'a>>) -> Result<(), &'static str> {
     use craft_aep::ValueSource::{Default, Stored};
-    let mut comp = comps.get(&root)?;
-    for step in path.iter().take(path.len().checked_sub(1)?) {
-        let h = comp.header()?;
+    let mut comp = comps.get(&root).ok_or("nested_record")?;
+    for step in path.iter().take(path.len().checked_sub(1).ok_or("nested_record")?) {
+        let h = comp.header().ok_or("nested_record")?;
         let mut prev = None;
         let mut solo = false;
         let mut found = None;
         for layer in comp.layers().take(128) {
-            let info = layer.header()?;
+            let info = layer.header().ok_or("nested_record")?;
             if layer.track_matte().is_some_and(|m| m.layer.or(prev) == Some(*step)) {
-                return None;
+                return Err("nested_matte_source");
             }
             prev = Some(info.id);
             solo |= info.is_solo();
@@ -48,38 +48,236 @@ fn full_canvas(comps: &graph::Index<'_, '_>, root: u32, path: &[u32]) -> Option<
                 found = Some(layer);
             }
         }
-        let layer = found?;
-        let info = layer.header()?;
-        if (solo && !info.is_solo())
-            || info.parent_id.is_some()
-            || layer.track_matte().is_some()
-            || !layer.mask_atoms().is_empty()
-            || !layer.effects().is_empty()
-        {
-            return None;
+        let layer = found.ok_or("nested_record")?;
+        let info = layer.header().ok_or("nested_record")?;
+        if solo && !info.is_solo() {
+            return Err("nested_solo");
         }
-        let scan = crate::composition::literal::parent(layer, &h, false).ok()?;
-        if !scan.omitted_channels().is_empty() || !scan.projected_channels().is_empty() || scan.animated != 0 {
-            return None;
+        if info.parent_id.is_some() && grid.is_none() {
+            return Err("nested_parent");
         }
-        let tr = layer.transform(h.width.into(), h.height.into())?;
+        if layer.track_matte().is_some() {
+            return Err("nested_matte");
+        }
+        if !layer.mask_atoms().is_empty() {
+            return Err("nested_masks");
+        }
+        if !super::layers::controls_only(layer) {
+            return Err("nested_effects");
+        }
+        let scan = crate::composition::literal::parent(layer, &h, false).map_err(|_| "nested_formula")?;
+        if !scan.omitted_channels().is_empty() || !scan.projected_channels().is_empty() {
+            return Err("nested_expression");
+        }
+        if scan.animated != 0 {
+            return Err("nested_animation");
+        }
+        let tr = layer.transform(h.width.into(), h.height.into()).ok_or("nested_transform")?;
         if [tr.position.source, tr.anchor_fraction.source, tr.scale_percent.source, tr.rotation_degrees.source, tr.opacity_percent.source]
             .iter()
             .any(|s| !matches!(s, Default | Stored))
-            || tr.position.value != tr.anchor_px(h.width.into(), h.height.into())
-            || tr.scale_percent.value[..2] != [100., 100.]
-            || tr.rotation_degrees.value != 0.
-            || tr.opacity_percent.value != 100.
         {
-            return None;
+            return Err("nested_transform");
         }
-        comp = comps.get(&info.source_id?)?;
-        let nh = comp.header()?;
-        if (nh.width, nh.height) != (h.width, h.height) {
-            return None;
+        if tr.rotation_degrees.value != 0. {
+            return Err("nested_rotation");
+        }
+        if tr.opacity_percent.value != 100. {
+            return Err("nested_opacity");
+        }
+        let enclosing = comp;
+        comp = comps.get(&info.source_id.ok_or("nested_record")?).ok_or("nested_record")?;
+        let nh = comp.header().ok_or("nested_record")?;
+        let anchor = tr.anchor_px(nh.width.into(), nh.height.into());
+        let mut point = tr.position.value;
+        let mut scale = tr.scale_percent.value;
+        if let Some(p) = grid {
+            let mut next = info.parent_id;
+            let mut seen = HashSet::from([info.id]);
+            while let Some(id) = next {
+                if !seen.insert(id) || seen.len() > 9 {
+                    return Err("grid_parent_cycle");
+                }
+                let parent = enclosing.layers().take(128).find(|v| v.header().is_some_and(|h| h.id == id)).ok_or("grid_parent_missing")?;
+                let head = parent.header().ok_or("grid_parent_header")?;
+                next = head.parent_id;
+                if head.is_three_d() || head.is_auto_oriented() || head.is_adjustment() {
+                    return Err("grid_parent_unsupported");
+                }
+                let scan = crate::composition::literal::parent(parent, &h, true).map_err(|_| "grid_parent_formula")?;
+                if !scan.omitted_channels().is_empty() || !scan.projected_channels().is_empty() {
+                    return Err("grid_parent_expression");
+                }
+                if scan.animated != 0 {
+                    return Err("grid_parent_animation");
+                }
+                let t = parent.transform(h.width.into(), h.height.into()).ok_or("grid_parent_transform")?;
+                if [t.position.source, t.anchor_fraction.source, t.scale_percent.source, t.rotation_degrees.source]
+                    .iter()
+                    .any(|s| !matches!(s, Default | Stored))
+                    || t.rotation_degrees.value != 0.
+                {
+                    return Err("grid_parent_transform");
+                }
+                let a = match head.layer_type {
+                    LayerType::Av if t.anchor_fraction.value[..2] == [0., 0.] => t.anchor_px(1., 1.),
+                    LayerType::Av => {
+                        let (w, h) = p.layer_source_size(&parent).ok_or("grid_parent_source")?;
+                        t.anchor_px(w.into(), h.into())
+                    }
+                    LayerType::Text | LayerType::Shape => t.text_anchor_px(),
+                    _ => return Err("grid_parent_anchor"),
+                };
+                for i in 0..2 {
+                    point[i] = t.position.value[i] + (point[i] - a[i]) * t.scale_percent.value[i] / 100.;
+                    scale[i] *= t.scale_percent.value[i] / 100.;
+                }
+            }
+        }
+        for (axis, (canvas, source)) in [(h.width, nh.width), (h.height, nh.height)].into_iter().enumerate() {
+            if !covers_axis(canvas.into(), source.into(), point[axis], anchor[axis], scale[axis]) {
+                return Err("nested_crop");
+            }
         }
     }
-    Some(())
+    Ok(())
+}
+
+// A translated or scaled child may overscan. Only flatten it when its
+// full transformed canvas contains the visible parent in both axes.
+fn covers_axis(canvas: f64, source: f64, position: f64, anchor: f64, scale: f64) -> bool {
+    let start = position - anchor * scale / 100.;
+    let end = start + source * scale / 100.;
+    canvas > 0. && source > 0. && start.is_finite() && end.is_finite() && start.min(end) <= 0. && start.max(end) >= canvas
+}
+
+#[test]
+fn nested_overscan_must_cover_both_edges() {
+    assert!(covers_axis(1920., 1920., 960., 960., 100.));
+    assert!(covers_axis(1920., 2200., 960., 1100., 100.));
+    assert!(covers_axis(1920., 960., 960., 480., -200.));
+    assert!(!covers_axis(1920., 1920., 959., 960., 100.));
+    assert!(!covers_axis(1920., 1920., 960., 960., 50.));
+    assert!(!covers_axis(1920., 1920., 960., f64::NAN, 100.));
+}
+
+fn report_shape_effects(l: craft_aep::Layer<'_, '_>, out: &mut [(Vec<usize>, Layer)]) {
+    report(out, "vector_active_effects");
+    for fx in l.effects().iter().filter(|fx| fx.enabled() != Some(false)).take(32) {
+        report(
+            out,
+            match fx.match_name() {
+                "ADBE Fill" | "ADBE Tint" => "vector_effect_fill",
+                "ADBE Glow" | "ADBE Glo2" => "vector_effect_glow",
+                "ADBE Ramp" => "vector_effect_ramp",
+                "ADBE Gaussian Blur 2" | "ADBE Fast Blur" | "ADBE Box Blur2" => "vector_effect_blur",
+                "ADBE Geometry2" | "ADBE Transform" => "vector_effect_transform",
+                "ADBE Drop Shadow" => "vector_effect_shadow",
+                "ADBE Color Control"
+                | "ADBE Slider Control"
+                | "ADBE Checkbox Control"
+                | "ADBE Point Control"
+                | "ADBE Angle Control"
+                | "ADBE Layer Control" => "vector_effect_controller",
+                "ADBE Set Matte" | "ADBE Set Matte2" | "ADBE Set Matte3" => "vector_effect_matte",
+                "ADBE Linear Wipe" | "ADBE Radial Wipe" | "ADBE Venetian Blinds" => "vector_effect_wipe",
+                "ADBE Motion Blur" | "ADBE Motion Blur 2" | "ADBE Directional Blur" => "vector_effect_motion",
+                "ADBE Mirror" | "ADBE Tile" | "ADBE Motion Tile" => "vector_effect_repeat",
+                "ADBE Stroke" | "ADBE Vegas" => "vector_effect_outline",
+                _ => "vector_effect_other",
+            },
+        );
+    }
+    let mut features = vec![];
+    crate::composition::matte::shape_features(l, &mut features);
+    for (feature, tag) in [
+        ("path", "vector_effect_path"),
+        ("animated_path", "vector_effect_animated"),
+        ("gradient", "vector_effect_gradient"),
+        ("fill", "vector_effect_paint"),
+        ("default_fill", "vector_effect_default"),
+        ("rectangle", "vector_effect_rect"),
+        ("stroke", "vector_effect_stroke"),
+        ("multiple_groups", "vector_effect_groups"),
+        ("matte_path_open", "vector_effect_open"),
+        ("other_shape", "vector_effect_shape_other"),
+    ] {
+        if features.contains(&feature) {
+            report(out, tag);
+        }
+    }
+    if features.contains(&"stroke") && !features.iter().any(|f| matches!(*f, "gradient" | "fill" | "default_fill")) {
+        report(out, "vector_effect_outline_only");
+    }
+    if let Some(craft_aep::PropNode::Group(contents)) =
+        l.properties().and_then(|q| q.find(&["ADBE Root Vectors Group", "ADBE Vector Group", "ADBE Vectors Group"]))
+    {
+        for (kind, key, stored, linked) in [
+            ("ADBE Vector Graphic - Fill", "ADBE Vector Fill Color", "vector_effect_fill_color", "vector_effect_fill_link"),
+            ("ADBE Vector Graphic - Stroke", "ADBE Vector Stroke Color", "vector_effect_stroke_color", "vector_effect_stroke_link"),
+        ] {
+            if let Some(craft_aep::PropNode::Property(prop)) = contents.find(&[kind, key]) {
+                report(out, if prop.expression_enabled() == Some(true) { linked } else { stored });
+            }
+        }
+    }
+}
+
+fn preview_contours(groups: &[craft_aep::ShapeGroup], out: &mut [(Vec<usize>, Layer)]) -> Vec<Option<(usize, usize)>> {
+    let mut choices = vec![];
+
+    for (index, g) in groups.iter().enumerate() {
+        use craft_aep::ShapeItem;
+        let count = g.items.iter().filter(|v| matches!(v, ShapeItem::Path { .. })).count();
+        if count > 1 {
+            report(out, "vector_multiple_paths");
+        }
+        if count == 0 {
+            report(out, "vector_missing_path");
+        }
+        for item in g.items.iter().take(64) {
+            let tag = match item {
+                ShapeItem::Other { match_name, .. } => match match_name.as_str() {
+                    "ADBE Vector Filter - Trim" => "vector_trim_filter",
+                    "ADBE Vector Filter - Merge" => "vector_merge_filter",
+                    "ADBE Vector Filter - Repeater" => "vector_repeat_filter",
+                    "ADBE Vector Filter - Offset" => "vector_offset_filter",
+                    "ADBE Vector Shape - Star" => "vector_star_item",
+                    "ADBE Vector Shape - Ellipse" => "vector_ellipse_item",
+                    "ADBE Vector Group" => "vector_subgroup",
+                    "ADBE Vector Graphic - G-Stroke" => "vector_gradient_outline",
+                    _ => "vector_group_other",
+                },
+                ShapeItem::RoundCorners { .. } => "vector_round_item",
+                ShapeItem::Fill { color: None, .. } => "vector_empty_fill",
+                ShapeItem::Fill { color: Some(c), .. } if c.source != craft_aep::ValueSource::Stored => "vector_fill_dynamic",
+                _ => continue,
+            };
+            report(out, tag);
+        }
+        if count <= 16 && count + choices.len() <= 16 {
+            choices.extend((0..count).map(|n| Some((index, n))));
+        } else {
+            report(out, "vector_group_limit");
+        }
+    }
+    report(out, "vector_group_candidates");
+
+    choices
+}
+
+#[test]
+fn contour_selection_retains_group_and_path_indices() {
+    use craft_aep::{ShapeGroup, ShapeItem, Tracked, ValueSource};
+    let group = |count| ShapeGroup {
+        name: None,
+        position: Tracked { source: ValueSource::Default, value: [0.; 2] },
+        items: (0..count).map(|_| ShapeItem::Path { name: None, paths: vec![] }).collect(),
+        details: vec![],
+    };
+    assert_eq!(preview_contours(&[group(0), group(2), group(1)], &mut []), [Some((1, 0)), Some((1, 1)), Some((2, 0))]);
+    assert_eq!(preview_contours(&[group(16), group(1)], &mut []).len(), 16);
+    assert!(preview_contours(&[group(17)], &mut []).is_empty());
 }
 
 pub(super) fn append<'f, 'a>(p: &Project<'f, 'a>, comps: &graph::Index<'f, 'a>, root: u32, duration: Rational, out: &mut Vec<(Vec<usize>, Layer)>) {
@@ -110,7 +308,17 @@ pub(super) fn append<'f, 'a>(p: &Project<'f, 'a>, comps: &graph::Index<'f, 'a>, 
             if !h.is_enabled() || h.is_guide() || h.is_null_object() {
                 continue;
             }
-            if h.layer_type == LayerType::Shape && (!solo || h.is_solo()) && !h.is_adjustment() && l.effects().is_empty() {
+            if h.layer_type == LayerType::Shape && (!solo || h.is_solo()) && !h.is_adjustment() {
+                if !super::layers::controls_only(l) {
+                    report_shape_effects(l, out);
+                    if !super::layers::preview_shape(l) {
+                        report(out, "vector_effect_stack_blocked");
+                        continue;
+                    }
+                    report(out, "vector_effect_stack_candidate");
+                } else if !l.effects().is_empty() {
+                    report(out, "vector_control_stack");
+                }
                 shapes.push((h.id, false));
             } else if h.layer_type == LayerType::Av
                 && !h.is_adjustment()
@@ -155,6 +363,7 @@ pub(super) fn append<'f, 'a>(p: &Project<'f, 'a>, comps: &graph::Index<'f, 'a>, 
                     continue;
                 }
                 let nested = !prefixes.contains(&order[..order.len() - 1]);
+                let mut choices = vec![None];
                 if !solid {
                     report(out, if nested { "vector_nested" } else { "vector_local" });
                     report(out, if behind(&order, &back) { "vector_rear" } else { "vector_front" });
@@ -180,7 +389,15 @@ pub(super) fn append<'f, 'a>(p: &Project<'f, 'a>, comps: &graph::Index<'f, 'a>, 
                                 }
                             }
                         }
-                        for group in source.shape_groups().iter().take(16) {
+                        let groups = source.shape_groups();
+                        if (1..=16).contains(&groups.len()) && !super::layers::controls_only(source) && super::layers::preview_shape(source) {
+                            let nested = super::layers::preview_groups(source);
+                            for tag in nested.tags {
+                                report(out, tag);
+                            }
+                            choices = preview_contours(&nested.shapes, out);
+                        }
+                        for (ordinal, group) in groups.iter().take(16).enumerate() {
                             let mut paint = false;
                             for item in group.items.iter().take(32) {
                                 match item {
@@ -205,7 +422,9 @@ pub(super) fn append<'f, 'a>(p: &Project<'f, 'a>, comps: &graph::Index<'f, 'a>, 
                                     report(out, "vector_gradient_only");
                                     if let Some(h) = comp.header() {
                                         let mut tags = std::collections::BTreeSet::new();
-                                        if let Err(reason) = crate::composition::layers::vector_gradient::read(p, source, &h, group, index, &mut tags)
+                                        if let Some(owner) = super::layers::group_at(source, ordinal)
+                                            && let Err(reason) =
+                                                crate::composition::layers::vector_gradient::read(p, source, &h, group, owner, index, &mut tags)
                                         {
                                             report(out, reason);
                                         }
@@ -232,7 +451,37 @@ pub(super) fn append<'f, 'a>(p: &Project<'f, 'a>, comps: &graph::Index<'f, 'a>, 
                         }
                     }
                 }
-                if nested && (!solid || full_canvas(comps, root, &path).is_none()) {
+                let grid = solid
+                    && comp.layers().take(128).find(|l| l.header().is_some_and(|h| h.id == id && h.is_effects_enabled())).is_some_and(|src| {
+                        let fx = src.effects();
+                        if !fx.iter().any(|e| e.enabled() == Some(true) && e.match_name() == "ADBE Grid") {
+                            return false;
+                        }
+                        report(out, "grid_generator");
+                        match super::layers::grid_source(p, src) {
+                            Ok(Some(_)) => report(out, "grid_parameters_verified"),
+                            Err(reason) => report(out, reason),
+                            _ => (),
+                        }
+                        report(out, if behind(&order, &back) { "grid_rear" } else { "grid_front" });
+                        if fx.iter().filter(|e| e.enabled() != Some(false)).count() != 1 {
+                            report(out, "grid_stack");
+                        }
+                        if src.header().is_some_and(|h| h.blend_mode != craft_aep::BlendMode::Normal) {
+                            report(out, "grid_blend");
+                        }
+                        if src.track_matte().is_some() || !src.mask_atoms().is_empty() {
+                            report(out, "grid_source_clipped");
+                        }
+                        true
+                    });
+                if (nested || grid)
+                    && let Err(why) = full_canvas(comps, root, &path, grid.then_some(p))
+                {
+                    if grid {
+                        report(out, "grid_coverage_unverified");
+                    }
+                    report(out, why);
                     if solid {
                         report(out, "solid_nested_clip");
                         report(out, if behind(&order, &back) { "solid_nested_rear" } else { "solid_nested_front" });
@@ -244,12 +493,52 @@ pub(super) fn append<'f, 'a>(p: &Project<'f, 'a>, comps: &graph::Index<'f, 'a>, 
                                 report(out, "solid_nested_matte");
                             }
                             for fx in source.effects().iter().filter(|f| f.enabled() == Some(true)).take(32) {
+                                if matches!(fx.match_name(), "ADBE Grid" | "ADBE Checkerboard" | "ADBE Radio Waves") {
+                                    report(
+                                        out,
+                                        match fx.match_name() {
+                                            "ADBE Grid" => "solid_nested_grid",
+                                            "ADBE Checkerboard" => "solid_nested_checker",
+                                            _ => "solid_nested_waves",
+                                        },
+                                    );
+                                    report(
+                                        out,
+                                        match why {
+                                            "nested_masks" => "pattern_ancestor_mask",
+                                            "nested_parent" => "pattern_ancestor_parent",
+                                            "nested_matte" => "pattern_ancestor_matte",
+                                            _ => "pattern_ancestor_other",
+                                        },
+                                    );
+                                    report(out, if behind(&order, &back) { "pattern_rear" } else { "pattern_front" });
+                                    if !source.mask_atoms().is_empty() {
+                                        report(out, "pattern_source_mask");
+                                    }
+                                    if source.header().is_some_and(|h| h.parent_id.is_some()) {
+                                        report(out, "pattern_source_parent");
+                                    }
+                                }
                                 report(
                                     out,
                                     match fx.match_name() {
                                         "ADBE Fill" | "ADBE Tint" => "solid_nested_fill",
                                         "ADBE Ramp" => "solid_nested_ramp",
                                         "ADBE Gaussian Blur 2" | "ADBE Fast Blur" | "ADBE Box Blur2" => "solid_nested_blur",
+                                        "ADBE Color Control"
+                                        | "ADBE Slider Control"
+                                        | "ADBE Checkbox Control"
+                                        | "ADBE Point Control"
+                                        | "ADBE Angle Control" => "solid_nested_control",
+                                        "ADBE Geometry2" | "ADBE Transform" => "solid_nested_transform",
+                                        "ADBE Glow" | "ADBE Glo2" => "solid_nested_glow",
+                                        "ADBE Fractal Noise" | "ADBE Turbulent Noise" => "solid_nested_noise",
+                                        "ADBE Grid" | "ADBE Checkerboard" | "ADBE Radio Waves" => "solid_nested_pattern",
+                                        "ADBE Stroke" | "ADBE Write-on" => "solid_nested_stroke",
+                                        "ADBE Linear Wipe" | "ADBE Radial Wipe" => "solid_nested_wipe",
+                                        "ADBE Set Matte" | "ADBE Set Matte2" => "solid_nested_matte_effect",
+                                        "ADBE Venetian Blinds" => "solid_nested_blinds",
+                                        "ADBE Mirror" | "ADBE Tile" => "solid_nested_repeat",
                                         _ => "solid_nested_other",
                                     },
                                 );
@@ -258,166 +547,199 @@ pub(super) fn append<'f, 'a>(p: &Project<'f, 'a>, comps: &graph::Index<'f, 'a>, 
                     }
                     continue;
                 }
+                if grid {
+                    report(out, "grid_coverage_verified");
+                }
                 if solid && !behind(&order, &back) {
                     report(out, "solid_foreground");
                     continue;
                 }
-                budget -= 1;
-                let scope = graph::Scope { duration, path: Some(&path), dependent: false };
-                let mut layers = match graph::flatten(p, comps, root, scope) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if !solid {
-                            use crate::composition::Reason as R;
-                            report(
-                                out,
-                                match e {
-                                    R::Shape => "vector_items",
-                                    R::LayerLimit => "vector_groups",
-                                    R::Transform => "vector_transform",
-                                    R::Expression => "vector_expression_lost",
-                                    R::Source => "vector_paint",
-                                    R::Graph => "vector_record",
-                                    R::Animation => "vector_keys",
-                                    R::Mask => "vector_open",
-                                    R::LayerBlend => "vector_blend",
-                                    _ => "vector_unsupported",
-                                },
-                            );
+                // Stable sorting below preserves authored front-to-back order
+                // for sibling contours sharing this layer's controls.
+                for shape_group in choices {
+                    if budget == 0 || out.len() >= 64 {
+                        return;
+                    }
+                    budget -= 1;
+                    let scope = graph::Scope { duration, path: Some(&path), dependent: false, shape_group };
+                    let mut layers = match graph::flatten(p, comps, root, scope) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            if !solid {
+                                use crate::composition::Reason as R;
+                                report(
+                                    out,
+                                    match e {
+                                        R::Shape => "vector_items",
+                                        R::LayerLimit => "vector_groups",
+                                        R::Transform => "vector_transform",
+                                        R::Expression => "vector_expression_lost",
+                                        R::Source => "vector_paint",
+                                        R::Graph => "vector_record",
+                                        R::Animation => "vector_keys",
+                                        R::Mask => "vector_open",
+                                        R::LayerBlend => "vector_blend",
+                                        _ => "vector_unsupported",
+                                    },
+                                );
+                            }
+                            if solid {
+                                report(
+                                    out,
+                                    match e {
+                                        crate::composition::Reason::Effect => "solid_effect",
+                                        crate::composition::Reason::Mask | crate::composition::Reason::Matte => "solid_mask",
+                                        crate::composition::Reason::LayerBlend => "solid_blend",
+                                        crate::composition::Reason::Layer3D => "solid_3d",
+                                        crate::composition::Reason::Source => "solid_source",
+                                        _ => "solid_transform",
+                                    },
+                                );
+                            }
+                            continue;
                         }
-                        if solid {
-                            report(
-                                out,
-                                match e {
-                                    crate::composition::Reason::Effect => "solid_effect",
-                                    crate::composition::Reason::Mask | crate::composition::Reason::Matte => "solid_mask",
-                                    crate::composition::Reason::LayerBlend => "solid_blend",
-                                    crate::composition::Reason::Layer3D => "solid_3d",
-                                    crate::composition::Reason::Source => "solid_source",
-                                    _ => "solid_transform",
-                                },
-                            );
-                        }
+                    };
+                    if layers.len() != 1 {
                         continue;
                     }
-                };
-                if layers.len() != 1 {
-                    continue;
-                }
-                let Some(mut l) = layers.pop() else { continue };
-                let gradient = l.literal.ramp.is_some() || l.literal.radial.is_some();
-                let stored_parent = solid && l.omitted_parent_expression() && stored_spatial_only(&l.omitted_channels());
-                if solid {
-                    let ramp = gradient || l.literal.fx_channels.iter().any(|s| s.starts_with("solid_ramp_"));
-                    if ramp {
-                        for &tag in l.matte_omissions() {
-                            report(out, tag);
+                    let Some(mut l) = layers.pop() else { continue };
+                    if grid {
+                        if l.grid().is_none()
+                            || l.omitted_animation()
+                            || l.omitted_parent_expression()
+                            || l.omitted_matte()
+                            || !l.matte_omissions().is_empty()
+                            || l.literal.skipped_effects
+                            || !l.masks.is_empty()
+                        {
+                            report(out, "grid_projection_unverified");
+                            continue;
                         }
-                        for tag in l.omitted_channels() {
-                            match tag {
-                                "opacity" => report(out, "solid_ramp_opacity"),
-                                "timing" => report(out, "solid_ramp_timing"),
-                                "position" | "scale" | "rotation" | "anchor" => report(out, "solid_ramp_spatial"),
-                                "unknown" => report(out, "solid_ramp_unknown"),
-                                _ => (),
+                        l.literal.fx_channels.insert("grid_projected");
+                    }
+                    let gradient = l.literal.ramp.is_some() || l.literal.radial.is_some();
+                    let stored_parent = solid && l.omitted_parent_expression() && stored_spatial_only(&l.omitted_channels());
+                    if solid {
+                        let ramp = gradient || l.literal.fx_channels.iter().any(|s| s.starts_with("solid_ramp_"));
+                        if ramp {
+                            for &tag in l.matte_omissions() {
+                                report(out, tag);
+                            }
+                            for tag in l.omitted_channels() {
+                                match tag {
+                                    "opacity" => report(out, "solid_ramp_opacity"),
+                                    "timing" => report(out, "solid_ramp_timing"),
+                                    "position" | "scale" | "rotation" | "anchor" => report(out, "solid_ramp_spatial"),
+                                    "unknown" => report(out, "solid_ramp_unknown"),
+                                    _ => (),
+                                }
+                            }
+                            for (test, tag) in [
+                                (l.omitted_matte(), "solid_ramp_matte_lost"),
+                                (!l.matte_omissions().is_empty() && !l.omitted_matte(), "solid_ramp_partial_mask"),
+                                (l.omitted_parent_expression(), "solid_ramp_parent"),
+                                (gradient && l.omitted_animation(), "solid_ramp_animation"),
+                            ] {
+                                if test {
+                                    report(out, tag);
+                                }
+                            }
+                        }
+                        for &tag in &l.literal.fx_channels {
+                            if tag.starts_with("solid_") || tag.starts_with("color_") || tag.starts_with("fill_") || tag.starts_with("tint_") {
+                                report(out, tag);
                             }
                         }
                         for (test, tag) in [
-                            (l.omitted_matte(), "solid_ramp_matte_lost"),
-                            (!l.matte_omissions().is_empty() && !l.omitted_matte(), "solid_ramp_partial_mask"),
-                            (l.omitted_parent_expression(), "solid_ramp_parent"),
-                            (gradient && l.omitted_animation(), "solid_ramp_animation"),
+                            (l.literal.skipped_effects, "solid_unresolved_effect"),
+                            (l.omitted_matte(), "solid_matte_lost"),
+                            (!l.matte_omissions().is_empty() && !l.omitted_matte(), "solid_matte_partial"),
+                            (l.omitted_animation(), "solid_omitted_channels"),
+                            (l.omitted_parent_expression(), "solid_parent_formula"),
                         ] {
                             if test {
                                 report(out, tag);
                             }
                         }
                     }
-                    for &tag in &l.literal.fx_channels {
-                        if tag.starts_with("solid_") || tag.starts_with("color_") || tag.starts_with("fill_") || tag.starts_with("tint_") {
-                            report(out, tag);
-                        }
-                    }
-                    for (test, tag) in [
-                        (l.literal.skipped_effects, "solid_unresolved_effect"),
-                        (l.omitted_matte(), "solid_matte_lost"),
-                        (!l.matte_omissions().is_empty() && !l.omitted_matte(), "solid_matte_partial"),
-                        (l.omitted_animation(), "solid_omitted_channels"),
-                        (l.omitted_parent_expression(), "solid_parent_formula"),
-                    ] {
-                        if test {
-                            report(out, tag);
-                        }
-                    }
-                }
-                // The authored closed path is usable as a partial mask. Keep
-                // its stroke/gradient and expression omissions on the layer.
-                let path_backdrop = solid
-                    && gradient
-                    && !l.masks.is_empty()
-                    && l.matte_omissions().contains(&"matte_bezier_path")
-                    && !l.literal.fx_channels.contains("solid_parent_opacity_unresolved")
-                    && !l.omitted_channels().contains(&"timing");
-                let vector =
-                    !solid && l.literal.fx_channels.contains("vector_plate") && !l.masks.is_empty() && !l.omitted_channels().contains(&"timing");
-                if l.literal.vector_gradient.is_some()
-                    && (!vector || l.omitted_matte() || l.literal.fx_channels.contains("solid_parent_opacity_unresolved"))
-                {
-                    report(out, "gradient_unresolved_coverage");
-                    if !l.literal.fx_channels.contains("vector_native_stroke") {
+                    // The authored closed path is usable as a partial mask. Keep
+                    // its stroke/gradient and expression omissions on the layer.
+                    let path_backdrop = solid
+                        && gradient
+                        && !l.masks.is_empty()
+                        && l.matte_omissions().contains(&"matte_bezier_path")
+                        && !l.literal.fx_channels.contains("solid_parent_opacity_unresolved")
+                        && !l.omitted_channels().contains(&"timing");
+                    let vector =
+                        !solid && l.literal.fx_channels.contains("vector_plate") && !l.masks.is_empty() && !l.omitted_channels().contains(&"timing");
+                    if l.literal.fx_channels.contains("vector_base_geometry")
+                        && (!vector
+                            || l.omitted_matte()
+                            || !l.matte_omissions().is_empty()
+                            || l.literal.fx_channels.contains("solid_parent_opacity_unresolved"))
+                    {
+                        report(out, "vector_base_coverage_lost");
                         continue;
                     }
-                    l.literal.vector_gradient = None;
-                    l.literal.fx_channels.insert("vector_gradient_omitted");
-                }
-                if vector && !behind(&order, &back) && l.literal.fx_channels.contains("solid_parent_opacity_unresolved") {
-                    report(out, "vector_ancestor_opacity");
-                    for &tag in &l.literal.fx_channels {
-                        if tag.starts_with("group_") || tag.starts_with("vector_") && tag != "vector_plate" && tag != "vector_native_stroke" {
-                            report(out, tag);
+                    if l.literal.vector_gradient.is_some()
+                        && (!vector || l.omitted_matte() || l.literal.fx_channels.contains("solid_parent_opacity_unresolved"))
+                    {
+                        report(out, "gradient_unresolved_coverage");
+                        if !l.literal.fx_channels.contains("vector_native_stroke") {
+                            continue;
                         }
+                        l.literal.vector_gradient = None;
+                        l.literal.fx_channels.insert("vector_gradient_omitted");
                     }
-                    continue;
-                }
-                if vector && !behind(&order, &back) {
-                    report(out, "vector_foreground");
-                }
-                if !solid && l.literal.fx_channels.contains("vector_plate") && !vector {
-                    report(out, "vector_partial_omission");
-                    if l.literal.fx_channels.contains("solid_parent_opacity_unresolved") {
+                    if vector && !behind(&order, &back) && l.literal.fx_channels.contains("solid_parent_opacity_unresolved") {
                         report(out, "vector_ancestor_opacity");
+                        for &tag in &l.literal.fx_channels {
+                            if tag.starts_with("group_") || tag.starts_with("vector_") && tag != "vector_plate" && tag != "vector_native_stroke" {
+                                report(out, tag);
+                            }
+                        }
+                        continue;
                     }
-                    if l.omitted_channels().contains(&"timing") {
-                        report(out, "vector_timing");
+                    if vector && !behind(&order, &back) {
+                        report(out, "vector_foreground");
                     }
-                }
-                if !solid && l.omitted_matte() {
-                    report(out, "vector_matte_lost");
-                }
-                if solid && (l.literal.skipped_effects || (!path_backdrop && !l.matte_omissions().is_empty())) {
-                    report(out, "solid_composite");
-                } else if matches!(l.content, Content::Rectangle { .. })
-                    && !l.omitted_matte()
-                    && (path_backdrop || vector || (!l.omitted_animation() && (!l.omitted_parent_expression() || stored_parent)))
-                {
-                    if solid {
-                        if path_backdrop {
-                            report(out, "solid_ramp_path_approximate");
+                    if !solid && l.literal.fx_channels.contains("vector_plate") && !vector {
+                        report(out, "vector_partial_omission");
+                        if l.literal.fx_channels.contains("solid_parent_opacity_unresolved") {
+                            report(out, "vector_ancestor_opacity");
                         }
-                        if stored_parent {
-                            report(out, "solid_stored_parent");
+                        if l.omitted_channels().contains(&"timing") {
+                            report(out, "vector_timing");
                         }
-                        if !l.masks.is_empty() {
-                            report(out, "solid_masked_background");
-                        }
-                        if nested {
-                            report(out, "solid_nested_background");
-                        }
-                        report(out, "solid_background");
                     }
-                    out.push((order, l));
-                } else if solid {
-                    report(out, "solid_incomplete");
+                    if !solid && l.omitted_matte() {
+                        report(out, "vector_matte_lost");
+                    }
+                    if solid && (l.literal.skipped_effects || (!path_backdrop && !l.matte_omissions().is_empty())) {
+                        report(out, "solid_composite");
+                    } else if matches!(l.content, Content::Rectangle { .. })
+                        && !l.omitted_matte()
+                        && (path_backdrop || vector || (!l.omitted_animation() && (!l.omitted_parent_expression() || stored_parent)))
+                    {
+                        if solid {
+                            if path_backdrop {
+                                report(out, "solid_ramp_path_approximate");
+                            }
+                            if stored_parent {
+                                report(out, "solid_stored_parent");
+                            }
+                            if !l.masks.is_empty() {
+                                report(out, "solid_masked_background");
+                            }
+                            if nested {
+                                report(out, "solid_nested_background");
+                            }
+                            report(out, "solid_background");
+                        }
+                        out.push((order.clone(), l));
+                    } else if solid {
+                        report(out, "solid_incomplete");
+                    }
                 }
             }
         }
@@ -461,7 +783,7 @@ fn nested_solid_gate_rejects_animated_canvas_clips() -> Result<(), crate::compos
     let h = owner.header().ok_or(Reason::Graph)?;
     let child = comps.get(&h.source_id.ok_or(Reason::Graph)?).ok_or(Reason::Graph)?.layers().next().and_then(|l| l.header()).ok_or(Reason::Graph)?;
     // The root precomp scales from 100 to 50 percent over the work area.
-    assert!(full_canvas(&comps, root, &[h.id]).is_some());
-    assert!(full_canvas(&comps, root, &[h.id, child.id]).is_none());
+    assert!(full_canvas(&comps, root, &[h.id], None).is_ok());
+    assert!(full_canvas(&comps, root, &[h.id, child.id], None).is_err());
     Ok(())
 }

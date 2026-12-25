@@ -37,12 +37,52 @@ fn solid_path(path: &mut [[f64; 6]], canvas: [f64; 2], size: [f64; 2]) -> Result
     Ok(())
 }
 
+impl Layer {
+    /// Static Grid generator in top-left source pixels. Underlying input is transparent.
+    pub fn grid(&self) -> Option<craft_aep::Grid> {
+        self.literal.grid
+    }
+}
+
+pub(super) fn grid_source<'f, 'a>(p: &Project<'f, 'a>, layer: craft_aep::Layer<'f, 'a>) -> Result<Option<craft_aep::Grid>, &'static str> {
+    let info = layer.header().ok_or("grid_header")?;
+    if !info.is_effects_enabled() {
+        return Ok(None);
+    }
+    let effects = layer.effects();
+    let Some(effect) = effects.iter().find(|e| e.match_name() == "ADBE Grid" && e.enabled() == Some(true)) else {
+        return Ok(None);
+    };
+    let source = p.layer_source(&layer).and_then(|s| s.footage()).filter(|s| s.is_solid).ok_or("grid_source")?;
+    let grid = craft_aep::grid(effect, source.width.into(), source.height.into())?;
+    if effects.len() > 128 || effects.iter().filter(|e| e.enabled() != Some(false)).count() != 1 {
+        return Err("grid_stack");
+    }
+    if layer.track_matte().is_some() || !layer.mask_atoms().is_empty() {
+        return Err("grid_source_clipped");
+    }
+    if info.blend_mode != BlendMode::Normal {
+        return Err("grid_blend");
+    }
+    if grid.border <= 0. || grid.rgba[3] <= 0. {
+        return Err("grid_invisible");
+    }
+    Ok(Some(grid))
+}
+
 // Only typed embedded solid sources can supply background colors.
-fn solid<'f, 'a>(p: &Project<'f, 'a>, layer: craft_aep::Layer<'f, 'a>) -> Result<Content, R> {
+fn solid<'f, 'a>(p: &Project<'f, 'a>, layer: craft_aep::Layer<'f, 'a>) -> Result<(Content, Option<craft_aep::Grid>), R> {
     let source = p.layer_source(&layer).and_then(|s| s.footage()).filter(|s| s.is_solid).ok_or(R::Source)?;
     let info = layer.header().ok_or(R::LayerHeader)?;
     if info.is_auto_oriented() {
         return Err(R::Transform);
+    }
+    if let Some(grid) = grid_source(p, layer).map_err(|_| R::Effect)? {
+        let mut plate = solid_rect(source.width, source.height, [1.; 4]).ok_or(R::Source)?;
+        if let Content::Rectangle { fill, .. } = &mut plate {
+            *fill = [0.; 4];
+        }
+        return Ok((plate, Some(grid)));
     }
     if info.is_effects_enabled() {
         let effects = layer.effects();
@@ -68,7 +108,7 @@ fn solid<'f, 'a>(p: &Project<'f, 'a>, layer: craft_aep::Layer<'f, 'a>) -> Result
             return Err(R::Effect);
         }
     }
-    solid_rect(source.width, source.height, source.solid_argb.ok_or(R::Source)?).ok_or(R::Source)
+    Ok((solid_rect(source.width, source.height, source.solid_argb.ok_or(R::Source)?).ok_or(R::Source)?, None))
 }
 
 fn shadow(project: &Project<'_, '_>, fx: &craft_aep::Effect<'_, '_>) -> Option<Shadow> {
@@ -272,16 +312,156 @@ fn vector_keys(paths: &[craft_aep::ShapePath], times: Vec<(i32, bool)>, delay: i
     Ok((keys, extent))
 }
 
+// Keep the same filtered file order as craft_aep::Layer::shape_groups.
+// Never look up a sibling path, paint or expression by its display name.
+pub(super) fn group_at<'f, 'a>(layer: craft_aep::Layer<'f, 'a>, index: usize) -> Option<craft_aep::PropGroup<'f, 'a>> {
+    let PropNode::Group(root) = layer.properties()?.get("ADBE Root Vectors Group")? else {
+        return None;
+    };
+    root.entries()
+        .into_iter()
+        .filter_map(|e| match e.node {
+            PropNode::Group(group) if e.match_name == "ADBE Vector Group" => Some(group),
+            _ => None,
+        })
+        .nth(index)
+}
+
+#[derive(Default)]
+pub(super) struct PreviewGroups<'f, 'a> {
+    pub shapes: Vec<craft_aep::ShapeGroup>,
+    owners: Vec<craft_aep::PropGroup<'f, 'a>>,
+    pub tags: std::collections::BTreeSet<&'static str>,
+}
+
+impl<'f, 'a> PreviewGroups<'f, 'a> {
+    fn visit(&mut self, owner: craft_aep::PropGroup<'f, 'a>, offset: [f64; 2], depth: usize, left: &mut usize) {
+        if depth > 4 || *left == 0 {
+            self.tags.insert("vector_subgroup_budget");
+            return;
+        }
+        *left -= 1;
+        let Some(mut shape) = craft_aep::ShapeGroup::from_group(owner) else {
+            return;
+        };
+        let Some(PropNode::Group(contents)) = owner.get("ADBE Vectors Group") else {
+            return;
+        };
+        if !matches!(shape.position.source, ValueSource::Default | ValueSource::Stored) {
+            self.tags.insert("vector_group_motion");
+            return;
+        }
+        if let Some(PropNode::Group(tr)) = owner.get("ADBE Vector Transform Group") {
+            for e in tr.entries() {
+                let PropNode::Property(prop) = e.node else {
+                    continue;
+                };
+                let name = e.match_name.as_str();
+                if prop.is_animated() || prop.expression_enabled() == Some(true) {
+                    self.tags.insert("vector_group_dynamic");
+                    return;
+                }
+                let v = prop.static_value().unwrap_or_default();
+                let valid = match name {
+                    "ADBE Vector Anchor" if v.len() >= 2 => {
+                        shape.position.value[0] -= v[0];
+                        shape.position.value[1] -= v[1];
+                        true
+                    }
+                    "ADBE Vector Scale" => v.get(..2) == Some(&[100., 100.]),
+                    "ADBE Vector Rotation" | "ADBE Vector Skew" => v.first() == Some(&0.),
+                    "ADBE Vector Group Opacity" => v.first() == Some(&100.),
+                    "ADBE Vector Position" | "ADBE Vector Skew Axis" => true,
+                    _ => false,
+                };
+                if !valid {
+                    self.tags.insert("vector_group_transform");
+                    return;
+                }
+            }
+        }
+        for (x, shift) in shape.position.value.iter_mut().zip(offset) {
+            *x += shift;
+        }
+        let offset = shape.position.value;
+        if shape.items.iter().any(|i| matches!(i, ShapeItem::Path { .. })) {
+            if depth != 0 {
+                self.tags.insert("vector_subgroup_path");
+            }
+            self.shapes.push(shape);
+            self.owners.push(owner);
+        }
+        for e in contents.entries() {
+            if e.match_name != "ADBE Vector Group" {
+                continue;
+            }
+            self.tags.insert("vector_subgroup");
+            if let PropNode::Group(child) = e.node {
+                self.visit(child, offset, depth + 1, left);
+            }
+            if *left == 0 {
+                break;
+            }
+        }
+    }
+}
+
+pub(super) fn preview_groups<'f, 'a>(layer: craft_aep::Layer<'f, 'a>) -> PreviewGroups<'f, 'a> {
+    let mut groups = PreviewGroups { shapes: vec![], owners: vec![], tags: Default::default() };
+    let mut left = 16;
+    for i in 0..16 {
+        let Some(owner) = group_at(layer, i) else {
+            break;
+        };
+        groups.visit(owner, [0.; 2], 0, &mut left);
+        if left == 0 {
+            break;
+        }
+    }
+    groups
+}
+
+#[test]
+fn nested_contours_keep_their_own_paint_and_bound_recursion() -> Result<(), R> {
+    use craft_aep::{Chunk, PropGroup};
+    fn name(s: &str) -> Chunk<'static> {
+        let mut raw = s.as_bytes().to_vec();
+        raw.resize(40, 0);
+        Chunk::data(*b"tdmn", raw)
+    }
+    fn wrap(entries: Vec<(&str, Chunk<'static>)>) -> Chunk<'static> {
+        let mut contents = Vec::new();
+        for (key, entry) in entries {
+            contents.extend([name(key), entry]);
+        }
+        contents.push(name("ADBE Group End"));
+        Chunk::list(*b"tdgp", vec![name("ADBE Vectors Group"), Chunk::list(*b"tdgp", contents), name("ADBE Group End")])
+    }
+    let leaf = |paint| wrap(vec![("ADBE Vector Shape - Group", Chunk::list(*b"tdgp", vec![])), (paint, Chunk::list(*b"tdgp", vec![]))]);
+    let nested = wrap(vec![("ADBE Vector Group", leaf("ADBE Vector Graphic - Stroke")), ("ADBE Vector Group", leaf("ADBE Vector Graphic - Fill"))]);
+    let owner = PropGroup::from_chunk(&nested).ok_or(R::Graph)?;
+    let mut groups = PreviewGroups::default();
+    groups.visit(owner, [3., 8.], 0, &mut 16);
+    assert_eq!(groups.shapes.len(), 2);
+    assert_eq!(groups.shapes[0].position.value, [3., 8.]);
+    assert!(matches!(groups.shapes[0].items.get(1), Some(ShapeItem::Stroke { .. })));
+    assert!(matches!(groups.shapes[1].items.get(1), Some(ShapeItem::Fill { .. })));
+    let mut limited = PreviewGroups::default();
+    limited.visit(owner, [0.; 2], 4, &mut 16);
+    assert!(limited.shapes.is_empty());
+    assert!(limited.tags.contains("vector_subgroup_budget"));
+    Ok(())
+}
+
 fn vector_stroke<'f, 'a>(
     p: &Project<'f, 'a>,
     layer: craft_aep::Layer<'f, 'a>,
     h: &CompHeader,
+    group: craft_aep::PropGroup<'f, 'a>,
     stroke: &craft_aep::Stroke,
     literal: &mut super::literal::Inspection,
 ) -> Option<([f32; 4], f64)> {
-    let PropNode::Group(props) =
-        layer.properties()?.find(&["ADBE Root Vectors Group", "ADBE Vector Group", "ADBE Vectors Group", "ADBE Vector Graphic - Stroke"])?
-    else {
+    let PropNode::Group(props) = group.find(&["ADBE Vectors Group", "ADBE Vector Graphic - Stroke"])? else {
         return None;
     };
     let PropNode::Property(w) = props.get("ADBE Vector Stroke Width")? else { return None };
@@ -319,11 +499,16 @@ fn vector_stroke<'f, 'a>(
     };
     if let Some(op) = props.get("ADBE Vector Stroke Opacity") {
         let PropNode::Property(op) = op else { return None };
-        let keys = super::controllers::group_opacity(p, layer, h, op, 0, &mut vec![])?;
-        let alpha = keys.first()?.1;
-        if !(0.0..=1.).contains(&alpha) || keys.iter().any(|k| k.1 != alpha) {
-            return None;
-        }
+        let alpha = if !op.is_animated() && op.expression_enabled() != Some(true) {
+            vector_gradient::paint_percent(&op.static_value()?)?
+        } else {
+            let keys = super::controllers::group_opacity(p, layer, h, op, 0, &mut vec![])?;
+            let alpha = keys.first()?.1;
+            if !(0.0..=1.).contains(&alpha) || keys.iter().any(|k| k.1 != alpha) {
+                return None;
+            }
+            alpha
+        };
         color[3] *= alpha as f32;
     }
     ((0.001..=1000.).contains(&width) && color[3] > 0.).then_some((color, width))
@@ -335,27 +520,61 @@ fn vector_plate<'f, 'a>(
     p: &Project<'f, 'a>,
     layer: craft_aep::Layer<'f, 'a>,
     masks: &mut Vec<super::masks::Mask>,
+    selected: Option<(usize, usize)>,
     h: &CompHeader,
     delay: i32,
     literal: &mut super::literal::Inspection,
 ) -> Result<Content, R> {
-    let groups = layer.shape_groups();
-    let [g] = groups.as_slice() else {
-        return Err(R::LayerLimit);
+    let (groups, group, index) = if let Some((i, _)) = selected {
+        if !literal.fx_channels.contains("vector_base_geometry") {
+            return Err(R::LayerLimit);
+        }
+        let selected = preview_groups(layer);
+        let owner = *selected.owners.get(i).ok_or(R::Graph)?;
+        literal.fx_channels.insert("vector_group_geometry");
+        (selected.shapes, owner, i)
+    } else {
+        let groups = layer.shape_groups();
+        if groups.len() != 1 {
+            return Err(R::LayerLimit);
+        }
+        (groups, group_at(layer, 0).ok_or(R::Graph)?, 0)
     };
+    let g = groups.get(index).ok_or(R::LayerLimit)?;
     if !masks.is_empty() || !matches!(g.position.source, ValueSource::Default | ValueSource::Stored) {
         return Err(R::Transform);
     }
     let mut shapes = None;
+    let selected_path = selected.map_or(0, |s| s.1);
+    let mut path_index = 0;
+    let preview = literal.fx_channels.contains("vector_base_geometry");
     let mut stroke_style = None;
     let mut fill = None;
     let mut gradient = None;
     for (index, item) in g.items.iter().enumerate() {
         match item {
-            ShapeItem::Path { paths, .. } if shapes.is_none() => shapes = Some(paths),
+            ShapeItem::Path { paths, .. } if selected.is_some() || shapes.is_none() => {
+                if path_index == selected_path {
+                    shapes = Some(paths);
+                }
+                path_index += 1;
+            }
+            ShapeItem::Other { match_name, .. }
+                if preview
+                    && matches!(
+                        match_name.as_str(),
+                        "ADBE Vector Filter - Trim" | "ADBE Vector Filter - Repeater" | "ADBE Vector Filter - Merge" | "ADBE Vector Filter - Offset"
+                    ) =>
+            {
+                literal.fx_channels.insert("vector_filter_preview");
+            }
+            ShapeItem::Other { match_name, .. } if preview && match_name == "ADBE Vector Group" => (),
+            ShapeItem::RoundCorners { .. } if preview => {
+                literal.fx_channels.insert("vector_filter_preview");
+            }
             ShapeItem::Fill { color: Some(c), .. } if c.source == ValueSource::Stored && fill.is_none() => fill = rgba(c.value),
             ShapeItem::Stroke { stroke, .. } if stroke_style.is_none() => {
-                stroke_style = vector_stroke(p, layer, h, stroke, literal);
+                stroke_style = vector_stroke(p, layer, h, group, stroke, literal);
                 if stroke_style.is_none() {
                     literal.fx_channels.insert("vector_stroke_omitted");
                 }
@@ -366,7 +585,7 @@ fn vector_plate<'f, 'a>(
     }
     if let Some(index) = gradient {
         if fill.is_none()
-            && let Ok(grad) = vector_gradient::read(p, layer, h, g, index, &mut literal.fx_channels)
+            && let Ok(grad) = vector_gradient::read(p, layer, h, g, group, index, &mut literal.fx_channels)
         {
             literal.vector_gradient = Some(grad);
         } else {
@@ -385,15 +604,24 @@ fn vector_plate<'f, 'a>(
     if !(1..=256).contains(&paths.len()) {
         return Err(R::Mask);
     }
-    let Some(PropNode::Other(oms)) = layer.properties().and_then(|g| {
-        g.find(&["ADBE Root Vectors Group", "ADBE Vector Group", "ADBE Vectors Group", "ADBE Vector Shape - Group", "ADBE Vector Shape"])
-    }) else {
+    let Some(PropNode::Group(contents)) = group.get("ADBE Vectors Group") else {
         return Err(R::Graph);
     };
+    let Some(PropNode::Group(path_group)) =
+        contents.entries().into_iter().filter(|e| e.match_name == "ADBE Vector Shape - Group").nth(selected_path).map(|e| e.node)
+    else {
+        return Err(R::Graph);
+    };
+    let Some(PropNode::Other(oms)) = path_group.get("ADBE Vector Shape") else {
+        return Err(R::Graph);
+    };
+    if path_index > 1 {
+        literal.fx_channels.insert("vector_contour_preview");
+    }
     let prop = oms.child_list(b"tdbs").and_then(craft_aep::Property::from_chunk).ok_or(R::Graph)?;
     let mut linked = None;
     if prop.expression_enabled() == Some(true) {
-        if literal.vector_gradient.is_none() {
+        if literal.vector_gradient.is_none() && !literal.fx_channels.contains("vector_base_geometry") {
             return Err(R::Expression);
         }
         vector_gradient::path_hints(prop, &mut literal.fx_channels);
@@ -405,6 +633,9 @@ fn vector_plate<'f, 'a>(
             Err(tag) => {
                 // Partial mode only. Keep the stored contour as a labelled
                 // approximation, subject to the same safety checks below.
+                if literal.vector_gradient.is_none() {
+                    return Err(R::Expression);
+                }
                 literal.fx_channels.insert(tag);
                 literal.fx_channels.insert("gradient_stored_path");
                 literal.skipped_animation = true;
@@ -571,6 +802,47 @@ pub(super) fn check(layer: craft_aep::Layer<'_, '_>, duration: Rational, clock: 
     super::graph::timing::Window::new(&info, duration, clock, partial)
 }
 
+pub(super) fn controls_only(layer: craft_aep::Layer<'_, '_>) -> bool {
+    if !layer.header().is_some_and(|h| h.is_effects_enabled()) {
+        return true;
+    }
+    let effects = layer.effects();
+    effects.len() <= 128
+        && effects.iter().all(|e| {
+            e.enabled() == Some(false)
+                || matches!(
+                    e.match_name(),
+                    "ADBE Color Control"
+                        | "ADBE Slider Control"
+                        | "ADBE Checkbox Control"
+                        | "ADBE Point Control"
+                        | "ADBE Angle Control"
+                        | "ADBE Layer Control"
+                )
+        })
+}
+
+pub(super) fn preview_shape(layer: craft_aep::Layer<'_, '_>) -> bool {
+    let fx = layer.effects();
+    fx.len() <= 128
+        && fx.iter().all(|e| {
+            e.enabled() == Some(false)
+                || (e.enabled() == Some(true)
+                    && matches!(
+                        e.match_name(),
+                        "ADBE Geometry2"
+                            | "ADBE Transform"
+                            | "ADBE Drop Shadow"
+                            | "ADBE Color Control"
+                            | "ADBE Slider Control"
+                            | "ADBE Checkbox Control"
+                            | "ADBE Point Control"
+                            | "ADBE Angle Control"
+                            | "ADBE Layer Control"
+                    ))
+        })
+}
+
 pub(super) fn convert(
     project: &Project<'_, '_>,
     layer: craft_aep::Layer<'_, '_>,
@@ -578,12 +850,18 @@ pub(super) fn convert(
     duration: Rational,
     partial: bool,
     dependent: bool,
+    shape_group: Option<(usize, usize)>,
 ) -> Result<Layer, R> {
     let window = check(layer, duration, comp.time_base.timescale, partial)?;
     let (mut masks, mask_curves) = super::masks::read(layer, comp, window.delay)?;
     let h = layer.header().ok_or(R::LayerHeader)?;
     let tr = layer.transform(comp.width.into(), comp.height.into()).ok_or(R::Transform)?;
-    let plate = if partial && h.layer_type == LayerType::Av { Some(solid(project, layer)?) } else { None };
+    let (plate, grid) = if partial && h.layer_type == LayerType::Av {
+        let (plate, grid) = solid(project, layer)?;
+        (Some(plate), grid)
+    } else {
+        (None, None)
+    };
     let stored_plate_anchor = plate.is_some() && tr.anchor_fraction.source == ValueSource::Stored;
     let [x, y, _] = tr.position.value;
     let scale = tr.scale_percent.value[1];
@@ -631,6 +909,7 @@ pub(super) fn convert(
     if partial {
         super::controllers::apply(project, layer, comp, &mut literal, false);
     }
+    literal.grid = grid;
     let animated = literal.animated;
     literal.visible_time_range = window.visible;
     let rotation = literal.rotation.unwrap_or(rotation);
@@ -735,10 +1014,17 @@ pub(super) fn convert(
             literal.skipped_animation |= partial && !fx.is_empty() && (shadow.is_none() || fx.len() > 1);
             Content::Text { value: d.text, face: d.font.ok_or(R::Text)?, size: d.font_size, fill: rgba(d.fill_argb).ok_or(R::Text)?, shadow }
         }
-        LayerType::Shape if fx.is_empty() && partial => match rectangle(&layer) {
+        LayerType::Shape if partial && controls_only(layer) => match rectangle(&layer) {
             Some(c) => c,
-            None => vector_plate(project, layer, &mut masks, comp, window.delay, &mut literal)?,
+            None => vector_plate(project, layer, &mut masks, shape_group, comp, window.delay, &mut literal)?,
         },
+        LayerType::Shape if partial && preview_shape(layer) => {
+            // Only a bounded, closed shape from the author's own paint is
+            // available here. Expose it separately from validated effects.
+            literal.fx_channels.insert("vector_base_geometry");
+            literal.skipped_effects = true;
+            vector_plate(project, layer, &mut masks, shape_group, comp, window.delay, &mut literal)?
+        }
         LayerType::Shape if fx.is_empty() => rectangle(&layer).ok_or(R::Shape)?,
         LayerType::Shape => return Err(R::Effect),
         LayerType::Av => plate.ok_or(R::LayerType)?,
