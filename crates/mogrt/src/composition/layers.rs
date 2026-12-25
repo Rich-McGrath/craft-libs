@@ -65,7 +65,12 @@ fn rectangle(layer: &craft_aep::Layer<'_, '_>) -> Option<Content> {
     Some(Content::Rectangle { size: size.value, fill, stroke, width })
 }
 
-fn linear_keys<T>(layer: craft_aep::Layer<'_, '_>, source: ValueSource, name: &str, convert: impl Fn(&[f64]) -> Option<T>) -> Option<Vec<(i32, T)>> {
+pub(super) fn linear_keys<T>(
+    layer: craft_aep::Layer<'_, '_>,
+    source: ValueSource,
+    name: &str,
+    convert: impl Fn(&[f64]) -> Option<T>,
+) -> Option<Vec<(i32, T)>> {
     if source != ValueSource::Keyframed {
         return Some(vec![]);
     }

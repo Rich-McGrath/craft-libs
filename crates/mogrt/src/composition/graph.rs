@@ -162,6 +162,11 @@ fn visit(
             value.composition = id;
             out.push(value);
         } else {
+            // Unrelated footage and nulls have no child text. Do not enter them
+            // in partial mode or let their effects discard a bound sibling.
+            if scope.text_only && (info.is_null_object() || !info.source_id.is_some_and(|c| comps.contains_key(&c))) {
+                continue;
+            }
             layers::check(layer, duration)?;
             let child = info.source_id.ok_or(R::Source)?;
             let nested = comps.get(&child).ok_or(R::Source)?;
@@ -179,9 +184,10 @@ fn visit(
                 return Err(R::Effect);
             }
             let t = layer.transform(h.width.into(), h.height.into()).ok_or(R::NestedTransform)?;
-            if [t.position.source, t.opacity_percent.source, t.rotation_degrees.source, t.anchor_fraction.source]
+            if [t.opacity_percent.source, t.rotation_degrees.source, t.anchor_fraction.source]
                 .iter()
                 .any(|v| !matches!(v, ValueSource::Stored | ValueSource::Default))
+                || t.position.source == ValueSource::Unreadable
                 || t.scale_percent.source == ValueSource::Unreadable
                 || t.rotation_degrees.value != 0.
                 || t.scale_percent.value[0] != t.scale_percent.value[1]
@@ -190,12 +196,17 @@ fn visit(
                 return Err(R::NestedTransform);
             }
             let keys = layers::scale_keys(layer, t.scale_percent.source).ok_or(R::Animation)?;
-            if super::literal::inspect(layer, false).ok_or(R::Expression)?.animated != usize::from(!keys.is_empty()) {
+            let positions =
+                layers::linear_keys(layer, t.position.source, "ADBE Position", |v| Some([*v.first()?, *v.get(1)?])).ok_or(R::Animation)?;
+            if super::literal::inspect(layer, false).ok_or(R::Expression)?.animated
+                != usize::from(!keys.is_empty()) + usize::from(!positions.is_empty())
+            {
                 return Err(R::Animation);
             }
             let a = t.anchor_px(nh.width.into(), nh.height.into());
             for mut l in visit(p, comps, child, seen, depth + 1, scope)? {
                 project(&mut l, a, t.position.value, t.scale_percent.value[0], &keys).ok_or(R::NestedTransform)?;
+                translate(&mut l, t.position.value, &positions).ok_or(R::NestedTransform)?;
                 out.push(l);
             }
         }
@@ -204,6 +215,46 @@ fn visit(
         }
     }
     Ok(out)
+}
+
+type PositionKey = (i32, [f64; 2]);
+
+// A sum of linear motions is linear between any two consecutive breakpoints
+// of either curve. The scale projection already included the static origin.
+fn translate(l: &mut Layer, origin: [f64; 3], parent: &[PositionKey]) -> Option<()> {
+    if parent.is_empty() {
+        return Some(());
+    }
+    let mut times = parent.iter().chain(&l.positions).map(|k| k.0).collect::<Vec<_>>();
+    times.sort_unstable();
+    times.dedup();
+    if times.len() > 512 {
+        return None;
+    }
+    let sample = |curve: &[PositionKey], t: i32, default: [f64; 2]| {
+        let i = curve.partition_point(|k| k.0 < t);
+        match (curve.get(..i)?.last(), curve.get(i)) {
+            (None, None) => Some(default),
+            (Some(k), None) | (None, Some(k)) => Some(k.1),
+            (Some((a, p)), Some((b, q))) => {
+                let f = (f64::from(t) - f64::from(*a)) / (f64::from(*b) - f64::from(*a));
+                Some([p[0] + (q[0] - p[0]) * f, p[1] + (q[1] - p[1]) * f])
+            }
+        }
+    };
+    let mut out = Vec::with_capacity(times.len());
+    for t in times {
+        let base = sample(&l.positions, t, l.position)?;
+        let p = sample(parent, t, [origin[0], origin[1]])?;
+        let xy = [base[0] + p[0] - origin[0], base[1] + p[1] - origin[1]];
+        if !xy.iter().all(|v| v.abs() <= 100_000.) {
+            return None;
+        }
+        out.push((t, xy));
+    }
+    l.position = out.first()?.1;
+    l.positions = out;
+    Some(())
 }
 
 /// A static child point follows the parent's scale around its source-space
@@ -321,6 +372,15 @@ mod tests {
         assert!(project(&mut l, anchor, anchor, 50., &[(0, 50.), (512, 50.)]).is_some());
         assert_eq!(l.keys, [(0, 40.), (152576, 20.)]);
         assert_eq!(l.positions, [(0, [1030., 520.]), (152576, [995., 530.])]);
+    }
+
+    #[test]
+    fn nested_translation_uses_both_key_grids_and_holds_endpoints() {
+        let mut l = child();
+        l.positions = vec![(0, [100., 10.]), (20, [140., 30.])];
+        assert!(super::translate(&mut l, [50., 10., 0.], &[(10, [50., 10.]), (30, [70., 0.])]).is_some());
+        assert_eq!(l.positions, [(0, [100., 10.]), (10, [120., 20.]), (20, [150., 25.]), (30, [160., 20.])]);
+        assert!(super::translate(&mut l, [0.; 3], &[(0, [100_000., 0.])]).is_none());
     }
 
     #[test]
