@@ -54,7 +54,7 @@ pub(super) fn apply<'f, 'a>(
         let delay = super::timing::ticks(info.start, clock)?;
         let extra = super::sampled::Extra::read(l, &t, units, clock, delay)?;
         let scan = super::super::literal::parent(l, h).ok_or(R::ParentExpression)?;
-        let mut keys = layers::scale_keys(l, t.scale_percent.source).ok_or(R::TransformScale)?;
+        let layers::Axes { width, mut widths, mut keys } = layers::axes(l, &t, true)?;
         let mut pos = layers::linear_keys(l, t.position.source, "ADBE Position", |v| Some([*v.first()?, *v.get(1)?])).ok_or(R::TransformPosition)?;
         if scan.animated != usize::from(!keys.is_empty()) + usize::from(!pos.is_empty()) + extra.animated() {
             return Err(R::ParentTransform);
@@ -63,7 +63,7 @@ pub(super) fn apply<'f, 'a>(
             return Err(R::Timing);
         }
 
-        super::timing::shift(l, clock, delay, &mut [&mut keys], &mut pos)?;
+        super::timing::shift(l, clock, delay, &mut [&mut widths, &mut keys], &mut pos)?;
         let mut origin = t.position.value;
         if let Some(k) = pos.first() {
             origin = [k.1[0], k.1[1], 0.];
@@ -79,8 +79,10 @@ pub(super) fn apply<'f, 'a>(
                 anchors: &extra.anchors,
                 origin,
                 positions: &pos,
-                scale: t.scale_percent.value[0],
+                scale: t.scale_percent.value[1],
                 scales: &keys,
+                width,
+                widths: &widths,
                 rotation: t.rotation_degrees.value,
                 rotations: &extra.angles,
                 opacity: 100.,
@@ -90,7 +92,7 @@ pub(super) fn apply<'f, 'a>(
                 m.apply(layer, h.time_base, duration)?;
                 continue;
             }
-            project(layer, anchor, origin, keys.first().map_or(t.scale_percent.value[0], |k| k.1), &keys).ok_or(R::ParentTransform)?;
+            project(layer, anchor, origin, keys.first().map_or(t.scale_percent.value[1], |k| k.1), &keys).ok_or(R::ParentTransform)?;
             if t.rotation_degrees.value != 0. {
                 rotate(layer, origin, t.rotation_degrees.value).ok_or(R::ParentTransform)?;
             }

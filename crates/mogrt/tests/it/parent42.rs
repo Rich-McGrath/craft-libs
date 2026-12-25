@@ -1,4 +1,4 @@
-//! Mutate the pinned original in memory only. Preserve all authored scale keys.
+//! Mutate the pinned original in memory only. Exercise projected transforms.
 use craft_aep::{Body, Chunk};
 use craft_mogrt::{
     Options, Project,
@@ -153,4 +153,23 @@ fn project_spatial_parenting_and_signed_layer_starts() {
             _ => panic!(),
         }
     }
+}
+
+#[test]
+fn signed_horizontal_scale_keys_project_independently() {
+    let Some(dir) = craft_testkit::corpus::pinned(Some("CRAFT_MOGRT_NATIVE"), include_str!("native.tsv")) else { return };
+    let mut report = read(std::fs::read(dir.join("Export4/Native27.mogrt")).unwrap().into(), &Options::default()).unwrap();
+    let Some(Project::Aep { bytes, .. }) = &mut report.template.project else { panic!() };
+    // Original 50% scale endpoint. Change its horizontal component only.
+    let needle = [0.5f64.to_be_bytes(), 0.5f64.to_be_bytes(), 1f64.to_be_bytes()].concat();
+    let offsets: Vec<_> = bytes.windows(needle.len()).enumerate().filter_map(|(i, b)| (b == needle).then_some(i)).collect();
+    assert_eq!(offsets.len(), 1, "{offsets:?}");
+    let i = offsets[0];
+    std::sync::Arc::make_mut(bytes)[i..i + 8].copy_from_slice(&(-0.75_f64).to_be_bytes());
+    assert!(decode(&report).is_err());
+    let tracks = text_tracks(&report).unwrap();
+    let l = &tracks.layers[0];
+    assert!(l.horizontal_keys().contains(&(152576, -75.)));
+    assert!(l.keys.contains(&(152576, 50.)));
+    assert!(l.positions.contains(&(152576, [855., 540.])));
 }

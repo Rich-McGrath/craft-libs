@@ -76,11 +76,31 @@ pub(super) fn linear_keys<T>(
     super::curves::keys(p, convert)
 }
 
-pub(super) fn scale_keys(layer: craft_aep::Layer<'_, '_>, source: ValueSource) -> Option<Vec<(i32, f64)>> {
-    linear_keys(layer, source, "ADBE Scale", |v| {
-        let x = *v.first()?;
-        ((0.0..=10.).contains(&x) && x == *v.get(1)?).then_some(x * 100.)
-    })
+pub(super) struct Axes {
+    pub width: Option<f64>,
+    pub widths: Vec<(i32, f64)>,
+    pub keys: Vec<(i32, f64)>,
+}
+pub(super) fn axes(layer: craft_aep::Layer<'_, '_>, tr: &craft_aep::Transform, partial: bool) -> Result<Axes, R> {
+    let source = tr.scale_percent.source;
+    if source == ValueSource::Unreadable {
+        return Err(R::ScaleUnreadable);
+    }
+    let [x, y, _] = tr.scale_percent.value;
+    let valid = |v: f64| v.abs() <= 1000. && (partial || v >= 0.);
+    if !valid(x) || !valid(y) {
+        return Err(R::ScaleInvalid);
+    }
+    let pairs = linear_keys(layer, source, "ADBE Scale", |v| Some([*v.first()? * 100., *v.get(1)? * 100.])).ok_or(R::ScaleKeys)?;
+    if pairs.iter().any(|(_, a)| !valid(a[0]) || !valid(a[1])) {
+        return Err(R::ScaleKeys);
+    }
+    let independent = x != y || pairs.iter().any(|(_, a)| a[0] != a[1]);
+    if independent && !partial {
+        return Err(R::ScaleNonuniform);
+    }
+    let widths = if independent { pairs.iter().map(|(t, a)| (*t, a[0])).collect() } else { vec![] };
+    Ok(Axes { width: independent.then_some(x), widths, keys: pairs.into_iter().map(|(t, a)| (t, a[1])).collect() })
 }
 
 pub(super) fn check(layer: craft_aep::Layer<'_, '_>, duration: Rational, clock: u32, partial: bool) -> Result<super::graph::timing::Window, R> {
@@ -126,16 +146,13 @@ pub(super) fn convert(
     let h = layer.header().ok_or(R::LayerHeader)?;
     let tr = layer.transform(comp.width.into(), comp.height.into()).ok_or(R::Transform)?;
     let [x, y, _] = tr.position.value;
-    let scale = tr.scale_percent.value[0];
+    let scale = tr.scale_percent.value[1];
     let rotation = tr.rotation_degrees.value;
     let opacity = tr.opacity_percent.value;
     if [tr.position.source, tr.rotation_degrees.source, tr.opacity_percent.source].contains(&ValueSource::Unreadable)
-        || tr.scale_percent.source == ValueSource::Unreadable
         || tr.anchor_fraction.source != ValueSource::Default
         || ![x, y, rotation].iter().all(|v| v.abs() <= 100_000.)
         || !(0.0..=100.).contains(&opacity)
-        || !(0.0..=1000.).contains(&scale)
-        || scale != tr.scale_percent.value[1]
     {
         return Err(R::Transform);
     }
@@ -158,7 +175,7 @@ pub(super) fn convert(
     literal.visible_time_range = window.visible;
     let rotation = literal.rotation.unwrap_or(rotation);
     let opacity = literal.opacity.unwrap_or(opacity);
-    let mut keys = scale_keys(layer, tr.scale_percent.source).ok_or(R::Animation)?;
+    let Axes { width, mut widths, mut keys } = axes(layer, &tr, partial)?;
     let mut positions = linear_keys(layer, tr.position.source, "ADBE Position", |v| Some([*v.first()?, *v.get(1)?])).ok_or(R::Animation)?;
     let mut rotations = linear_keys(layer, tr.rotation_degrees.source, "ADBE Rotate Z", |v| v.first().copied()).ok_or(R::Animation)?;
     let mut opacities =
@@ -167,9 +184,17 @@ pub(super) fn convert(
     if animated != mask_curves + [keys.len(), positions.len(), rotations.len(), opacities.len()].iter().filter(|n| **n > 0).count() {
         return Err(R::Animation);
     }
-    super::graph::timing::shift(layer, comp.time_base.timescale, window.delay, &mut [&mut keys, &mut rotations, &mut opacities], &mut positions)?;
+    super::graph::timing::shift(
+        layer,
+        comp.time_base.timescale,
+        window.delay,
+        &mut [&mut keys, &mut widths, &mut rotations, &mut opacities],
+        &mut positions,
+    )?;
     let rotation = rotations.first().map_or(rotation, |k| k.1);
     let opacity = opacities.first().map_or(opacity, |k| k.1);
+    literal.width = widths.first().map(|k| k.1).or(width);
+    literal.width_keys = widths;
     let scale = keys.first().map_or(scale, |k| k.1);
     if !literal.opacity_keys.is_empty() {
         opacities = std::mem::take(&mut literal.opacity_keys);

@@ -12,12 +12,7 @@ impl Extra {
         if t.position.source == ValueSource::Unreadable {
             return Err(R::TransformPosition);
         }
-        if t.scale_percent.source == ValueSource::Unreadable
-            || t.scale_percent.value[0] != t.scale_percent.value[1]
-            || !(0.0..=1000.).contains(&t.scale_percent.value[0])
-        {
-            return Err(R::TransformScale);
-        }
+
         if t.anchor_fraction.source == ValueSource::Unreadable {
             return Err(R::TransformAnchor);
         }
@@ -44,6 +39,8 @@ pub(super) struct Motion<'a> {
     pub anchors: &'a [PositionKey],
     pub origin: [f64; 3],
     pub positions: &'a [PositionKey],
+    pub width: Option<f64>,
+    pub widths: &'a [(i32, f64)],
     pub scale: f64,
     pub scales: &'a [(i32, f64)],
     pub rotation: f64,
@@ -69,6 +66,14 @@ fn pair(x: [f64; 2], y: [f64; 2], u: f64) -> [f64; 2] {
 
 impl Motion<'_> {
     pub fn needs_samples(&self, l: &Layer) -> bool {
+        self.width.is_some()
+            || l.literal.width.is_some()
+            || self.scale < 0.
+            || l.scale < 0.
+            || self.scales.iter().chain(&l.keys).any(|k| k.1 < 0.)
+            || self.nonlinear(l)
+    }
+    fn nonlinear(&self, l: &Layer) -> bool {
         !self.anchors.is_empty()
             || !self.rotations.is_empty()
             || (!self.scales.is_empty() && (!l.positions.is_empty() || !l.keys.is_empty()))
@@ -78,15 +83,16 @@ impl Motion<'_> {
     pub fn apply(&self, l: &mut Layer, clock: TimeBase, duration: Rational) -> Result<(), R> {
         let step = i32::try_from(clock.frame_duration).map_err(|_| R::TransformSamples)?;
         let end = super::timing::ticks(duration, clock.timescale)?;
-        if step <= 0 || end <= 0 || end / step >= 512 {
+        let grid = self.nonlinear(l);
+        if step <= 0 || end <= 0 || (grid && end / step >= 512) {
             return Err(R::TransformSamples);
         }
-        let mut times = (0..end).step_by(step as usize).collect::<Vec<_>>();
+        let mut times = if grid { (0..end).step_by(step as usize).collect::<Vec<_>>() } else { vec![0] };
         times.push(end);
         for curve in [self.anchors, self.positions, &l.positions] {
             times.extend(curve.iter().map(|k| k.0));
         }
-        for curve in [self.rotations, self.scales, self.fades, &l.rotations, &l.keys, &l.opacities] {
+        for curve in [self.widths, &l.literal.width_keys, self.rotations, self.scales, self.fades, &l.rotations, &l.keys, &l.opacities] {
             times.extend(curve.iter().map(|k| k.0));
         }
         times.retain(|t| (0..=end).contains(t));
@@ -99,17 +105,35 @@ impl Motion<'_> {
         let mut rotations = Vec::new();
         let mut scales = Vec::new();
         let mut fades = Vec::new();
+        let mut widths = Vec::new();
+        // A reflected uniform parent reverses the local rotation. For
+        // unequal magnitudes only axis-aligned child rotations commute
+        // (an odd quarter-turn also exchanges the two scale factors).
+        let mirrored = self.width.is_some_and(|x| !self.widths.is_empty() || x == -self.scale)
+            && self.widths.len() == self.scales.len()
+            && self.widths.iter().zip(self.scales).all(|(x, y)| x.0 == y.0 && x.1 == -y.1);
+        let anisotropic = self.width.is_some() && !mirrored;
+        let start = sample(&l.rotations, l.rotation, 0, scalar);
+        if anisotropic && (start % 90. != 0. || l.rotations.iter().any(|k| k.1 != start)) {
+            return Err(R::ScaleShear);
+        }
+        let swap = anisotropic && start % 180. != 0.;
         for t in times {
             let pos = sample(&l.positions, l.position, t, pair);
             let origin = sample(self.positions, [self.origin[0], self.origin[1]], t, pair);
             let anchor = sample(self.anchors, [self.anchor[0], self.anchor[1]], t, pair);
             let k = sample(self.scales, self.scale, t, scalar) / 100.;
+            let kx = self.width.map_or(k, |v| sample(self.widths, v, t, scalar) / 100.);
             let angle = sample(self.rotations, self.rotation, t, scalar);
             let (sin, cos) = angle.to_radians().sin_cos();
-            let (x, y) = ((pos[0] - anchor[0]) * k, (pos[1] - anchor[1]) * k);
+            let (x, y) = ((pos[0] - anchor[0]) * kx, (pos[1] - anchor[1]) * k);
             let pt = [origin[0] + cos * x - sin * y, origin[1] + sin * x + cos * y];
-            let rotation = angle + sample(&l.rotations, l.rotation, t, scalar);
-            let scale = k * sample(&l.keys, l.scale, t, scalar);
+            let turn = sample(&l.rotations, l.rotation, t, scalar);
+            let rotation = if mirrored { angle - turn } else { angle + turn };
+            let sy = sample(&l.keys, l.scale, t, scalar);
+            let sx = l.literal.width.map_or(sy, |v| sample(&l.literal.width_keys, v, t, scalar));
+            let scale = sy * if swap { kx } else { k };
+            let width = sx * if swap { k } else { kx };
             let alpha = sample(self.fades, self.opacity, t, scalar) / 100. * sample(&l.opacities, l.opacity, t, scalar);
             if !pt.iter().all(|v| v.abs() <= 100_000.) {
                 return Err(R::TransformPosition);
@@ -117,28 +141,40 @@ impl Motion<'_> {
             if !rotation.is_finite() || rotation.abs() > 100_000. {
                 return Err(R::TransformRotation);
             }
-            if !(0.0..=1000.).contains(&scale) {
+            if ![scale, width].iter().all(|x| x.abs() <= 1000.) {
                 return Err(R::TransformScale);
             }
             if !(0.0..=100.).contains(&alpha) {
                 return Err(R::TransformOpacity);
             }
             positions.push((t, pt));
-            if !l.rotations.is_empty() || !self.rotations.is_empty() {
-                rotations.push((t, rotation));
-            }
-            if !l.keys.is_empty() || !self.scales.is_empty() {
-                scales.push((t, scale));
-            }
+            rotations.push((t, rotation));
+            scales.push((t, scale));
+            widths.push((t, width));
             if !l.opacities.is_empty() || !self.fades.is_empty() {
                 fades.push((t, alpha));
             }
         }
         l.position = positions[0].1;
-        l.rotation = rotations.first().map_or(l.rotation + self.rotation, |k| k.1);
-        l.scale = scales.first().map_or(l.scale * (self.scale / 100.), |k| k.1);
+        l.rotation = rotations[0].1;
+        l.scale = scales[0].1;
+        l.literal.width = (scales != widths).then_some(widths[0].1);
+        if l.rotations.is_empty() && self.rotations.is_empty() {
+            rotations.clear()
+        }
+        if l.keys.is_empty() && self.scales.is_empty() {
+            scales.clear();
+            widths.clear()
+        }
+        if l.literal.width.is_none() {
+            widths.clear()
+        }
+        l.literal.width_keys = widths;
+        if positions.iter().all(|k| k.1 == l.position) {
+            positions.clear()
+        }
         l.opacity = fades.first().map_or(l.opacity * (self.opacity / 100.), |k| k.1);
-        if self.rotation != 0. || !self.rotations.is_empty() {
+        if self.width.is_some() || self.rotation != 0. || !self.rotations.is_empty() {
             l.literal.rotation = Some(l.rotation);
         }
         if self.opacity != 100. || !self.fades.is_empty() {

@@ -263,7 +263,7 @@ fn visit(
             {
                 return Err(R::TransformOpacity);
             }
-            let mut keys = layers::scale_keys(layer, t.scale_percent.source).ok_or(R::TransformScale)?;
+            let layers::Axes { width, mut widths, mut keys } = layers::axes(layer, &t, partial)?;
             let mut positions =
                 layers::linear_keys(layer, t.position.source, "ADBE Position", |v| Some([*v.first()?, *v.get(1)?])).ok_or(R::TransformPosition)?;
             let scan = super::literal::scan(layer, false, scope.path.is_some(), false, &h).ok_or(if scope.path.is_some() {
@@ -275,7 +275,7 @@ fn visit(
                 v.first().filter(|x| (0.0..=1.).contains(*x)).map(|x| x * 100.)
             })
             .ok_or(R::TransformOpacity)?;
-            timing::shift(layer, h.time_base.timescale, window.delay, &mut [&mut keys, &mut authored_fades], &mut positions)?;
+            timing::shift(layer, h.time_base.timescale, window.delay, &mut [&mut widths, &mut keys, &mut authored_fades], &mut positions)?;
             if scan.animated
                 != usize::from(!keys.is_empty())
                     + usize::from(!positions.is_empty())
@@ -321,8 +321,10 @@ fn visit(
                     anchors: &extra.anchors,
                     origin,
                     positions: &positions,
-                    scale: keys.first().map_or(t.scale_percent.value[0], |k| k.1),
+                    scale: keys.first().map_or(t.scale_percent.value[1], |k| k.1),
                     scales: &keys,
+                    width,
+                    widths: &widths,
                     rotation: t.rotation_degrees.value,
                     rotations: &extra.angles,
                     opacity: inherited,
@@ -504,6 +506,41 @@ mod tests {
     }
 
     #[test]
+    fn signed_scale_swaps_axes_and_rejects_shear() {
+        let motion = super::sampled::Motion {
+            anchor: [960., 540., 0.],
+            anchors: &[],
+            origin: [960., 540., 0.],
+            positions: &[],
+            scale: 50.,
+            scales: &[],
+            width: Some(200.),
+            widths: &[],
+            rotation: 0.,
+            rotations: &[],
+            opacity: 100.,
+            fades: &[],
+        };
+        let clock = craft_aep::TimeBase { timescale: 10, frame_duration: 1 };
+        let duration = craft_aep::Rational { num: 90, den: 1 };
+        let mut l = child();
+        assert_eq!(motion.apply(&mut l, clock, duration), Ok(()));
+        assert_eq!(l.position, [1240., 520.]);
+        assert_eq!((l.horizontal_scale(), l.scale), (Some(160.), 40.));
+        assert!(l.positions.is_empty());
+        let mut l = child();
+        l.rotation = 90.;
+        assert_eq!(motion.apply(&mut l, clock, duration), Ok(()));
+        assert_eq!((l.horizontal_scale(), l.scale), (Some(40.), 160.));
+        let mut l = child();
+        l.rotation = 45.;
+        assert_eq!(motion.apply(&mut l, clock, duration), Err(super::R::ScaleShear));
+        let mirror = super::sampled::Motion { width: Some(-50.), ..motion };
+        assert_eq!(mirror.apply(&mut l, clock, duration), Ok(()));
+        assert_eq!((l.horizontal_scale(), l.scale, l.rotation), (Some(-40.), 40., -45.));
+    }
+
+    #[test]
     fn simultaneous_motion_samples_frame_grid_and_authored_boundaries() {
         use craft_aep::{Rational, TimeBase};
         let mut l = child();
@@ -518,6 +555,8 @@ mod tests {
             anchors: &[(0, [960., 540.]), (10, [1000., 540.])],
             scale: 100.,
             scales: &[(0, 100.), (10, 50.)],
+            width: None,
+            widths: &[],
             rotation: 0.,
             rotations: &[(0, 0.), (10, 180.)],
             opacity: 100.,

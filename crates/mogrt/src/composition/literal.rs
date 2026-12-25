@@ -74,6 +74,8 @@ pub(super) fn affine(raw: &[u8]) -> Option<(f64, f64)> {
 
 #[derive(Default, Debug)]
 pub(super) struct Inspection {
+    pub width: Option<f64>,
+    pub width_keys: Vec<(i32, f64)>,
     pub skipped_parent_expression: bool,
     pub visible_time_range: Option<(i32, i32)>,
     pub animated: usize,
@@ -97,8 +99,7 @@ pub(super) fn parent(layer: Layer<'_, '_>, comp: &CompHeader) -> Option<Inspecti
 
 fn inspect(layer: Layer<'_, '_>, leaf: bool, partial: bool, dependent: bool, comp: &CompHeader, transform_only: bool) -> Option<Inspection> {
     let mut result = Inspection::default();
-    // In partial mode isolate animation on the effect stack. Never ignore
-    // an expression on a transform, mask, source text or time mapping.
+    // Partial projection keeps authored animation under explicitly flagged omissions.
     let effects = if partial {
         match layer.properties()?.get("ADBE Effect Parade") {
             Some(PropNode::Group(g)) => g.chunk().as_chunk(),
@@ -235,7 +236,13 @@ fn inspect(layer: Layer<'_, '_>, leaf: bool, partial: bool, dependent: bool, com
             if leaf || !partial || raw.len() > 4096 || raw.is_empty() || raw.contains(&0) || std::str::from_utf8(raw).is_err() {
                 return None;
             }
-            if !["ADBE Position", "ADBE Scale", "ADBE Anchor Point", "ADBE Rotate Z", "ADBE Opacity"].iter().any(|name| is_target(name).is_some()) {
+            let remap = !transform_only
+                && p.is_animated()
+                && p.dims()? == 1
+                && matches!(layer.properties()?.get("ADBE Time Remapping"), Some(PropNode::Property(prop)) if std::ptr::eq(node.as_chunk()?, prop.chunk().as_chunk()?));
+            if !remap
+                && !["ADBE Position", "ADBE Scale", "ADBE Anchor Point", "ADBE Rotate Z", "ADBE Opacity"].iter().any(|name| is_target(name).is_some())
+            {
                 return None;
             }
             result.skipped_parent_expression = true;

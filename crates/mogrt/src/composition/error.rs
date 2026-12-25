@@ -64,6 +64,11 @@ pub enum Reason {
     ParentLink,
     Transform,
     TransformScale,
+    ScaleUnreadable,
+    ScaleInvalid,
+    ScaleKeys,
+    ScaleNonuniform,
+    ScaleShear,
     TransformAnchor,
     TransformPosition,
     TransformRotation,
@@ -138,6 +143,11 @@ impl Reason {
             Self::ParentAnchor => "parent_anchor",
             Self::ParentLink => "parent_link",
             Self::Transform => "transform",
+            Self::ScaleUnreadable => "scale_unreadable",
+            Self::ScaleInvalid => "scale_invalid",
+            Self::ScaleKeys => "scale_keys",
+            Self::ScaleNonuniform => "scale_nonuniform",
+            Self::ScaleShear => "scale_shear",
             Self::TransformScale => "transform_scale",
             Self::TransformAnchor => "transform_anchor",
             Self::TransformPosition => "transform_position",
@@ -170,9 +180,10 @@ impl From<Reason> for DecodeError {
             Panel | PanelMissing | PanelId | PanelConflict | PanelPath | PanelTarget | PanelType | Target | Channel => Unsupported::Binding,
             Graph | LayerHeader | LayerLimit | LayerType | Mask | Matte | Timing | TimingClock | TimingStretch | TimingWindow | TimingRemap
             | TimingSource | Composite | Layer3D | LayerBlend | Adjustment | NullLayer | ParentMissing | ParentCycle | ParentTransform | Parent3D
-            | ParentDepth | ParentAnchor | ParentLink | Transform | TransformScale | TransformAnchor | TransformPosition | TransformRotation
-            | TransformOpacity | TransformSamples | TransformChannels | Animation | Expression | ParentExpression | SourceTextExpression
-            | PositionExpression | Shape | Text | Effect | Source | NestedTransform | Empty => Unsupported::Layer,
+            | ParentDepth | ParentAnchor | ParentLink | Transform | ScaleUnreadable | ScaleInvalid | ScaleKeys | ScaleNonuniform | ScaleShear
+            | TransformScale | TransformAnchor | TransformPosition | TransformRotation | TransformOpacity | TransformSamples | TransformChannels
+            | Animation | Expression | ParentExpression | SourceTextExpression | PositionExpression | Shape | Text | Effect | Source
+            | NestedTransform | Empty => Unsupported::Layer,
         };
         Self { stage, reason }
     }
