@@ -158,14 +158,28 @@ fn scalar(s: &str, load: impl FnOnce(Reference<'_>) -> Option<Track>) -> Option<
 
 fn vector<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader, name: &str) -> Option<formula::Motion> {
     let PropNode::Property(prop) = layer.properties()?.find(&["ADBE Transform Group", name])? else { return None };
+    let tr = layer.transform(h.width.into(), h.height.into())?;
+    let position = name == "ADBE Position";
+    let base = if position { tr.position.value } else { tr.scale_percent.value };
+    vector_source(p, layer, h, prop, [base[0], base[1]], position)
+}
+/// A point controller uses source pixels and is never a percentage scale.
+pub(super) fn vector_source<'f, 'a>(
+    p: &Project<'f, 'a>,
+    layer: Layer<'f, 'a>,
+    h: &CompHeader,
+    prop: craft_aep::Property<'f, 'a>,
+    base: [f64; 2],
+    position: bool,
+) -> Option<formula::Motion> {
+    if !formula::zero_clock(h) {
+        return None;
+    }
     if prop.expression_enabled() != Some(true) || !matches!(prop.dims(), Some(2 | 3)) || prop.is_animated() {
         return None;
     }
     let raw = prop.chunk().child(b"Utf8")?.bytes()?;
     let body = alias::expand(formula::body(raw)?)?;
-    let tr = layer.transform(h.width.into(), h.height.into())?;
-    let position = name == "ADBE Position";
-    let base = if position { tr.position.value } else { tr.scale_percent.value };
     let mut v = if let Some((r, "")) = reference(&body) {
         let (owner, field) = field(p, layer, h, r)?;
         if !position || field.kind != craft_aep::ParamKind::Point {
@@ -191,7 +205,7 @@ fn vector<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader, nam
         }
     } else {
         let mut count = 0;
-        numeric::pair(&body, (h.time_base.timescale, h.time_base.frame_duration, i32::try_from(h.duration_units).ok()?), [base[0], base[1]], |r| {
+        numeric::pair(&body, (h.time_base.timescale, h.time_base.frame_duration, i32::try_from(h.duration_units).ok()?), base, |r| {
             count += 1;
             if count > 8 {
                 return None;

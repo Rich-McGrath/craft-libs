@@ -64,7 +64,9 @@ pub(super) fn apply<'f, 'a>(
         tags
     };
     for l in out {
-        if let Some(masks) = rect.as_mut().and_then(|r| r.project_all(l, h, duration)) {
+        let projected = rect.as_mut().and_then(|r| r.project_all(l, h, duration));
+        let static_effect = rect.as_ref().zip(projected.as_deref()).is_some_and(|(r, masks)| r.unresolved_static_effect(masks));
+        if let Some(masks) = projected.filter(|_| !static_effect) {
             l.masks.extend(masks);
             if let Some(r) = rect.as_ref() {
                 for &reason in &r.omitted {
@@ -82,7 +84,7 @@ pub(super) fn apply<'f, 'a>(
                 }
             }
             if let Some(r) = &rect {
-                let category = r.projection_limit(l).unwrap_or("matte_sampling");
+                let category = if static_effect { "matte_static_effect" } else { r.projection_limit(l).unwrap_or("matte_sampling") };
                 if !l.matte_loss.contains(&category) {
                     l.matte_loss.push(category);
                 }
@@ -102,10 +104,10 @@ struct PlateMotion {
     group: super::formula::Motion,
     offset: super::formula::Motion,
 }
-fn vector_curve(
-    node: Option<craft_aep::PropNode<'_, '_>>,
+fn vector_curve<'f, 'a>(
+    node: Option<craft_aep::PropNode<'f, 'a>>,
     base: XY,
-    l: craft_aep::Layer<'_, '_>,
+    (project, l): (&Project<'f, 'a>, craft_aep::Layer<'f, 'a>),
     h: &CompHeader,
     delay: i32,
     omitted: &mut Vec<&'static str>,
@@ -136,7 +138,7 @@ fn vector_curve(
             let normalized = formula::clock_symbols(body, &l.header()?, h)?;
             formula::position(&normalized, base, h)
         });
-        if let Some(result) = parsed {
+        if let Some(result) = parsed.or_else(|| super::controllers::vector_source(project, l, h, p, base, true)) {
             keys = result
         } else {
             if raw.len() > 65536 {
@@ -166,8 +168,9 @@ fn vector_curve(
 
 // Preserve known offsets and stored bounds. Additional group properties
 // are flagged as approximate rather than interpreted as a transform.
-fn plates(
-    l: craft_aep::Layer<'_, '_>,
+fn plates<'f, 'a>(
+    project: &Project<'f, 'a>,
+    l: craft_aep::Layer<'f, 'a>,
     h: &CompHeader,
     delay: i32,
     motions: &mut Vec<PlateMotion>,
@@ -191,7 +194,8 @@ fn plates(
         let PropNode::Group(v) = &group.node else { return None };
         if let Some(transform) = v.get("ADBE Vector Transform Group") {
             let PropNode::Group(transform) = transform else { return None };
-            motion.group = vector_curve(transform.get("ADBE Vector Position"), shape.position.value, l, h, delay, omitted, "group_expression")?;
+            motion.group =
+                vector_curve(transform.get("ADBE Vector Position"), shape.position.value, (project, l), h, delay, omitted, "group_expression")?;
             if shape.position.source == ValueSource::Keyframed && !motion.group.is_empty() {
                 shape.position.source = ValueSource::Stored;
             }
@@ -207,8 +211,9 @@ fn plates(
         let PropNode::Group(rect) = contents.get("ADBE Vector Shape - Rect")? else { return None };
         let Some(craft_aep::ShapeItem::Rect { size: Some(size), .. }) = shape.items.first_mut() else { return None };
         let Some(craft_aep::ShapeDetail::RectPosition { position, .. }) = shape.details.first_mut() else { return None };
-        motion.sizes = vector_curve(rect.get("ADBE Vector Rect Size"), size.value, l, h, delay, omitted, "size_expression")?;
-        motion.offset = vector_curve(rect.get("ADBE Vector Rect Position"), position.value, l, h, delay, omitted, "rect_position_expression")?;
+        motion.sizes = vector_curve(rect.get("ADBE Vector Rect Size"), size.value, (project, l), h, delay, omitted, "size_expression")?;
+        motion.offset =
+            vector_curve(rect.get("ADBE Vector Rect Position"), position.value, (project, l), h, delay, omitted, "rect_position_expression")?;
         if size.source == ValueSource::Keyframed && !motion.sizes.is_empty() {
             size.source = ValueSource::Stored;
         }
@@ -609,7 +614,7 @@ impl Rectangle {
         let (size, center, alpha) = match info.layer_type {
             LayerType::Shape => {
                 *stage = "matte_plates";
-                let (size, mut center, alpha) = plates(l, h, window.delay, &mut motions, &mut additional, &mut omitted)?;
+                let (size, mut center, alpha) = plates(p, l, h, window.delay, &mut motions, &mut additional, &mut omitted)?;
                 // As in graph::parent, non-AV layer anchors use layer pixels.
                 let [x, y, _] = tr.text_anchor_px();
                 for c in std::iter::once(&mut center).chain(additional.iter_mut().map(|a| &mut a.1)) {
@@ -819,6 +824,13 @@ impl Rectangle {
             return Some("matte_group_opacity");
         }
         None
+    }
+    // An effect may create the entire reveal. Applying its stationary
+    // pre-effect bounds can suppress all text. Consider the projected group
+    // together, including opacity and visibility, before attaching any path.
+    fn unresolved_static_effect(&self, masks: &[Mask]) -> bool {
+        self.omitted.contains(&"matte_active_effect")
+            && masks.iter().all(|m| m.keys.windows(2).all(|w| w[0].1 == w[1].1) && m.edges.windows(2).all(|w| w[0].1 == w[1].1))
     }
     fn project_all(&mut self, l: &Layer, h: &CompHeader, duration: Rational) -> Option<Vec<Mask>> {
         if self.projection_limit(l).is_some() {
@@ -1088,7 +1100,7 @@ fn single_plate_precomp_uses_child_bounds_and_outer_scale() -> Result<(), Reason
             .find_map(|c| c.layers().find(|l| l.header().is_some_and(|h| h.layer_type == LayerType::Shape)))
             .ok_or(Reason::Graph)?;
         let h = p.all_items().into_iter().find_map(|v| v.comp()?.header()).ok_or(Reason::Graph)?;
-        assert_eq!(plates(shape, &h, 0, &mut Vec::new(), &mut Vec::new(), &mut Vec::new()), Some(([480., 180.], [0., 0.], 1.)));
+        assert_eq!(plates(&p, shape, &h, 0, &mut Vec::new(), &mut Vec::new(), &mut Vec::new()), Some(([480., 180.], [0., 0.], 1.)));
         let mut groups = shape.shape_groups();
         let g = groups.first_mut().ok_or(Reason::Graph)?;
         g.position = craft_aep::Tracked { value: [110., -5.], source: ValueSource::Stored };
@@ -1235,6 +1247,17 @@ fn multiple_opaque_plates_form_a_union_or_its_complement() -> Result<(), Reason>
     let l = tracks.layers.first_mut().ok_or(Reason::Graph)?;
     let parts = m.project_all(l, &h, duration).ok_or(Reason::Matte)?;
     assert_eq!(parts.len(), 2);
+    m.omitted.push("matte_active_effect");
+    assert!(!m.unresolved_static_effect(&parts));
+    l.positions.clear();
+    l.keys.clear();
+    let mut stationary = m.project_all(l, &h, duration).ok_or(Reason::Matte)?;
+    assert!(m.unresolved_static_effect(&stationary));
+    stationary[1].edges = vec![(0, [1., 0., 0.]), (100, [0., 0., 0.])];
+    assert!(!m.unresolved_static_effect(&stationary));
+    stationary[1].edges.clear();
+    m.omitted.pop();
+    assert!(!m.unresolved_static_effect(&stationary));
     assert!(parts.iter().all(|mask| mask.mode == "add"));
     assert_ne!(parts[0].keys[0].1, parts[1].keys[0].1);
     l.masks = parts;
@@ -1273,7 +1296,11 @@ fn rectangle_size_expression_preserves_authored_times_and_flags_unsupported_call
     let data = std::fs::read(dir.join("Export4/Native27.mogrt")).map_err(|_| Reason::Graph)?;
     let report = crate::read(data.into(), &crate::Options::default()).map_err(|_| Reason::Graph)?;
     let Some(crate::Project::Aep { bytes, .. }) = &report.template.project else { return Err(Reason::Graph) };
-    for (expr, motion) in [("linear(time,0,2,[480,180],[120,60])", true), ("unsupportedCall()", false)] {
+    for (expr, motion) in [
+        ("linear(time,0,2,[480,180],[120,60])", true),
+        ("var w=linear(time,0,2,480,120); [w,linear(time,0,2,180,60)]", true),
+        ("unsupportedCall()", false),
+    ] {
         let mut f = craft_aep::parse(bytes).map_err(|_| Reason::Graph)?.into_owned();
         expression(&mut f.chunks, b"ADBE Vector Rect Size", expr.as_bytes()).ok_or(Reason::Graph)?;
         let p = Project::new(&f).ok_or(Reason::Graph)?;
