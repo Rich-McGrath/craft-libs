@@ -60,7 +60,9 @@ fn add_controls(result: &mut HashMap<String, Target>, links: &HashMap<String, Ta
             Channel::Rotation => l.rotations.is_empty() && l.literal.rotation.is_none(),
             Channel::LayerOpacity => l.opacities.is_empty() && l.literal.opacity.is_none(),
             Channel::Color | Channel::Only | Channel::Opacity | Channel::ShadowDistance | Channel::ShadowSoftness => {
-                matches!(l.content, Content::Text { shadow: Some(_), .. })
+                matches!(&l.content, Content::Text { shadow: Some(s), .. } if match t.channel{
+                    Channel::Opacity=>s.motion[0].is_empty(),Channel::ShadowDistance=>s.motion[2].is_empty(),Channel::ShadowSoftness=>s.motion[3].is_empty(),_=>true
+                })
             }
         };
         if valid {

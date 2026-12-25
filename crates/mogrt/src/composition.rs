@@ -122,6 +122,9 @@ pub struct Shadow {
     pub direction: f64,
     pub distance: f64,
     pub softness: f64,
+    /// Partial native projection in composition ticks, ordered as opacity (%),
+    /// direction (degrees), distance and softness (layer pixels).
+    pub motion: [Vec<(i32, f64)>; 4],
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]

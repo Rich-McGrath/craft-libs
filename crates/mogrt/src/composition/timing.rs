@@ -20,7 +20,7 @@ mod tests {
     }
 }
 
-pub(super) fn ticks(t: Rational, clock: u32) -> Result<i32, R> {
+pub(in crate::composition) fn ticks(t: Rational, clock: u32) -> Result<i32, R> {
     let n = i128::from(t.num) * i128::from(clock);
     let d = i128::from(t.den);
     if d <= 0 || clock == 0 || n % d != 0 {
@@ -146,6 +146,18 @@ impl Window {
     }
 
     pub fn apply(&self, l: &mut Layer) -> Result<(), R> {
+        if let crate::composition::Content::Text { shadow: Some(shadow), .. } = &mut l.content {
+            for keys in &mut shadow.motion {
+                if let Some(warp) = &self.warp {
+                    warp.retime(keys, |a, b, f| blend(*a, *b, f), 512)?;
+                } else {
+                    for key in keys.iter_mut() {
+                        key.0 = self.map(key.0)?;
+                    }
+                }
+                clip(keys, blend)?;
+            }
+        }
         if let Some(warp) = &self.warp {
             warp.apply(l)?;
         } else if self.delay != 0 || self.scale.0 != self.scale.1 {

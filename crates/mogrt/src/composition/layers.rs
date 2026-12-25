@@ -28,7 +28,55 @@ fn shadow(project: &Project<'_, '_>, fx: &craft_aep::Effect<'_, '_>) -> Option<S
     if !(0.0..=100.).contains(&opacity) || direction.abs() > 360. || !(0.0..=1000.).contains(&distance) || !(0.0..=1000.).contains(&softness) {
         return None;
     }
-    Some(Shadow { color: rgba(c)?, opacity, only, direction, distance, softness })
+    Some(Shadow { color: rgba(c)?, opacity, only, direction, distance, softness, motion: Default::default() })
+}
+
+// T1 identifies the four scalar parameters. Keep a single enabled shadow
+// in partial mode only when every participating record is fully typed.
+fn projected_shadow(project: &Project<'_, '_>, fx: &[craft_aep::Effect<'_, '_>], delay: i32, clock: u32) -> Option<Shadow> {
+    let mut matching = fx.iter().filter(|e| e.match_name() == "ADBE Drop Shadow" && e.enabled() == Some(true));
+    let e = matching.next()?;
+    if matching.next().is_some() {
+        return None;
+    }
+    let params = project.effect_params(e);
+    if params.iter().any(|p| p.stored().is_some_and(|s| s.expression().is_some())) {
+        return None;
+    }
+    let param = |name: &str| {
+        let mut it = params.iter().filter(|p| p.match_name == name);
+        let first = it.next()?;
+        it.next().is_none().then_some(first)
+    };
+    let V::Argb(c) = param("ADBE Drop Shadow-0001")?.value()? else { return None };
+    let V::Bool(only) = param("ADBE Drop Shadow-0006")?.value()? else { return None };
+    let mut motion: [Vec<(i32, f64)>; 4] = Default::default();
+    let mut values = [0.; 4];
+    for (i, keys) in motion.iter_mut().enumerate() {
+        let field = param(&format!("ADBE Drop Shadow-000{}", i + 2))?;
+        let convert = |v: f64| match i {
+            0 if (0.0..=255.).contains(&v) => Some(v * 100. / 255.),
+            1 if v.abs() <= 360. => Some(v),
+            2 | 3 if (0.0..=1000.).contains(&v) => Some(v),
+            _ => None,
+        };
+        values[i] = if field.is_animated() {
+            let p = field.stored()?;
+            if p.time_scale() != Some(clock) || p.dims() != Some(1) {
+                return None;
+            }
+            *keys = super::curves::keys(p, |v| convert(*v.first()?))?;
+            for key in keys.iter_mut() {
+                key.0 = key.0.checked_add(delay)?;
+            }
+            keys.first()?.1
+        } else {
+            let V::Number(v) = field.value()? else { return None };
+            convert(v)?
+        };
+    }
+    let [opacity, direction, distance, softness] = values;
+    Some(Shadow { color: rgba(c)?, opacity, only, direction, distance, softness, motion })
 }
 
 pub(super) fn rectangle(layer: &craft_aep::Layer<'_, '_>) -> Option<Content> {
@@ -340,12 +388,13 @@ pub(super) fn convert(
             };
             let shadow = match fx.as_slice() {
                 [e] if h.is_effects_enabled() && !literal.skipped_effects => shadow(project, e),
+                _ if partial && h.is_effects_enabled() => projected_shadow(project, &fx, window.delay, comp.time_base.timescale),
                 _ => None,
             };
             if !partial && !fx.is_empty() && shadow.is_none() {
                 return Err(R::Effect);
             }
-            literal.skipped_animation |= partial && !fx.is_empty() && shadow.is_none();
+            literal.skipped_animation |= partial && !fx.is_empty() && (shadow.is_none() || fx.len() > 1);
             Content::Text { value: d.text, face: d.font.ok_or(R::Text)?, size: d.font_size, fill: rgba(d.fill_argb).ok_or(R::Text)?, shadow }
         }
         LayerType::Shape if fx.is_empty() => rectangle(&layer).ok_or(R::Shape)?,
