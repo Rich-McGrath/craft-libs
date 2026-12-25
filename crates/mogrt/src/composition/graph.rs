@@ -250,7 +250,7 @@ fn visit(
                 return Err(R::Effect);
             }
             let t = layer.transform(h.width.into(), h.height.into()).ok_or(R::NestedTransform)?;
-            let extra = sampled::Extra::read(layer, &t, [nh.width.into(), nh.height.into()], h.time_base.timescale, window.delay)?;
+            let mut extra = sampled::Extra::read(layer, &t, [nh.width.into(), nh.height.into()], h.time_base.timescale, window.delay)?;
             if !partial && !extra.anchors.is_empty() {
                 return Err(R::TransformAnchor);
             }
@@ -266,11 +266,11 @@ fn visit(
             let layers::Axes { width, mut widths, mut keys } = layers::axes(layer, &t, partial)?;
             let mut positions =
                 layers::linear_keys(layer, t.position.source, "ADBE Position", |v| Some([*v.first()?, *v.get(1)?])).ok_or(R::TransformPosition)?;
-            let scan = super::literal::scan(layer, false, scope.path.is_some(), false, &h).ok_or(if scope.path.is_some() {
-                R::ParentExpression
+            let scan = if partial {
+                super::literal::parent(layer, &h, false)?
             } else {
-                R::Expression
-            })?;
+                super::literal::scan(layer, false, false, false, &h).ok_or(R::Expression)?
+            };
             let mut authored_fades = layers::linear_keys(layer, t.opacity_percent.source, "ADBE Opacity", |v| {
                 v.first().filter(|x| (0.0..=1.).contains(*x)).map(|x| x * 100.)
             })
@@ -285,6 +285,8 @@ fn visit(
             {
                 return Err(R::TransformChannels);
             }
+            let layers::Axes { width, widths, keys } = layers::expression_axes(&scan, layers::Axes { width, widths, keys });
+            let rotation = parent::expression_angles(&scan, &mut extra, t.rotation_degrees.value, &h)?;
             let inherited = scan.opacity.or_else(|| authored_fades.first().map(|k| k.1)).unwrap_or(t.opacity_percent.value);
             let mut fades = if authored_fades.is_empty() { scan.opacity_keys } else { authored_fades };
             if scan.opacity_rate != 0. {
@@ -326,7 +328,7 @@ fn visit(
                     scales: &keys,
                     width,
                     widths: &widths,
-                    rotation: t.rotation_degrees.value,
+                    rotation,
                     rotations: &extra.angles,
                     opacity: inherited,
                     fades: &fades,

@@ -121,6 +121,10 @@ pub(super) fn position(s: &str, base: [f64; 2], comp: &CompHeader) -> Option<Mot
         let (first, last) = endpoints.split_at(i);
         return Some(vec![(a, pair(first, base)?), (b, pair(last.trim_ascii_start().strip_prefix(',')?, base)?)]);
     }
+    if (s.contains("time") && zero_clock(comp)) || (s.contains("value[") && !s.contains("time")) {
+        let end = i32::try_from(comp.duration_units).ok()?;
+        return linear_vector(s, base, comp.time_base.timescale, end);
+    }
     let p = if let Some(rest) = s.strip_prefix("value") {
         let offset = pair(rest.trim_ascii_start().strip_prefix('+')?, base)?;
         [base[0] + offset[0], base[1] + offset[1]]
@@ -129,6 +133,62 @@ pub(super) fn position(s: &str, base: [f64; 2], comp: &CompHeader) -> Option<Mot
     };
     p.iter().all(|v| v.abs() <= 100_000.).then_some(vec![(0, p)])
 }
+fn linear_vector(s: &str, base: [f64; 2], clock: u32, end: i32) -> Option<Motion> {
+    if end <= 0 || clock == 0 {
+        return None;
+    }
+    let (bias, sign, v) = if let Some(rest) = s.strip_prefix("value") {
+        let (op, rhs) = rest.trim_ascii_start().split_at_checked(1)?;
+        (
+            base,
+            match op {
+                "+" => 1.,
+                "-" => -1.,
+                _ => return None,
+            },
+            rhs.trim_ascii_start(),
+        )
+    } else {
+        ([0., 0.], 1., s)
+    };
+    let (x, y) = v.strip_prefix('[')?.strip_suffix(']')?.split_once(',')?;
+    let delta = [axis(x.trim_ascii(), base)?, axis(y.trim_ascii(), base)?];
+    let mut curve = vec![];
+    for t in [0, end] {
+        let seconds = f64::from(t) / f64::from(clock);
+        let p = [0, 1].map(|i| bias[i] + sign * (delta[i].0 + delta[i].1 * seconds));
+        if p.iter().any(|n| n.abs() > 100_000.) {
+            return None;
+        }
+        curve.push((t, p));
+    }
+    if curve[0].1 == curve[1].1 {
+        curve.truncate(1);
+    }
+    Some(curve)
+}
+
+fn axis(expr: &str, base: [f64; 2]) -> Option<(f64, f64)> {
+    let Some(rest) = expr.strip_prefix("value[") else {
+        return affine(expr.as_bytes());
+    };
+    let (index, rest) = rest.split_once(']')?;
+    let value = match index {
+        "0" => base[0],
+        "1" => base[1],
+        _ => return None,
+    };
+    let rest = rest.trim_ascii_start();
+    if rest.is_empty() {
+        return Some((value, 0.));
+    }
+    if !rest.starts_with(['+', '-']) || rest.starts_with("++") || rest.starts_with("--") {
+        return None;
+    }
+    let (constant, slope) = affine(rest.as_bytes())?;
+    Some((value + constant, slope))
+}
+
 pub(super) fn zero_clock(comp: &CompHeader) -> bool {
     comp.display_start.is_some_and(|v| v.num == 0 && v.den > 0)
 }
@@ -136,6 +196,16 @@ pub(super) fn zero_clock(comp: &CompHeader) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn linear_vector_is_bounded_and_uses_the_composition_clock() {
+        assert_eq!(linear_vector("value + [time * 50, -2*time]", [10., 20.], 30, 60), Some(vec![(0, [10., 20.]), (60, [110., 16.])]));
+        assert_eq!(linear_vector("[value[0]+5*time, value[1]]", [1., 2.], 30, 60), Some(vec![(0, [1., 2.]), (60, [11., 2.])]));
+        for bad in
+            ["[value[0]++,value[1]]", "[value[2],0]", "[time,foo()]", "[time,3,4]", "[time, time*time]", "[time*75000,0]", "value + [time,0];x()"]
+        {
+            assert!(linear_vector(bad, [0., 0.], 30, 60).is_none());
+        }
+    }
     #[test]
     fn conditional_clock_does_not_fade_between_branches() {
         assert_eq!(scalar("time < 0.5 ? 0 : value", 70., 100), Some(vec![(49, 0.), (50, 70.)]));

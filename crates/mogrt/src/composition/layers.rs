@@ -81,6 +81,22 @@ pub(super) struct Axes {
     pub widths: Vec<(i32, f64)>,
     pub keys: Vec<(i32, f64)>,
 }
+// Expression keys are already in composition time. Apply only after
+// counting and shifting the authored local channels.
+pub(super) fn expression_axes(scan: &super::literal::Inspection, mut axes: Axes) -> Axes {
+    let Some((_, first)) = scan.scale.first() else { return axes };
+    axes.width = scan.scale.iter().any(|(_, p)| p[0] != p[1]).then_some(first[0]);
+    axes.widths.clear();
+    axes.keys.clear();
+    for &(tick, [x, y]) in &scan.scale {
+        if axes.width.is_some() {
+            axes.widths.push((tick, x));
+        }
+        axes.keys.push((tick, y));
+    }
+    axes
+}
+
 pub(super) fn axes(layer: craft_aep::Layer<'_, '_>, tr: &craft_aep::Transform, partial: bool) -> Result<Axes, R> {
     let source = tr.scale_percent.source;
     if source == ValueSource::Unreadable {
@@ -207,6 +223,7 @@ pub(super) fn convert(
     }
     let rotation = rotations.first().map_or(rotation, |k| k.1);
     let opacity = opacities.first().map_or(opacity, |k| k.1);
+    let Axes { width, widths, keys } = expression_axes(&literal, Axes { width, widths, keys });
     literal.width = widths.first().map(|k| k.1).or(width);
     literal.width_keys = widths;
     let scale = keys.first().map_or(scale, |k| k.1);

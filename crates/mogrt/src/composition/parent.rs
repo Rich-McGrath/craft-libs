@@ -5,6 +5,29 @@ use super::{Layer, R, layers, project, translate};
 use craft_aep::{Comp, CompHeader, LayerType, Project, ValueSource};
 use std::collections::{HashMap, HashSet};
 
+pub(super) fn expression_angles(
+    scan: &super::super::literal::Inspection,
+    extra: &mut super::sampled::Extra,
+    base: f64,
+    h: &CompHeader,
+) -> Result<f64, R> {
+    let Some(a) = scan.rotation else { return Ok(base) };
+    if scan.rotation_rate != 0. {
+        if !super::super::formula::zero_clock(h) || h.time_base.timescale == 0 {
+            return Err(R::ParentExpression);
+        }
+        let tick = i32::try_from(h.duration_units).map_err(|_| R::ParentExpression)?;
+        let last = a + scan.rotation_rate * f64::from(tick) / f64::from(h.time_base.timescale);
+        if tick <= 0 || last.abs() > 100_000. {
+            return Err(R::ParentExpression);
+        }
+        extra.angles = vec![(0, a), (tick, last)];
+    } else {
+        extra.angles.clone_from(&scan.rotation_keys);
+    }
+    Ok(a)
+}
+
 pub(super) fn apply<'f, 'a>(
     p: &Project<'f, 'a>,
     comp: &Comp<'f, 'a>,
@@ -52,8 +75,8 @@ pub(super) fn apply<'f, 'a>(
         let anchor = if info.layer_type == LayerType::Av { t.anchor_px(units[0], units[1]) } else { t.text_anchor_px() };
         let clock = h.time_base.timescale;
         let delay = super::timing::ticks(info.start, clock)?;
-        let extra = super::sampled::Extra::read(l, &t, units, clock, delay)?;
-        let scan = super::super::literal::parent(l, h).ok_or(R::ParentExpression)?;
+        let mut extra = super::sampled::Extra::read(l, &t, units, clock, delay)?;
+        let scan = super::super::literal::parent(l, h, true)?;
         let layers::Axes { width, mut widths, mut keys } = layers::axes(l, &t, true)?;
         let mut pos = layers::linear_keys(l, t.position.source, "ADBE Position", |v| Some([*v.first()?, *v.get(1)?])).ok_or(R::TransformPosition)?;
         if scan.animated != usize::from(!keys.is_empty()) + usize::from(!pos.is_empty()) + extra.animated() {
@@ -64,6 +87,8 @@ pub(super) fn apply<'f, 'a>(
         }
 
         super::timing::shift(l, clock, delay, &mut [&mut widths, &mut keys], &mut pos)?;
+        let layers::Axes { width, widths, keys } = layers::expression_axes(&scan, layers::Axes { width, widths, keys });
+        let rotation = expression_angles(&scan, &mut extra, t.rotation_degrees.value, h)?;
         let mut origin = t.position.value;
         if let Some(k) = pos.first() {
             origin = [k.1[0], k.1[1], 0.];
@@ -80,11 +105,11 @@ pub(super) fn apply<'f, 'a>(
                 anchors: &extra.anchors,
                 origin,
                 positions: &pos,
-                scale: t.scale_percent.value[1],
+                scale: keys.first().map_or(t.scale_percent.value[1], |k| k.1),
                 scales: &keys,
                 width,
                 widths: &widths,
-                rotation: t.rotation_degrees.value,
+                rotation,
                 rotations: &extra.angles,
                 opacity: 100.,
                 fades: &[],
@@ -94,8 +119,8 @@ pub(super) fn apply<'f, 'a>(
                 continue;
             }
             project(layer, anchor, origin, keys.first().map_or(t.scale_percent.value[1], |k| k.1), &keys).ok_or(R::ParentTransform)?;
-            if t.rotation_degrees.value != 0. {
-                rotate(layer, origin, t.rotation_degrees.value).ok_or(R::ParentTransform)?;
+            if rotation != 0. {
+                rotate(layer, origin, rotation).ok_or(R::ParentTransform)?;
             }
             translate(layer, origin, &pos).ok_or(R::ParentTransform)?;
         }

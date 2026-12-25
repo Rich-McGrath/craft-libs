@@ -78,6 +78,11 @@ pub enum Reason {
     Animation,
     Expression,
     ParentExpression,
+    ParentExpressionFlags,
+    ParentExpressionSource,
+    ParentExpressionSyntax,
+    ParentExpressionLimit,
+    ParentExpressionRecord,
     SourceTextExpression,
     PositionExpression,
     Shape,
@@ -158,6 +163,11 @@ impl Reason {
             Self::Animation => "animation",
             Self::Expression => "expression",
             Self::ParentExpression => "parent_expression",
+            Self::ParentExpressionFlags => "parent_expression_flags",
+            Self::ParentExpressionSource => "parent_expression_source",
+            Self::ParentExpressionSyntax => "parent_expression_syntax",
+            Self::ParentExpressionLimit => "parent_expression_limit",
+            Self::ParentExpressionRecord => "parent_expression_record",
             Self::SourceTextExpression => "source_text_expression",
             Self::PositionExpression => "position_expression",
             Self::Shape => "shape",
@@ -178,12 +188,59 @@ impl From<Reason> for DecodeError {
             ProjectBytes | ProjectLimit => Unsupported::Project,
             Root | Geometry | Duration | DurationWorkArea | DurationClock | DurationFrames => Unsupported::Composition,
             Panel | PanelMissing | PanelId | PanelConflict | PanelPath | PanelTarget | PanelType | Target | Channel => Unsupported::Binding,
-            Graph | LayerHeader | LayerLimit | LayerType | Mask | Matte | Timing | TimingClock | TimingStretch | TimingWindow | TimingRemap
-            | TimingSource | Composite | Layer3D | LayerBlend | Adjustment | NullLayer | ParentMissing | ParentCycle | ParentTransform | Parent3D
-            | ParentDepth | ParentAnchor | ParentLink | Transform | ScaleUnreadable | ScaleInvalid | ScaleKeys | ScaleNonuniform | ScaleShear
-            | TransformScale | TransformAnchor | TransformPosition | TransformRotation | TransformOpacity | TransformSamples | TransformChannels
-            | Animation | Expression | ParentExpression | SourceTextExpression | PositionExpression | Shape | Text | Effect | Source
-            | NestedTransform | Empty => Unsupported::Layer,
+            Graph
+            | LayerHeader
+            | LayerLimit
+            | LayerType
+            | Mask
+            | Matte
+            | Timing
+            | TimingClock
+            | TimingStretch
+            | TimingWindow
+            | TimingRemap
+            | TimingSource
+            | Composite
+            | Layer3D
+            | LayerBlend
+            | Adjustment
+            | NullLayer
+            | ParentMissing
+            | ParentCycle
+            | ParentTransform
+            | Parent3D
+            | ParentDepth
+            | ParentAnchor
+            | ParentLink
+            | Transform
+            | ScaleUnreadable
+            | ScaleInvalid
+            | ScaleKeys
+            | ScaleNonuniform
+            | ScaleShear
+            | TransformScale
+            | TransformAnchor
+            | TransformPosition
+            | TransformRotation
+            | TransformOpacity
+            | TransformSamples
+            | TransformChannels
+            | Animation
+            | Expression
+            | ParentExpression
+            | ParentExpressionFlags
+            | ParentExpressionSource
+            | ParentExpressionSyntax
+            | ParentExpressionLimit
+            | ParentExpressionRecord
+            | SourceTextExpression
+            | PositionExpression
+            | Shape
+            | Text
+            | Effect
+            | Source
+            | NestedTransform
+            | Empty => Unsupported::Layer,
         };
         Self { stage, reason }
     }

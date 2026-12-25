@@ -1,6 +1,6 @@
 //! Strict placement accepts a decimal literal. Partial placement can also
 //! project a small affine function of time. No scripting engine or calls.
-use super::formula;
+use super::{Reason as R, formula};
 use craft_aep::{CompHeader, Layer, PropNode, Property};
 
 pub(super) fn decimal(raw: &[u8]) -> Option<f64> {
@@ -82,6 +82,7 @@ pub(super) struct Inspection {
     pub visible_time_range: Option<(i32, i32)>,
     pub animated: usize,
     pub position: formula::Motion,
+    pub scale: formula::Motion,
     pub opacity_keys: Vec<(i32, f64)>,
     pub rotation_keys: Vec<(i32, f64)>,
     pub skipped_effects: bool,
@@ -92,14 +93,24 @@ pub(super) struct Inspection {
 }
 
 pub(super) fn scan(layer: Layer<'_, '_>, leaf: bool, partial: bool, dependent: bool, comp: &CompHeader) -> Option<Inspection> {
-    inspect(layer, leaf, partial, dependent, comp, false)
+    let mut reason = R::Expression;
+    inspect(layer, leaf, partial, dependent, comp, false, &mut reason)
 }
 
-pub(super) fn parent(layer: Layer<'_, '_>, comp: &CompHeader) -> Option<Inspection> {
-    inspect(layer, false, true, false, comp, true)
+pub(super) fn parent(layer: Layer<'_, '_>, comp: &CompHeader, transform_only: bool) -> Result<Inspection, R> {
+    let mut reason = R::ParentExpression;
+    inspect(layer, false, true, false, comp, transform_only, &mut reason).ok_or(reason)
 }
 
-fn inspect(layer: Layer<'_, '_>, leaf: bool, partial: bool, dependent: bool, comp: &CompHeader, transform_only: bool) -> Option<Inspection> {
+fn inspect(
+    layer: Layer<'_, '_>,
+    leaf: bool,
+    partial: bool,
+    dependent: bool,
+    comp: &CompHeader,
+    transform_only: bool,
+    reason: &mut R,
+) -> Option<Inspection> {
     let mut result = Inspection::default();
     // Partial projection keeps authored animation under explicitly flagged omissions.
     let effects = if partial {
@@ -158,6 +169,7 @@ fn inspect(layer: Layer<'_, '_>, leaf: bool, partial: bool, dependent: bool, com
         if !node.is_list(b"tdbs") {
             continue;
         }
+        *reason = R::ParentExpressionRecord;
         let p = Property::from_chunk(node)?;
         if let Some(opacity) = ignored
             && std::ptr::eq(node.as_chunk()?, opacity)
@@ -172,11 +184,14 @@ fn inspect(layer: Layer<'_, '_>, leaf: bool, partial: bool, dependent: bool, com
             && !transform_only
             && protected_depth.is_none()
             && ![remap, source_text].iter().flatten().any(|prop| node.as_chunk().is_some_and(|c| std::ptr::eq(*prop, c)));
-        if auxiliary && p.is_animated() {
-            result.skipped_animation = true;
-        } else {
-            result.animated += usize::from(p.is_animated());
+        if auxiliary {
+            // As with omitted effects, auxiliary property data can neither
+            // drive a transform nor be evaluated during partial projection.
+            result.skipped_animation |= p.is_animated() || node.child(b"Utf8").is_some() || p.expression_flags().is_some_and(|f| f.byte_120 == 1);
+            continue;
         }
+        result.animated += usize::from(p.is_animated());
+        *reason = R::ParentExpressionSource;
         let mut sources = node.children().filter(|n| n.is(b"Utf8"));
         let Some(source) = sources.next() else {
             if p.expression_flags().is_some_and(|f| f.byte_120 == 1) {
@@ -192,6 +207,7 @@ fn inspect(layer: Layer<'_, '_>, leaf: bool, partial: bool, dependent: bool, com
         if sources.next().is_some() || node.children().filter(|n| n.is(b"tdb4")).count() != 1 {
             return None;
         }
+        *reason = R::ParentExpressionFlags;
         let flags = p.expression_flags()?;
         if flags.byte_120 != 1 || flags.byte_119 > 1 {
             return None;
@@ -214,6 +230,20 @@ fn inspect(layer: Layer<'_, '_>, leaf: bool, partial: bool, dependent: bool, com
             if partial && expr == "value" {
                 return Some(());
             }
+            if partial && is_target("ADBE Scale").is_some() && matches!(p.dims()?, 2 | 3) {
+                // A scale expression independent of value replaces even an
+                // animated base. Never substitute the first key for value.
+                if p.is_animated() && expr.contains("value") {
+                    return None;
+                }
+                let base = layer.transform(comp.width.into(), comp.height.into())?.scale_percent.value;
+                let curve = formula::position(expr, [base[0], base[1]], comp)?;
+                if curve.iter().any(|(_, v)| v.iter().any(|n| n.abs() > 1000.)) {
+                    return None;
+                }
+                result.scale = curve;
+                return Some(());
+            }
             if p.is_animated() || node.children().filter(|n| n.is(b"cdat")).count() != 1 {
                 return None;
             }
@@ -226,7 +256,7 @@ fn inspect(layer: Layer<'_, '_>, leaf: bool, partial: bool, dependent: bool, com
                 return None;
             }
             let opacity = is_target("ADBE Opacity").is_some();
-            if !opacity && (!leaf || is_target("ADBE Rotate Z").is_none()) {
+            if !opacity && is_target("ADBE Rotate Z").is_none() {
                 return None;
             }
             let mut keys = Vec::new();
@@ -264,16 +294,18 @@ fn inspect(layer: Layer<'_, '_>, leaf: bool, partial: bool, dependent: bool, com
             Some(())
         };
         if parse().is_none() {
-            if !partial || raw.len() > 4096 || raw.is_empty() || raw.contains(&0) || std::str::from_utf8(raw).is_err() {
+            *reason = R::ParentExpressionLimit;
+            if !partial || raw.len() > 65_536 {
                 return None;
             }
+            *reason = R::ParentExpressionSyntax;
+            if raw.is_empty() || raw.contains(&0) || std::str::from_utf8(raw).is_err() {
+                return None;
+            }
+            *reason = R::ParentExpression;
             // Unrelated animators and expression-driven geometry can still
             // retain their authored tracks in a partial projection. Never
             // accept an invalid literal as an opacity or rotation value.
-            if auxiliary {
-                result.skipped_animation = true;
-                continue;
-            }
             if leaf {
                 let vector = ["ADBE Position", "ADBE Scale", "ADBE Anchor Point"].iter().any(|name| is_target(name).is_some());
                 let scalar = ["ADBE Rotate Z", "ADBE Opacity"].iter().any(|name| is_target(name).is_some());
@@ -304,12 +336,11 @@ fn inspect(layer: Layer<'_, '_>, leaf: bool, partial: bool, dependent: bool, com
                 return None;
             }
             let remap = !transform_only
-                && p.is_animated()
                 && p.dims()? == 1
                 && matches!(layer.properties()?.get("ADBE Time Remapping"), Some(PropNode::Property(prop)) if std::ptr::eq(node.as_chunk()?, prop.chunk().as_chunk()?));
-            if !remap
-                && !["ADBE Position", "ADBE Scale", "ADBE Anchor Point", "ADBE Rotate Z", "ADBE Opacity"].iter().any(|name| is_target(name).is_some())
-            {
+            // Only the supplied channels are projected. Preserve authored values
+            // for other unsupported transform channels in a partial projection.
+            if !remap && !transform_only && protected_depth.is_none() {
                 return None;
             }
             result.skipped_parent_expression = true;

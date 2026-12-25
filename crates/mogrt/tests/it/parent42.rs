@@ -78,6 +78,23 @@ fn unsupported_parent_expression_preserves_authored_keys_and_distinct_visibility
     }
 }
 
+#[test]
+fn scale_expression_overrides_keyed_parent_at_composition_times() {
+    let Some(dir) = craft_testkit::corpus::pinned(Some("CRAFT_MOGRT_NATIVE"), include_str!("native.tsv")) else { return };
+    let mut report = read(std::fs::read(dir.join("Export4/Native27.mogrt")).unwrap().into(), &Options::default()).unwrap();
+    let Some(Project::Aep { bytes, .. }) = &mut report.template.project else { panic!("original") };
+    let mut f = craft_aep::parse(bytes).unwrap().into_owned();
+    assert!(f.chunks.iter_mut().any(|c| repeat(c, b"linear(time,1,3,[100,100],[25,25])")));
+    *bytes = craft_aep::write(&f).unwrap().into();
+    assert!(decode(&report).is_err());
+    let tracks = text_tracks(&report).unwrap();
+    let [untouched, edited] = tracks.layers.as_slice() else { panic!() };
+    assert!(!edited.omitted_parent_expression());
+    assert_ne!(untouched.keys, edited.keys);
+    assert_eq!(edited.keys, [(30720, 100.), (92160, 25.)]);
+    assert_eq!(edited.visible_time_range(), Some((30720, 122880)));
+}
+
 fn header<'a>(c: &'a mut Chunk<'static>) -> &'a mut [u8] {
     let n = c.children_mut().iter_mut().find(|n| n.is(b"ldta")).unwrap();
     let Body::Data(data) = &mut n.body else { panic!() };
