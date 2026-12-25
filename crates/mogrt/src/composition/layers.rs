@@ -104,7 +104,7 @@ pub(super) fn scale_keys(layer: craft_aep::Layer<'_, '_>, source: ValueSource) -
     })
 }
 
-pub(super) fn check(layer: craft_aep::Layer<'_, '_>, duration: Rational) -> Result<(), R> {
+pub(super) fn check(layer: craft_aep::Layer<'_, '_>, duration: Rational, clock: u32, partial: bool) -> Result<super::graph::timing::Window, R> {
     let info = layer.header().ok_or(R::LayerHeader)?;
     if info.is_guide() || !info.is_enabled() {
         return Err(R::Composite);
@@ -112,19 +112,14 @@ pub(super) fn check(layer: craft_aep::Layer<'_, '_>, duration: Rational) -> Resu
     if layer.track_matte().is_some() {
         return Err(R::Matte);
     }
-    if info.start.num != 0
-        || info.in_relative.num != 0
-        || !super::graph::covers(info.out_relative, duration)
-        || info.stretch_den == 0
-        || u32::try_from(info.stretch).ok() != Some(info.stretch_den)
-    {
+    if info.stretch_den == 0 || u32::try_from(info.stretch).ok() != Some(info.stretch_den) {
         return Err(R::Timing);
     }
     if info.parent_id.is_some() || info.is_three_d() || info.is_adjustment() || info.blend_mode != BlendMode::Normal {
         return Err(R::Composite);
     }
 
-    Ok(())
+    super::graph::timing::Window::new(&info, duration, clock, partial)
 }
 
 pub(super) fn convert(
@@ -135,7 +130,7 @@ pub(super) fn convert(
     partial: bool,
     dependent: bool,
 ) -> Result<Layer, R> {
-    check(layer, duration)?;
+    let window = check(layer, duration, comp.time_base.timescale, partial)?;
     let (masks, mask_curves) = super::masks::read(layer, comp)?;
     let h = layer.header().ok_or(R::LayerHeader)?;
     let tr = layer.transform(comp.width.into(), comp.height.into()).ok_or(R::Transform)?;
@@ -166,6 +161,10 @@ pub(super) fn convert(
         R::Expression
     })?;
     let animated = literal.animated;
+    if window.delay != 0 && animated > 0 {
+        return Err(R::Timing);
+    }
+    literal.visible_time_range = window.visible;
     let rotation = literal.rotation.unwrap_or(rotation);
     let opacity = literal.opacity.unwrap_or(opacity);
     let keys = scale_keys(layer, tr.scale_percent.source).ok_or(R::Animation)?;

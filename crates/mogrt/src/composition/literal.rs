@@ -74,6 +74,8 @@ pub(super) fn affine(raw: &[u8]) -> Option<(f64, f64)> {
 
 #[derive(Default, Debug)]
 pub(super) struct Inspection {
+    pub skipped_parent_expression: bool,
+    pub visible_time_range: Option<(i32, i32)>,
     pub animated: usize,
     pub position: formula::Motion,
     pub opacity_keys: Vec<(i32, f64)>,
@@ -139,62 +141,77 @@ pub(super) fn scan(layer: Layer<'_, '_>, leaf: bool, partial: bool, dependent: b
         if partial && flags.disabled() {
             continue;
         }
-        let expr = formula::body(raw)?;
-        if partial && expr == "value" {
-            continue;
-        }
-        if p.is_animated() || node.children().filter(|n| n.is(b"cdat")).count() != 1 {
-            return None;
-        }
         let is_target = |name| {
             let PropNode::Property(prop) = layer.properties()?.find(&["ADBE Transform Group", name])? else { return None };
             // Same node in the parsed file. Identical property values alone
             // cannot distinguish an effect from a transform channel.
             std::ptr::eq(node.as_chunk()?, prop.chunk().as_chunk()?).then_some(())
         };
-        if partial && is_target("ADBE Position").is_some() && matches!(p.dims()?, 2 | 3) {
-            let pos = layer.transform(comp.width.into(), comp.height.into())?.position.value;
-            result.position = formula::position(expr, [pos[0], pos[1]], comp)?;
-            continue;
-        }
-        if (!leaf && !partial) || p.dims()? != 1 {
-            return None;
-        }
-        let opacity = is_target("ADBE Opacity").is_some();
-        if !opacity && (!leaf || is_target("ADBE Rotate Z").is_none()) {
-            return None;
-        }
-        let mut keys = Vec::new();
-        let (value, rate) = if !partial {
-            (decimal(raw)?, 0.)
-        } else if let Some(line) = affine(expr.as_bytes()) {
-            line
-        } else {
-            let tr = layer.transform(comp.width.into(), comp.height.into())?;
-            let base = if opacity { tr.opacity_percent.value } else { tr.rotation_degrees.value };
-            keys = formula::scalar(expr, base, comp.time_base.timescale)?;
-            if keys.len() > 1 && !formula::zero_clock(comp) {
+
+        // Only well-formed transform properties may fall back to their own
+        // authored curves. Corrupt records and unsupported leaves still fail.
+        let mut parse = || {
+            let expr = formula::body(raw)?;
+            if partial && expr == "value" {
+                return Some(());
+            }
+            if p.is_animated() || node.children().filter(|n| n.is(b"cdat")).count() != 1 {
                 return None;
             }
-            (keys.first()?.1, 0.)
+            if partial && is_target("ADBE Position").is_some() && matches!(p.dims()?, 2 | 3) {
+                let pos = layer.transform(comp.width.into(), comp.height.into())?.position.value;
+                result.position = formula::position(expr, [pos[0], pos[1]], comp)?;
+                return Some(());
+            }
+            if (!leaf && !partial) || p.dims()? != 1 {
+                return None;
+            }
+            let opacity = is_target("ADBE Opacity").is_some();
+            if !opacity && (!leaf || is_target("ADBE Rotate Z").is_none()) {
+                return None;
+            }
+            let mut keys = Vec::new();
+            let (value, rate) = if !partial {
+                (decimal(raw)?, 0.)
+            } else if let Some(line) = affine(expr.as_bytes()) {
+                line
+            } else {
+                let tr = layer.transform(comp.width.into(), comp.height.into())?;
+                let base = if opacity { tr.opacity_percent.value } else { tr.rotation_degrees.value };
+                keys = formula::scalar(expr, base, comp.time_base.timescale)?;
+                if keys.len() > 1 && !formula::zero_clock(comp) {
+                    return None;
+                }
+                (keys.first()?.1, 0.)
+            };
+            if opacity && (!(0.0..=100.).contains(&value) || keys.iter().any(|k| !(0.0..=100.).contains(&k.1))) {
+                return None;
+            }
+            if flags.disabled() {
+                return Some(());
+            }
+            if keys.len() == 1 {
+                keys.clear();
+            }
+            if opacity {
+                result.opacity = Some(value);
+                result.opacity_rate = rate;
+                result.opacity_keys = keys;
+            } else {
+                result.rotation = Some(value);
+                result.rotation_rate = rate;
+                result.rotation_keys = keys;
+            }
+            Some(())
         };
-        if opacity && (!(0.0..=100.).contains(&value) || keys.iter().any(|k| !(0.0..=100.).contains(&k.1))) {
-            return None;
-        }
-        if flags.disabled() {
-            continue;
-        }
-        if keys.len() == 1 {
-            keys.clear();
-        }
-        if opacity {
-            result.opacity = Some(value);
-            result.opacity_rate = rate;
-            result.opacity_keys = keys;
-        } else {
-            result.rotation = Some(value);
-            result.rotation_rate = rate;
-            result.rotation_keys = keys;
+        if parse().is_none() {
+            if leaf || !partial || raw.len() > 4096 || raw.is_empty() || raw.contains(&0) || std::str::from_utf8(raw).is_err() {
+                return None;
+            }
+            if !["ADBE Position", "ADBE Scale", "ADBE Anchor Point", "ADBE Rotate Z", "ADBE Opacity"].iter().any(|name| is_target(name).is_some()) {
+                return None;
+            }
+            result.skipped_parent_expression = true;
         }
     }
     Some(result)

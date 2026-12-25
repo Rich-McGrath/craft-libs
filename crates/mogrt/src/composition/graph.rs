@@ -5,6 +5,9 @@ use crate::{Project, Template};
 use craft_aep::{Comp, CompHeader, LayerType, Rational, ValueSource};
 use std::collections::{HashMap, HashSet};
 
+#[path = "timing.rs"]
+pub(super) mod timing;
+
 pub(super) type Index<'f, 'a> = HashMap<u32, Comp<'f, 'a>>;
 
 pub(super) fn index<'f, 'a>(p: &craft_aep::Project<'f, 'a>, source: &Template) -> Option<(u32, Index<'f, 'a>)> {
@@ -221,7 +224,11 @@ fn visit(
             value.composition = id;
             out.push(value);
         } else {
-            layers::check(layer, duration)?;
+            let partial = scope.path.is_some();
+            let mut window = layers::check(layer, duration, h.time_base.timescale, partial)?;
+            if partial {
+                window = window.with_remap(layer, h.time_base.timescale)?;
+            }
             if !layer.mask_atoms().is_empty() {
                 return Err(R::Mask);
             }
@@ -229,7 +236,7 @@ fn visit(
             let nested = comps.get(&child).ok_or(R::Source)?;
             let nh = nested.header().ok_or(R::Graph)?;
             if nh.time_base.timescale != h.time_base.timescale
-                || !covers(nested.duration_ratio().ok_or(R::Timing)?, duration)
+                || !covers(nested.duration_ratio().ok_or(R::Timing)?, window.source)
                 || nh.pixel_aspect.num != nh.pixel_aspect.den
             {
                 return Err(R::Timing);
@@ -241,9 +248,9 @@ fn visit(
                 return Err(R::Effect);
             }
             let t = layer.transform(h.width.into(), h.height.into()).ok_or(R::NestedTransform)?;
-            if [t.opacity_percent.source, t.rotation_degrees.source, t.anchor_fraction.source]
-                .iter()
-                .any(|v| !matches!(v, ValueSource::Stored | ValueSource::Default))
+            if [t.rotation_degrees.source, t.anchor_fraction.source].iter().any(|v| !matches!(v, ValueSource::Stored | ValueSource::Default))
+                || t.opacity_percent.source == ValueSource::Unreadable
+                || (!partial && t.opacity_percent.source == ValueSource::Keyframed)
                 || t.position.source == ValueSource::Unreadable
                 || t.scale_percent.source == ValueSource::Unreadable
                 || t.rotation_degrees.value != 0.
@@ -261,11 +268,23 @@ fn visit(
             } else {
                 R::Expression
             })?;
-            if scan.animated != usize::from(!keys.is_empty()) + usize::from(!positions.is_empty()) {
+            let authored_fades = layers::linear_keys(layer, t.opacity_percent.source, "ADBE Opacity", |v| {
+                v.first().filter(|x| (0.0..=1.).contains(*x)).map(|x| x * 100.)
+            })
+            .ok_or(R::Animation)?;
+            if window.delay != 0 && scan.animated > 0 {
+                return Err(R::Timing);
+            }
+            if scan.animated
+                != usize::from(!keys.is_empty())
+                    + usize::from(!positions.is_empty())
+                    + usize::from(!authored_fades.is_empty())
+                    + usize::from(window.remap)
+            {
                 return Err(R::Animation);
             }
             let inherited = scan.opacity.unwrap_or(t.opacity_percent.value);
-            let mut fades = scan.opacity_keys;
+            let mut fades = if authored_fades.is_empty() { scan.opacity_keys } else { authored_fades };
             if scan.opacity_rate != 0. {
                 if !super::formula::zero_clock(&h) || duration.den <= 0 {
                     return Err(R::ParentExpression);
@@ -288,7 +307,10 @@ fn visit(
                 positions = scan.position;
             }
             let a = t.anchor_px(nh.width.into(), nh.height.into());
-            for mut l in visit(p, comps, child, seen, depth + 1, scope)? {
+            let child_scope = Scope { duration: window.source, ..scope };
+            for mut l in visit(p, comps, child, seen, depth + 1, child_scope)? {
+                window.apply(&mut l)?;
+                l.literal.skipped_parent_expression |= scan.skipped_parent_expression;
                 inherit_opacity(&mut l, inherited, &fades).ok_or(R::NestedTransform)?;
                 project(&mut l, a, origin, t.scale_percent.value[0], &keys).ok_or(R::NestedTransform)?;
                 translate(&mut l, origin, &positions).ok_or(R::NestedTransform)?;
