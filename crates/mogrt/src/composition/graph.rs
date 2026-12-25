@@ -249,7 +249,9 @@ fn visit(
                 super::controllers::apply(p, layer, &h, &mut scan, false);
             }
             if let Some(expr) = scan.remap.take()
-                && window.remap_expression(expr, h.time_base.timescale, nested.duration_ratio().ok_or(R::TimingSource)?,h.time_base.frame_duration).is_err()
+                && window
+                    .remap_expression(expr, h.time_base.timescale, nested.duration_ratio().ok_or(R::TimingSource)?, h.time_base.frame_duration)
+                    .is_err()
             {
                 scan.projected = (scan.projected & !1) | 64;
                 scan.omit_remap();
