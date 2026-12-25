@@ -112,9 +112,6 @@ pub(super) fn check(layer: craft_aep::Layer<'_, '_>, duration: Rational) -> Resu
     if layer.track_matte().is_some() {
         return Err(R::Matte);
     }
-    if !layer.mask_atoms().is_empty() {
-        return Err(R::Mask);
-    }
     if info.start.num != 0
         || info.in_relative.num != 0
         || !super::graph::covers(info.out_relative, duration)
@@ -130,8 +127,15 @@ pub(super) fn check(layer: craft_aep::Layer<'_, '_>, duration: Rational) -> Resu
     Ok(())
 }
 
-pub(super) fn convert(project: &Project<'_, '_>, layer: craft_aep::Layer<'_, '_>, comp: &CompHeader, duration: Rational) -> Result<Layer, R> {
+pub(super) fn convert(
+    project: &Project<'_, '_>,
+    layer: craft_aep::Layer<'_, '_>,
+    comp: &CompHeader,
+    duration: Rational,
+    partial: bool,
+) -> Result<Layer, R> {
     check(layer, duration)?;
+    let (masks, mask_curves) = super::masks::read(layer, comp)?;
     let h = layer.header().ok_or(R::LayerHeader)?;
     let tr = layer.transform(comp.width.into(), comp.height.into()).ok_or(R::Transform)?;
     let [x, y, _] = tr.position.value;
@@ -148,18 +152,39 @@ pub(super) fn convert(project: &Project<'_, '_>, layer: craft_aep::Layer<'_, '_>
     {
         return Err(R::Transform);
     }
-    let literal = super::literal::inspect(layer, true).ok_or(R::Expression)?;
+    let literal = super::literal::scan(layer, true, partial).ok_or(R::Expression)?;
     let animated = literal.animated;
     let rotation = literal.rotation.unwrap_or(rotation);
     let opacity = literal.opacity.unwrap_or(opacity);
     let keys = scale_keys(layer, tr.scale_percent.source).ok_or(R::Animation)?;
     let positions = linear_keys(layer, tr.position.source, "ADBE Position", |v| Some([*v.first()?, *v.get(1)?])).ok_or(R::Animation)?;
-    let rotations = linear_keys(layer, tr.rotation_degrees.source, "ADBE Rotate Z", |v| v.first().copied()).ok_or(R::Animation)?;
-    let opacities =
+    let mut rotations = linear_keys(layer, tr.rotation_degrees.source, "ADBE Rotate Z", |v| v.first().copied()).ok_or(R::Animation)?;
+    let mut opacities =
         linear_keys(layer, tr.opacity_percent.source, "ADBE Opacity", |v| v.first().filter(|x| (0.0..=1.).contains(*x)).map(|x| x * 100.))
             .ok_or(R::Animation)?;
-    if animated != [keys.len(), positions.len(), rotations.len(), opacities.len()].iter().filter(|n| **n > 0).count() {
+    if animated != mask_curves + [keys.len(), positions.len(), rotations.len(), opacities.len()].iter().filter(|n| **n > 0).count() {
         return Err(R::Animation);
+    }
+    for (keys, start, rate, limit) in
+        [(&mut rotations, rotation, literal.rotation_rate, -100_000.0..=100_000.0), (&mut opacities, opacity, literal.opacity_rate, 0.0..=100.0)]
+    {
+        if rate == 0. {
+            continue;
+        }
+        if comp.display_start.is_none_or(|v| v.num != 0 || v.den <= 0) {
+            return Err(R::Expression);
+        }
+        let ticks = i128::from(duration.num) * i128::from(comp.time_base.timescale);
+        let den = i128::from(duration.den);
+        if den <= 0 || ticks <= 0 || ticks % den != 0 || !keys.is_empty() {
+            return Err(R::Expression);
+        }
+        let end = i32::try_from(ticks / den).map_err(|_| R::Expression)?;
+        let last = start + rate * (f64::from(end) / f64::from(comp.time_base.timescale));
+        if !limit.contains(&last) {
+            return Err(R::Expression);
+        }
+        keys.extend([(0, start), (end, last)]);
     }
     let fx = layer.effects();
     let mut alignment = 1;
@@ -182,10 +207,12 @@ pub(super) fn convert(project: &Project<'_, '_>, layer: craft_aep::Layer<'_, '_>
                 _ => return Err(R::Text),
             };
             let shadow = match fx.as_slice() {
-                [] => None,
-                [e] if h.is_effects_enabled() => Some(shadow(project, e).ok_or(R::Effect)?),
-                _ => return Err(R::Effect),
+                [e] if h.is_effects_enabled() && !literal.skipped_effects => shadow(project, e),
+                _ => None,
             };
+            if !partial && !fx.is_empty() && shadow.is_none() {
+                return Err(R::Effect);
+            }
             Content::Text { value: d.text, face: d.font.ok_or(R::Text)?, size: d.font_size, fill: rgba(d.fill_argb).ok_or(R::Text)?, shadow }
         }
         LayerType::Shape if fx.is_empty() => rectangle(&layer).ok_or(R::Shape)?,
@@ -193,6 +220,7 @@ pub(super) fn convert(project: &Project<'_, '_>, layer: craft_aep::Layer<'_, '_>
         _ => return Err(R::LayerType),
     };
     Ok(Layer {
+        masks,
         literal,
         composition: 0,
         alignment,

@@ -5,7 +5,7 @@ use crate::{Project, Template};
 use craft_aep::{Comp, CompHeader, LayerType, Rational, ValueSource};
 use std::collections::{HashMap, HashSet};
 
-type Index<'f, 'a> = HashMap<u32, Comp<'f, 'a>>;
+pub(super) type Index<'f, 'a> = HashMap<u32, Comp<'f, 'a>>;
 
 pub(super) fn index<'f, 'a>(p: &craft_aep::Project<'f, 'a>, source: &Template) -> Option<(u32, Index<'f, 'a>)> {
     let mut comps = HashMap::new();
@@ -114,9 +114,68 @@ pub(super) fn covers(span: Rational, duration: Rational) -> bool {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Scope {
+pub(super) struct Scope<'s> {
     pub duration: Rational,
-    pub text_only: bool,
+    pub path: Option<&'s [u32]>,
+}
+
+/// Only inspect headers off the requested path. Multiple visible instances
+/// remain ambiguous even if one instance has unsupported transforms.
+pub(super) fn route(comps: &Index<'_, '_>, root: u32, target: &super::Target) -> Result<(Vec<u32>, Vec<usize>), &'static str> {
+    let mut pending = vec![root];
+    let mut visited = HashSet::new();
+    let mut parents = HashMap::new();
+    let mut positions = HashMap::new();
+    let mut count = 0;
+    while let Some(cid) = pending.pop() {
+        if !visited.insert(cid) {
+            continue;
+        }
+        for (order, l) in comps.get(&cid).ok_or("graph")?.layers().enumerate() {
+            count += 1;
+            if order >= 128 || count > 1024 {
+                return Err("layer_limit");
+            }
+            let info = l.header().ok_or("layer_header")?;
+            let visible = info.is_enabled() && !info.is_guide();
+            if positions.insert((cid, info.id), (order, visible)).is_some() {
+                return Err("layer_limit");
+            }
+            if visible
+                && info.layer_type == LayerType::Av
+                && !info.is_null_object()
+                && let Some(child) = info.source_id
+                && comps.contains_key(&child)
+            {
+                parents.entry(child).and_modify(|v| *v = None).or_insert(Some((cid, info.id)));
+                pending.push(child);
+            }
+        }
+    }
+    let mut path = Vec::new();
+    let mut stack = Vec::new();
+    let mut node = (target.composition, target.layer);
+    loop {
+        if path.len() > 8 {
+            return Err("graph");
+        }
+        let &(order, visible) = positions.get(&node).ok_or("unreachable_source")?;
+        if !visible {
+            return Err("hidden_source");
+        }
+        path.push(node.1);
+        stack.push(order);
+        if node.0 == root {
+            if parents.contains_key(&root) {
+                return Err("graph");
+            }
+            break;
+        }
+        node = parents.get(&node.0).ok_or("unreachable_source")?.ok_or("repeated_source")?;
+    }
+    path.reverse();
+    stack.reverse();
+    Ok((path, stack))
 }
 
 pub(super) fn flatten(p: &craft_aep::Project<'_, '_>, comps: &Index<'_, '_>, root: u32, scope: Scope) -> Result<Vec<Layer>, R> {
@@ -147,27 +206,18 @@ fn visit(
         if !ids.insert(info.id) || ids.len() > 128 {
             return Err(R::LayerLimit);
         }
-        if !info.is_enabled() || info.is_guide() {
+        if scope.path.is_some_and(|path| path.get(depth) != Some(&info.id)) || !info.is_enabled() || info.is_guide() {
             continue;
         }
         if info.layer_type != LayerType::Av {
-            if scope.text_only && info.layer_type != LayerType::Text {
-                continue;
-            }
-            let mut value = match layers::convert(p, layer, &h, duration) {
-                Ok(value) => value,
-                Err(_) if scope.text_only => continue,
-                Err(reason) => return Err(reason),
-            };
+            let mut value = layers::convert(p, layer, &h, duration, scope.path.is_some())?;
             value.composition = id;
             out.push(value);
         } else {
-            // Unrelated footage and nulls have no child text. Do not enter them
-            // in partial mode or let their effects discard a bound sibling.
-            if scope.text_only && (info.is_null_object() || !info.source_id.is_some_and(|c| comps.contains_key(&c))) {
-                continue;
-            }
             layers::check(layer, duration)?;
+            if !layer.mask_atoms().is_empty() {
+                return Err(R::Mask);
+            }
             let child = info.source_id.ok_or(R::Source)?;
             let nested = comps.get(&child).ok_or(R::Source)?;
             let nh = nested.header().ok_or(R::Graph)?;
@@ -180,7 +230,7 @@ fn visit(
             if info.is_null_object() {
                 return Err(R::Composite);
             }
-            if !layer.effects().is_empty() {
+            if scope.path.is_none() && !layer.effects().is_empty() {
                 return Err(R::Effect);
             }
             let t = layer.transform(h.width.into(), h.height.into()).ok_or(R::NestedTransform)?;
@@ -198,7 +248,7 @@ fn visit(
             let keys = layers::scale_keys(layer, t.scale_percent.source).ok_or(R::Animation)?;
             let positions =
                 layers::linear_keys(layer, t.position.source, "ADBE Position", |v| Some([*v.first()?, *v.get(1)?])).ok_or(R::Animation)?;
-            if super::literal::inspect(layer, false).ok_or(R::Expression)?.animated
+            if super::literal::scan(layer, false, scope.path.is_some()).ok_or(R::Expression)?.animated
                 != usize::from(!keys.is_empty()) + usize::from(!positions.is_empty())
             {
                 return Err(R::Animation);
@@ -330,6 +380,7 @@ mod tests {
 
     fn child() -> Layer {
         Layer {
+            masks: vec![],
             literal: Default::default(),
             composition: 2,
             alignment: 1,

@@ -1,5 +1,5 @@
-//! Read a single decimal literal as data. No scripting engine, token
-//! evaluation, identifier lookup or recovery from a partial match.
+//! Strict placement accepts a decimal literal. Partial placement can also
+//! project a small affine function of time. No scripting engine or calls.
 use craft_aep::{Layer, PropNode, Property};
 
 fn decimal(raw: &[u8]) -> Option<f64> {
@@ -20,17 +20,97 @@ fn decimal(raw: &[u8]) -> Option<f64> {
     s.parse::<f64>().ok().filter(|n| n.abs() <= 100_000.)
 }
 
+// At most eight additive terms, with one global time occurrence. A product
+// has at most two operands and a divisor must be constant and nonzero.
+fn affine(raw: &[u8]) -> Option<(f64, f64)> {
+    if raw.len() > 128 {
+        return None;
+    }
+    let mut rest = std::str::from_utf8(raw).ok()?.trim_ascii();
+    let (mut value, mut slope) = (0., 0.);
+    let mut timed = false;
+    for i in 0..8 {
+        let sign = match rest.as_bytes().first()? {
+            b'-' => -1.,
+            b'+' => 1.,
+            _ if i == 0 => 1.,
+            _ => return None,
+        };
+        if rest.starts_with(['+', '-']) {
+            rest = &rest[1..];
+        }
+        let end = rest.find(['+', '-']).unwrap_or(rest.len());
+        let term = rest[..end].trim_ascii();
+        rest = &rest[end..];
+        let (a, b, divide) = match term.find(['*', '/']) {
+            Some(j) => (term[..j].trim_ascii(), term[j + 1..].trim_ascii(), term.as_bytes()[j] == b'/'),
+            None => (term, "1", false),
+        };
+        let factor = |s: &str| if s == "time" { Some(1.) } else { decimal(s.as_bytes()) };
+        let (left, right) = (factor(a)?, factor(b)?);
+        if divide && (b == "time" || right == 0.) {
+            return None;
+        }
+        let n = if divide { left / right } else { left * right };
+        if a == "time" || b == "time" {
+            if timed || a == b {
+                return None;
+            }
+            timed = true;
+            slope = sign * n;
+        } else {
+            value += sign * n;
+        }
+        if ![value, slope, n].iter().all(|x| x.abs() <= 100_000.) {
+            return None;
+        }
+        if rest.is_empty() {
+            return Some((value, slope));
+        }
+    }
+    None
+}
+
 #[derive(Default, Debug)]
 pub(super) struct Inspection {
     pub animated: usize,
+    pub skipped_effects: bool,
     pub opacity: Option<f64>,
     pub rotation: Option<f64>,
+    pub opacity_rate: f64,
+    pub rotation_rate: f64,
 }
 
-pub(super) fn inspect(layer: Layer<'_, '_>, leaf: bool) -> Option<Inspection> {
+pub(super) fn scan(layer: Layer<'_, '_>, leaf: bool, partial: bool) -> Option<Inspection> {
     let mut result = Inspection::default();
-    for (_, node) in layer.chunk().descendants().filter(|(_, node)| node.is_list(b"tdbs")) {
+    // In partial mode isolate animation on the effect stack. Never ignore
+    // an expression on a transform, mask, source text or time mapping.
+    let effects = if partial {
+        match layer.properties()?.get("ADBE Effect Parade") {
+            Some(PropNode::Group(g)) => g.chunk().as_chunk(),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let mut at = None;
+    for (depth, node) in layer.chunk().descendants() {
+        if at.is_some_and(|d| depth <= d) {
+            at = None;
+        }
+        if let (Some(stack), Some(c)) = (effects, node.as_chunk())
+            && std::ptr::eq(stack, c)
+        {
+            at = Some(depth);
+        }
+        if !node.is_list(b"tdbs") {
+            continue;
+        }
         let p = Property::from_chunk(node)?;
+        if at.is_some() {
+            result.skipped_effects |= p.is_animated() || node.child(b"Utf8").is_some() || p.expression_flags().is_some_and(|f| f.byte_120 == 1);
+            continue;
+        }
         result.animated += usize::from(p.is_animated());
         let mut sources = node.children().filter(|n| n.is(b"Utf8"));
         let Some(source) = sources.next() else {
@@ -54,7 +134,8 @@ pub(super) fn inspect(layer: Layer<'_, '_>, leaf: bool) -> Option<Inspection> {
         if flags.byte_120 != 1 || flags.byte_119 > 1 {
             return None;
         }
-        let value = decimal(source.bytes()?)?;
+        let raw = source.bytes()?;
+        let (value, rate) = if partial { affine(raw)? } else { (decimal(raw)?, 0.) };
         let is_target = |name| {
             let PropNode::Property(prop) = layer.properties()?.find(&["ADBE Transform Group", name])? else { return None };
             // Same node in the parsed file. Identical property values alone
@@ -64,10 +145,12 @@ pub(super) fn inspect(layer: Layer<'_, '_>, leaf: bool) -> Option<Inspection> {
         if is_target("ADBE Opacity").is_some() && (0.0..=100.).contains(&value) {
             if !flags.disabled() {
                 result.opacity = Some(value);
+                result.opacity_rate = rate;
             }
         } else if is_target("ADBE Rotate Z").is_some() {
             if !flags.disabled() {
                 result.rotation = Some(value);
+                result.rotation_rate = rate;
             }
         } else {
             return None;
@@ -78,6 +161,14 @@ pub(super) fn inspect(layer: Layer<'_, '_>, leaf: bool) -> Option<Inspection> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bounded_constant_and_time_arithmetic() {
+        assert_eq!(super::affine(b"20 + 3 * time - 6/2"), Some((17., 3.)));
+        assert_eq!(super::affine(b"80-time/5"), Some((80., -0.2)));
+        for bad in ["time*time", "1/time", "1/0", "value", "time;", "time()", "2**3", "1++2", "1+", "0x20", "1e6", "20/*x*/", "time+time"] {
+            assert!(super::affine(bad.as_bytes()).is_none());
+        }
+    }
     #[test]
     fn accept_only_a_complete_unambiguous_decimal() {
         assert_eq!(super::decimal(b"62.5"), Some(62.5));

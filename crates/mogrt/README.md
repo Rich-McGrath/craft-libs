@@ -142,7 +142,9 @@ For a leaf layer's unkeyed Opacity or Z Rotation, the reader can parse one
 decimal literal of at most 32 bytes as a constant. Disabled literals retain
 the stored transform. A panel binding to a channel overridden by an enabled
 literal makes the placement unsupported. Reject formulas, identifiers, code,
-nondecimal notation, expressions on other properties, masks and mattes.
+nondecimal notation, expressions on other properties and mattes in strict
+placement. Supported leaf masks are decoded separately. Precomposition
+masks still prevent projection.
 
 ## Partial text recovery
 
@@ -172,3 +174,18 @@ acquire a target by their display name or the shape of their default value.
 composition and text-layer IDs. It returns IDs and channels only. The source
 layer may be hidden or unsupported for rendering. Hidden layers can provide
 typography through those explicit targets only, with the source string omitted.
+
+`composition::text_projection_summary` maps verified IDs to stable status
+codes such as `hidden_source`, `unreachable_source`, `repeated_source`,
+`unmatched_default`, `nested_transform` or `projected`. Projection follows
+a single visible route to the target and preserves layer order. Unrelated
+branches and unsupported effects can be omitted in this partial mode.
+Omitted effects do not expose shadow controls. A projected track alone
+cannot certify the complete scene.
+
+Partial placement also recognizes up to eight signed arithmetic terms in
+128 bytes on unkeyed opacity or Z rotation. Each term permits one product
+or quotient with a constant divisor. A single `time` term can yield linear
+keys at the endpoints of a zero-origin interval. No calls, arbitrary names,
+code execution, clipping or sampling of nonlinear functions are involved.
+In-memory Expression28 variations test these paths.

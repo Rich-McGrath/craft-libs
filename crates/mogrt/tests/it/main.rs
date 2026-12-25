@@ -279,6 +279,28 @@ fn composition_targets_do_not_depend_on_labels_or_original_ids() {
 }
 
 #[test]
+fn disabled_shadow_does_not_claim_controls_on_a_recovered_title() {
+    use craft_mogrt::composition::{Content, Reason, decode_detailed, text_tracks};
+    let Some(bytes) = fixture("01-lower-third.mogrt") else { return };
+    let mut r = read(bytes, &Options::default()).unwrap();
+    let baseline = decode_detailed(&r).unwrap();
+    let Some(Project::Aep { bytes, .. }) = &mut r.template.project else { panic!("expected project") };
+    let flag = {
+        let file = craft_aep::parse(bytes).unwrap();
+        let p = craft_aep::Project::new(&file).unwrap();
+        let c = p.all_items().into_iter().find_map(|i| i.comp()).unwrap();
+        let header = c.layers().next().unwrap().chunk().child(b"ldta").unwrap().bytes().unwrap();
+        header.as_ptr() as usize - bytes.as_ptr() as usize + 39
+    };
+    Arc::make_mut(bytes)[flag] &= !4;
+    assert_eq!(decode_detailed(&r).unwrap_err().reason, Reason::Effect);
+    let tracks = text_tracks(&r).unwrap();
+    assert_eq!(tracks.layers[0].position, baseline.layers[0].position);
+    assert_eq!(tracks.controls.len(), 1);
+    assert!(matches!(tracks.layers[0].content, Content::Text { shadow: None, .. }));
+}
+
+#[test]
 fn earlier_panels_preserve_ids_without_group_rows() {
     use craft_mogrt::composition::{Reason, decode_detailed, panel_summary, text_tracks};
     let Some(bytes) = fixture("01-lower-third.mogrt") else { return };

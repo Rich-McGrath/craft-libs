@@ -4,10 +4,11 @@ mod bindings;
 mod error;
 mod text_tracks;
 pub use error::{DecodeError, Reason};
-pub use text_tracks::{panel_summary, text_styles, text_tracks, verified_text_targets};
+pub use text_tracks::{panel_summary, text_projection_summary, text_styles, text_tracks, verified_text_targets};
 mod graph;
 mod layers;
 mod literal;
+pub mod masks;
 
 use crate::{IssueCode, Kind, Project, ReadReport, Role, Value};
 use std::collections::HashMap;
@@ -51,6 +52,7 @@ impl Composition {
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct Layer {
+    pub masks: Vec<masks::Mask>,
     literal: literal::Inspection,
     pub composition: u32,
     pub alignment: u32,
@@ -153,7 +155,7 @@ pub fn decode_detailed(report: &ReadReport) -> Result<Composition, DecodeError> 
     let (duration, key_time) = graph::playback(&h, ratio, duration, frame.fps.as_ref())?;
     let root = project.all_items().into_iter().find(|i| i.id() == Some(id) && i.comp().is_some()).ok_or(R::Root)?;
     let controls = bindings::read(root.chunk(), source, false)?.links;
-    let layers = graph::flatten(&project, &comps, id, graph::Scope { duration, text_only: false })?;
+    let layers = graph::flatten(&project, &comps, id, graph::Scope { duration, path: None })?;
     if layers.is_empty() {
         return Err(R::Empty.into());
     }

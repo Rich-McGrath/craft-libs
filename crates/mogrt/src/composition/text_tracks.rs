@@ -127,6 +127,18 @@ fn verified(project: &craft_aep::Project<'_, '_>, mut links: HashMap<String, Tar
 /// Recover root text and fully projected children with supported transforms.
 /// The resulting subset is never an assertion of full visual compatibility.
 pub fn text_tracks(report: &ReadReport) -> Option<Composition> {
+    recover(report, &mut HashMap::new())
+}
+
+/// Per published, verified text target, report projection or its first blocker.
+/// Values are stable codes with no source values or expression strings.
+pub fn text_projection_summary(report: &ReadReport) -> HashMap<String, &'static str> {
+    let mut reasons = verified_text_targets(report).into_keys().map(|id| (id, "unmatched_default")).collect();
+    recover(report, &mut reasons);
+    reasons
+}
+
+fn recover(report: &ReadReport, reasons: &mut HashMap<String, &'static str>) -> Option<Composition> {
     let (bytes, fields) = inputs(report)?;
     let file = craft_aep::parse_with_limits(bytes, LIMITS).ok()?;
     let project = craft_aep::Project::new(&file)?;
@@ -136,29 +148,48 @@ pub fn text_tracks(report: &ReadReport) -> Option<Composition> {
     let h = comp.header()?;
     let frame = source.frame.as_ref()?;
     let len = source.duration.as_ref()?;
-    let (duration, key_time) = graph::playback(&h, comp.duration_ratio()?, len, frame.fps.as_ref()).ok()?;
+    let (duration, key_time) =
+        graph::playback(&h, comp.duration_ratio()?, len, frame.fps.as_ref()).map_err(|e| reasons.values_mut().for_each(|r| *r = e.code())).ok()?;
     if h.time_base.timescale == 0
         || u32::from(h.width) != frame.width
         || u32::from(h.height) != frame.height
         || h.pixel_aspect.num != h.pixel_aspect.den
     {
+        reasons.values_mut().for_each(|r| *r = "geometry");
         return None;
     }
     let links = linked(&project, source, false);
-    if let Some(bindings) = &links
-        && let Ok(all) = graph::flatten(&project, &comps, root, graph::Scope { duration, text_only: true })
-    {
+    if let Some(bindings) = &links {
         let mut projected = Vec::new();
         let mut controls = HashMap::new();
-        for l in all {
-            let Content::Text { value, .. } = &l.content else { continue };
-            let Some(_) = matching(Some(bindings), &fields, l.composition, l.id, value) else { continue };
-            add_controls(&mut controls, bindings, &l);
-            projected.push(l);
+        for (id, target) in bindings {
+            if target.channel != Channel::Text || !fields.values().any(|v| *v == id) {
+                continue;
+            }
+            let one = || {
+                let (path, order) = graph::route(&comps, root, target)?;
+                let mut selected = graph::flatten(&project, &comps, root, graph::Scope { duration, path: Some(&path) }).map_err(|e| e.code())?;
+                let l = selected.pop().ok_or("unreachable_source")?;
+                if !selected.is_empty() || !matches!(l.content, Content::Text { .. }) || (l.composition, l.id) != (target.composition, target.layer) {
+                    return Err("target");
+                }
+                Ok((order, l))
+            };
+            let reason = match one() {
+                Ok((order, l)) => {
+                    add_controls(&mut controls, bindings, &l);
+                    projected.push((order, l));
+                    "projected"
+                }
+                Err(code) => code,
+            };
+            if let Some(slot) = reasons.get_mut(id) {
+                *slot = reason;
+            }
         }
-        if !projected.is_empty() {
-            return Some(Composition { layers: projected, controls, timescale: h.time_base.timescale, key_time });
-        }
+        projected.sort_by(|a, b| a.0.cmp(&b.0));
+        let layers = projected.into_iter().map(|(_, l)| l).collect::<Vec<_>>();
+        return (!layers.is_empty()).then_some(Composition { layers, controls, timescale: h.time_base.timescale, key_time });
     }
     let mut ids = HashSet::new();
     let mut seen = HashSet::new();
@@ -177,12 +208,9 @@ pub fn text_tracks(report: &ReadReport) -> Option<Composition> {
         if !seen.insert(id) {
             return None;
         }
-        let Ok(mut layer) = layers::convert(&project, l, &h, duration) else { continue };
+        let Ok(mut layer) = layers::convert(&project, l, &h, duration, true) else { continue };
         layer.composition = root;
         controls.insert(id.to_owned(), Target { composition: root, layer: info.id, channel: Channel::Text });
-        if let Some(links) = &links {
-            add_controls(&mut controls, links, &layer);
-        }
         tracks.push(layer);
     }
     (!tracks.is_empty()).then_some(Composition { layers: tracks, controls, timescale: h.time_base.timescale, key_time })

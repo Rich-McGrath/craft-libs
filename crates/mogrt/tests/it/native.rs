@@ -112,6 +112,18 @@ fn only_the_enabled_decimal_overrides_its_stored_channel() {
         let failure = craft_mogrt::composition::decode_detailed(&report).unwrap_err();
         assert_eq!(failure.stage, craft_mogrt::composition::Unsupported::Layer);
         assert_eq!(failure.reason.code(), "expression");
+        let summary = craft_mogrt::composition::text_projection_summary(&report);
+        if replacement == b"time" || replacement == b"1+20" {
+            let recovered = craft_mogrt::composition::text_tracks(&report).unwrap();
+            assert_eq!(summary.values().next(), Some(&"projected"));
+            if replacement == b"time" {
+                assert_eq!(recovered.layers[0].opacities, [(0, 0.), (153600, 5.)]);
+            } else {
+                assert_eq!(recovered.layers[0].opacity, 21.);
+            }
+        } else {
+            assert_eq!(summary.values().next(), Some(&"expression"));
+        }
     }
 }
 
@@ -212,6 +224,7 @@ fn explicit_hidden_controller_has_identity_and_style_but_no_visible_track() {
     std::sync::Arc::make_mut(bytes)[text_offset + 39] &= !1;
     assert_eq!(verified_text_targets(&report), baseline.controls);
     assert!(text_tracks(&report).is_none());
+    assert_eq!(craft_mogrt::composition::text_projection_summary(&report).values().next(), Some(&"hidden_source"));
     let styles = text_styles(&report);
     assert!(matches!(styles.values().next(),Some(Content::Text{value,size:96.,..}) if value.is_empty()));
     for (at, value) in [(plate_offset, text), (text_offset + 128, 4)] {
