@@ -288,6 +288,7 @@ impl Inspection {
         .into_iter()
         .enumerate()
         .filter_map(|(i, name)| (self.projected & (1 << i) != 0).then_some(name))
+        .chain(self.sampling_issue)
         .collect()
     }
 
@@ -519,6 +520,7 @@ pub(super) struct Inspection {
     time_hints: u32,
     marker_hints: u16,
     pub projected: u8,
+    pub sampling_issue: Option<&'static str>,
     pub remap: Option<Remap>,
     pub visible_time_range: Option<(i32, i32)>,
     pub animated: usize,
@@ -541,6 +543,7 @@ impl Inspection {
         self.time_hints |= parent.time_hints;
         self.marker_hints |= parent.marker_hints;
         self.projected |= parent.projected;
+        self.sampling_issue = self.sampling_issue.or(parent.sampling_issue);
         for (bits, inherited) in self.by_channel.iter_mut().zip(parent.by_channel) {
             *bits |= inherited;
         }
