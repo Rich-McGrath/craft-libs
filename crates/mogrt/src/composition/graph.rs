@@ -357,6 +357,12 @@ fn visit(
                 out.push(l);
             }
         }
+        if scope.path.is_some() {
+            let tags = super::matte::effect_channels(p, layer, false);
+            for item in &mut out[first..] {
+                item.literal.fx_channels.extend(&tags);
+            }
+        }
         if let Some(pid) = info.parent_id {
             parent::apply(p, comp, &h, duration, info.id, pid, &mut out[first..])?;
         }

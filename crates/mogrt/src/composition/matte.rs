@@ -94,12 +94,52 @@ pub(super) fn apply<'f, 'a>(
     Ok(())
 }
 
+// Stable categories only. Do not publish source strings or controller labels.
+pub(super) fn effect_channels<'f, 'a>(p: &Project<'f, 'a>, l: craft_aep::Layer<'f, 'a>, matte: bool) -> std::collections::BTreeSet<&'static str> {
+    let mut out = std::collections::BTreeSet::new();
+    if !active_effects(l) {
+        return out;
+    }
+    for fx in l.effects().iter().filter(|fx| fx.enabled() != Some(false)).take(64) {
+        let names = match fx.match_name() {
+            "ADBE Geometry2" | "ADBE Geometry" => ["transform_keys", "matte_transform_keys", "transform_formula", "matte_transform_formula"],
+            "ADBE Slider Control" | "ADBE Checkbox Control" | "ADBE Point Control" | "ADBE Angle Control" => {
+                ["control_keys", "matte_control_keys", "control_formula", "matte_control_formula"]
+            }
+            "ADBE Linear Wipe" | "ADBE Radial Wipe" => ["wipe_keys", "matte_wipe_keys", "wipe_formula", "matte_wipe_formula"],
+            "ADBE Gaussian Blur 2" | "ADBE Motion Blur" | "ADBE Fast Blur" | "ADBE Motion Blur 2" => {
+                ["blur_keys", "matte_blur_keys", "blur_formula", "matte_blur_formula"]
+            }
+            "ADBE Fill" | "ADBE Tint" | "ADBE Color Control" | "ADBE Ramp" => {
+                ["color_keys", "matte_color_keys", "color_formula", "matte_color_formula"]
+            }
+            "ADBE Offset" | "ADBE Tile" | "ADBE Transform" | "ADBE Mirror" => {
+                ["offset_keys", "matte_offset_keys", "offset_formula", "matte_offset_formula"]
+            }
+            "ADBE Displacement Map" | "ADBE Turbulent Displace" | "ADBE Wave Warp" => {
+                ["warp_keys", "matte_warp_keys", "warp_formula", "matte_warp_formula"]
+            }
+            "ADBE Drop Shadow" | "ADBE Glow" | "ADBE Glo2" => ["light_keys", "matte_light_keys", "light_formula", "matte_light_formula"],
+            _ => ["other_effect_keys", "matte_other_effect_keys", "other_effect_formula", "matte_other_effect_formula"],
+        };
+        for param in p.effect_params(fx).into_iter().take(128) {
+            if param.is_animated() {
+                out.insert(names[usize::from(matte)]);
+            }
+            if param.stored().is_some_and(|v| v.expression_enabled() == Some(true)) {
+                out.insert(names[2 + usize::from(matte)]);
+            }
+        }
+    }
+    out
+}
 fn active_effects(layer: craft_aep::Layer<'_, '_>) -> bool {
     layer.header().is_none_or(|h| h.is_effects_enabled()) && layer.effects().iter().any(|fx| fx.enabled() != Some(false))
 }
 
 #[derive(Default)]
 struct PlateMotion {
+    opacity: Vec<(i32, f64)>,
     sizes: super::formula::Motion,
     group: super::formula::Motion,
     offset: super::formula::Motion,
@@ -198,6 +238,29 @@ fn plates<'f, 'a>(
                 vector_curve(transform.get("ADBE Vector Position"), shape.position.value, (project, l), h, delay, omitted, "group_expression")?;
             if shape.position.source == ValueSource::Keyframed && !motion.group.is_empty() {
                 shape.position.source = ValueSource::Stored;
+            }
+            if let Some(PropNode::Property(prop)) = transform.get("ADBE Vector Group Opacity") {
+                if let Some(track) = super::controllers::group_opacity(project, l, h, prop, delay, omitted) {
+                    motion.opacity = track;
+                } else if !omitted.contains(&"group_opacity_unresolved") {
+                    omitted.push("group_opacity_unresolved");
+                }
+            }
+            for e in transform.entries() {
+                if let PropNode::Property(prop) = e.node
+                    && (prop.is_animated() || prop.expression_enabled() == Some(true))
+                {
+                    let tag = match e.match_name.as_str() {
+                        "ADBE Vector Scale" => "group_scale_motion",
+                        "ADBE Vector Rotation" => "group_rotation_motion",
+                        "ADBE Vector Group Opacity" => "group_opacity_motion",
+                        "ADBE Vector Position" => continue,
+                        _ => "group_other_motion",
+                    };
+                    if !omitted.contains(&tag) {
+                        omitted.push(tag);
+                    }
+                }
             }
             if transform.entries().iter().any(|e| e.match_name != "ADBE Vector Position") {
                 for tag in ["approximate_matte_bounds", "group_transform"] {
@@ -583,6 +646,7 @@ impl Rectangle {
         let mut omitted = Vec::new();
         if effects {
             omitted.extend(["matte_active_effect", "approximate_matte_bounds"]);
+            omitted.extend(effect_channels(p, l, true));
         }
         if info.is_auto_oriented() {
             omitted.extend(["matte_orientation", "approximate_matte_bounds"]);
@@ -765,7 +829,9 @@ impl Rectangle {
         if self.visible.is_some_and(|(a, b)| t < a || t >= b) {
             return Some(0.);
         }
-        let a = sample(&self.opacities, self.opacity, t, |x, y, f| x + (y - x) * f);
+        let blend = |x: f64, y: f64, f: f64| x + (y - x) * f;
+        let group = self.motions.get(self.part).map_or(1., |m| sample(&m.opacity, 1., t, blend));
+        let a = group * sample(&self.opacities, self.opacity, t, blend);
         if let Some((delay, child)) = &self.inner {
             return Some(a * child.alpha(t.checked_sub(*delay)?)?);
         }
@@ -798,6 +864,9 @@ impl Rectangle {
             }
         }
         if let Some(m) = self.motions.get(self.part) {
+            for (t, _) in &m.opacity {
+                add(*t)?;
+            }
             for (t, _) in m.sizes.iter().chain(&m.group).chain(&m.offset) {
                 add(*t)?;
             }
@@ -898,7 +967,11 @@ impl Rectangle {
             let origin = sample(&l.positions, l.position, t, pair);
             let pos = sample(&self.positions, self.position, t, pair);
             let vertices = self.vertices(origin, pos, [sx, sy], angle, t)?;
-            if self.inner.is_some() || self.visible.is_some() || !self.opacities.is_empty() {
+            if self.inner.is_some()
+                || self.visible.is_some()
+                || !self.opacities.is_empty()
+                || self.motions.get(self.part).is_some_and(|m| !m.opacity.is_empty())
+            {
                 edges.push((t, [self.alpha(t)?, 0., 0.]));
             }
             keys.push((t, vertices));
@@ -1259,6 +1332,12 @@ fn multiple_opaque_plates_form_a_union_or_its_complement() -> Result<(), Reason>
     m.omitted.pop();
     assert!(!m.unresolved_static_effect(&stationary));
     assert!(parts.iter().all(|mask| mask.mode == "add"));
+    m.motions[0].opacity = vec![(0, 0.), (100, 1.)];
+    assert_eq!(m.alpha(50), Some(0.5));
+    m.part = 1;
+    assert_eq!(m.alpha(50), Some(1.));
+    m.part = 0;
+    m.motions[0].opacity.clear();
     assert_ne!(parts[0].keys[0].1, parts[1].keys[0].1);
     l.masks = parts;
     assert_eq!(m.projection_limit(l), Some("matte_receiver_masks"));

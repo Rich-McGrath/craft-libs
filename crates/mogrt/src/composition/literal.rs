@@ -310,6 +310,7 @@ impl Inspection {
             codes.extend(names.into_iter().enumerate().filter_map(|(i, name)| (mask & (1 << (9 + i)) != 0).then_some(name)));
         }
         codes.extend(REMAP_HINTS.into_iter().enumerate().filter_map(|(i, name)| (self.time_hints & (1 << i) != 0).then_some(name)));
+        codes.extend(self.fx_channels.iter().copied());
         codes.extend(marker_expr::codes(self.marker_hints));
         codes
     }
@@ -512,6 +513,7 @@ impl Remap {
 pub(super) struct Inspection {
     pub width: Option<f64>,
     pub width_keys: Vec<(i32, f64)>,
+    pub fx_channels: std::collections::BTreeSet<&'static str>,
     pub skipped_matte: bool,
     pub skipped_animation: bool,
     pub skipped_parent_expression: bool,
@@ -539,6 +541,7 @@ impl Inspection {
     pub fn inherit(&mut self, parent: &Self, extra: bool, oriented: bool, effects: bool) {
         self.skipped_parent_expression |= parent.skipped_parent_expression;
         self.skipped_animation |= parent.skipped_animation || parent.skipped_effects || extra || oriented || effects;
+        self.fx_channels.extend(&parent.fx_channels);
         self.omissions |= parent.omissions;
         self.time_hints |= parent.time_hints;
         self.marker_hints |= parent.marker_hints;

@@ -156,6 +156,139 @@ fn scalar(s: &str, load: impl FnOnce(Reference<'_>) -> Option<Track>) -> Option<
     keys.iter().all(|(_, v)| v.abs() <= 100_000.).then_some(keys)
 }
 
+fn opacity_samples(prop: craft_aep::Property<'_, '_>, clock: u32, delay: i32, diag: &mut Vec<&'static str>) -> Option<Track> {
+    let rate = prop.time_scale()?;
+    if rate == 0 || clock == 0 {
+        return None;
+    }
+    let mut keys = if let Some(keys) = curves::keys(prop, |v| v.first().copied()) {
+        keys
+    } else {
+        let list = prop.keys()?;
+        if list.is_empty() || list.len() > 512 {
+            return None;
+        }
+        let mut points = Vec::new();
+        let mut hold = None;
+        for key in list.keyframes() {
+            let time = key.time_units()?;
+            if let Some((t, x)) = hold
+                && time.checked_sub(t)? > 1
+            {
+                points.push((time - 1, x));
+            }
+            let x = *key.value()?.first()?;
+            points.push((time, x));
+            hold = (key.interpolation_out()? == craft_aep::Interpolation::Hold).then_some((time, x));
+        }
+        if points.len() > 512 || points.len() < list.len() {
+            return None;
+        }
+        if !diag.contains(&"group_linearized") {
+            diag.push("group_linearized");
+        }
+        points
+    };
+    for k in &mut keys {
+        k.0 = i32::try_from(i64::from(k.0) * i64::from(clock) / i64::from(rate)).ok()?.checked_add(delay)?;
+    }
+    (!keys.is_empty() && keys.windows(2).all(|w| w[0].0 < w[1].0)).then_some(keys)
+}
+
+fn opacity_units(keys: &mut [(i32, f64)]) -> Option<()> {
+    if !keys.iter().all(|k| k.1.is_finite() && (-100.0..=100.).contains(&k.1)) {
+        return None;
+    }
+    // Accept percent storage when a full-scale endpoint disambiguates the range.
+    let percent = keys.iter().any(|k| k.1 == 100.);
+    if !percent && keys.iter().any(|k| k.1.abs() > 1.1) {
+        return None;
+    }
+    for k in keys {
+        k.1 = (if percent { k.1 / 100. } else { k.1 }).clamp(0., 1.);
+    }
+    Some(())
+}
+
+pub(super) fn group_opacity<'f, 'a>(
+    p: &Project<'f, 'a>,
+    layer: Layer<'f, 'a>,
+    h: &CompHeader,
+    prop: craft_aep::Property<'f, 'a>,
+    delay: i32,
+    diagnostics: &mut Vec<&'static str>,
+) -> Option<Vec<(i32, f64)>> {
+    let (clock, frame) = (h.time_base.timescale, h.time_base.frame_duration);
+    let mut tag = |name| {
+        if !diagnostics.contains(&name) {
+            diagnostics.push(name);
+        }
+    };
+    let mut base = if prop.is_animated() {
+        tag("group_opacity_keys");
+        opacity_samples(prop, clock, delay, diagnostics)
+    } else {
+        prop.static_value().and_then(|v| v.first().copied()).map(|x| vec![(0, x)])
+    };
+    if let Some(keys) = &mut base
+        && opacity_units(keys).is_none()
+    {
+        base = None;
+    }
+    if prop.expression_enabled() != Some(true) {
+        return base;
+    }
+    if !diagnostics.contains(&"group_opacity_formula") {
+        diagnostics.push("group_opacity_formula");
+    }
+    let raw = prop.chunk().child(b"Utf8")?.bytes()?;
+    if raw.len() > 4096 {
+        return None;
+    }
+    let src = std::str::from_utf8(raw).ok()?.trim_ascii();
+    for (s, tag) in [
+        ("random(", "group_random"),
+        ("wiggle(", "group_wiggle"),
+        ("time", "group_clock"),
+        ("key(", "group_key"),
+        ("effect(", "group_controller"),
+        ("layer(", "group_layer"),
+        ("if", "group_condition"),
+        ("index", "group_index"),
+        ("sourceRectAtTime", "group_bounds"),
+        ("linear(", "group_linear"),
+        ("valueAtTime", "group_sample"),
+    ] {
+        if src.contains(s) && !diagnostics.contains(&tag) {
+            diagnostics.push(tag);
+        }
+    }
+    let expanded = alias::expand(src)?;
+    let expr = super::literal::key_symbols(&expanded, prop, layer, h)?;
+    for k in base.iter_mut().flatten() {
+        k.1 *= 100.;
+    }
+    let mut reads = 0;
+    let mut issue = None;
+    let result = numeric::project(&expr, (clock, frame, i32::try_from(h.duration_units).ok()?), &mut issue, base, &[], |r| {
+        reads += 1;
+        if reads > 8 {
+            return None;
+        }
+        read(p, layer, h, r)
+    });
+    if let Some(tag) = issue
+        && !diagnostics.contains(&tag)
+    {
+        diagnostics.push(tag);
+    }
+    let mut keys = result?;
+    for k in &mut keys {
+        k.1 = (k.1 / 100.).clamp(0., 1.);
+    }
+    Some(keys)
+}
+
 fn vector<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader, name: &str) -> Option<formula::Motion> {
     let PropNode::Property(prop) = layer.properties()?.find(&["ADBE Transform Group", name])? else { return None };
     let tr = layer.transform(h.width.into(), h.height.into())?;
@@ -370,4 +503,13 @@ mod tests {
         }
         assert_eq!(exactly([2, 2].into_iter()), None);
     }
+}
+
+#[test]
+fn group_opacity_units_need_an_unambiguous_range() {
+    let mut ramp = [(0, 0.), (20, 25.), (50, 100.)];
+    assert_eq!(opacity_units(&mut ramp), Some(()));
+    assert_eq!(ramp, [(0, 0.), (20, 0.25), (50, 1.)]);
+    assert!(opacity_units(&mut [(0, 12.)]).is_none());
+    assert!(opacity_units(&mut [(0, f64::NAN)]).is_none());
 }
