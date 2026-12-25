@@ -208,6 +208,124 @@ pub(super) enum Remap {
     Value { offset: f64, factor: f64, stored: Option<f64> },
 }
 
+/// Bind references to the current time remap only. A dynamic selector,
+/// an ambiguous member path, or an invalid key leaves the caller in
+/// partial projection. Values are seconds, never property names or code.
+pub(super) fn key_symbols(expr: &str, prop: Property<'_, '_>, layer: Layer<'_, '_>, h: &CompHeader) -> Option<String> {
+    if expr.len() > 4096 {
+        return None;
+    }
+    if !expr.contains("key") && !expr.contains("numKeys") {
+        return Some(expr.to_owned());
+    }
+    let Some(PropNode::Property(remap)) = layer.properties()?.get("ADBE Time Remapping") else { return Some(expr.to_owned()) };
+    if !std::ptr::eq(prop.chunk().as_chunk()?, remap.chunk().as_chunk()?) {
+        return Some(expr.to_owned());
+    }
+    let info = layer.header()?;
+    if !formula::zero_clock(h)
+        || prop.dims() != Some(1)
+        || info.start.den <= 0
+        || info.stretch_den == 0
+        || u32::try_from(info.stretch).ok() != Some(info.stretch_den)
+    {
+        return None;
+    }
+    let offset = info.start.num as f64 / info.start.den as f64;
+    let freq = f64::from(prop.time_scale().filter(|v| *v > 0)?);
+    let records = prop.keys()?;
+    if records.len() > 512 || records.is_empty() {
+        return None;
+    }
+    let mut keys = Vec::new();
+    for k in records.keyframes() {
+        let t = offset + f64::from(k.time_units()?) / freq;
+        let v = k.scalar_value()?;
+        if t.abs() > 100_000. || !v.is_finite() || v.abs() > 100_000. || keys.last().is_some_and(|&(at, _)| at >= t) {
+            return None;
+        }
+        keys.push((t, v));
+    }
+    substitute_keys(expr, &keys)
+}
+
+fn key_index(arg: &str, n: usize) -> Option<usize> {
+    let integer = |s: &str| {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s == "0" || !s.starts_with('0'))).then(|| s.parse::<usize>().ok()).flatten()
+    };
+    let index = if let Some(rest) = arg.strip_prefix("numKeys").or_else(|| arg.strip_prefix("thisProperty.numKeys")) {
+        let rest = rest.trim_ascii();
+        if rest.is_empty() { n } else { n.checked_sub(integer(rest.strip_prefix('-')?.trim_ascii())?)? }
+    } else {
+        integer(arg)?
+    };
+    index.checked_sub(1).filter(|i| *i < n)
+}
+
+fn opaque_prefix(s: &str) -> Option<usize> {
+    if s.starts_with("//") {
+        return Some(s.find(['\r', '\n']).unwrap_or(s.len()));
+    }
+    if let Some(body) = s.strip_prefix("/*") {
+        return Some(body.find("*/")? + 4);
+    }
+    let quote = s.as_bytes()[0];
+    if !matches!(quote, b'\'' | b'"' | b'`') {
+        return Some(0);
+    }
+    let mut escaped = false;
+    for (i, c) in s.bytes().enumerate().skip(1) {
+        if !escaped && c == quote {
+            return Some(i + 1);
+        }
+        escaped = !escaped && c == b'\\';
+    }
+    None
+}
+
+fn substitute_keys(mut s: &str, keys: &[(f64, f64)]) -> Option<String> {
+    if !s.is_ascii() || s.len() > 4096 || keys.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    let word = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$');
+    while !s.is_empty() {
+        let n = s.bytes().take_while(|v| word(*v)).count();
+        if n == 0 {
+            let n = opaque_prefix(s)?.max(1);
+            out.push_str(&s[..n]);
+            s = &s[n..];
+            continue;
+        }
+        let (token, rest) = s.split_at(n);
+        s = rest;
+        if out.trim_ascii_end().ends_with('.') {
+            out.push_str(token);
+            continue;
+        }
+        match token {
+            "numKeys" | "thisProperty.numKeys" => out.push_str(&keys.len().to_string()),
+            "key" | "thisProperty.key" => {
+                let (arg, tail) = s.trim_ascii_start().strip_prefix('(')?.split_once(')')?;
+                let (at, value) = keys.get(key_index(arg.trim_ascii(), keys.len())?)?;
+                let tail = tail.trim_ascii_start().strip_prefix('.')?.trim_ascii_start();
+                let (v, next) = if let Some(next) = tail.strip_prefix("time") { (at, next) } else { (value, tail.strip_prefix("value")?) };
+                if next.bytes().next().is_some_and(word) {
+                    return None;
+                }
+                let value = format!("{v:.15}");
+                out.push_str(value.trim_end_matches('0').trim_end_matches('.'));
+                s = next;
+            }
+            _ => out.push_str(token),
+        }
+        if out.len() > 4096 {
+            return None;
+        }
+    }
+    Some(out)
+}
+
 impl Remap {
     pub fn parse(expr: &str, clock: u32, stored: Option<f64>) -> Option<Self> {
         if clock == 0 || expr.len() > 512 || expr.is_empty() {
@@ -442,7 +560,8 @@ fn inspect(
                     return None;
                 }
                 let stored = if p.is_animated() { None } else { p.static_value().and_then(|v| v.first().copied()) };
-                result.remap = Some(Remap::parse(expr, comp.time_base.timescale, stored)?);
+                let resolved = key_symbols(expr, p, layer, comp)?;
+                result.remap = Some(Remap::parse(&resolved, comp.time_base.timescale, stored)?);
                 return Some(());
             }
             if partial && is_target("ADBE Scale").is_some() && matches!(p.dims()?, 2 | 3) {
@@ -584,6 +703,21 @@ fn inspect(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn local_key_access_is_one_based_and_never_rewrites_other_properties() {
+        let bind = |s| super::substitute_keys(s, &[(0.25, 0.), (1., 0.5), (2., 1.5)]);
+        assert_eq!(
+            bind("linear(time,key(1).time,key(numKeys).time,key(1).value,key(numKeys-1).value)").as_deref(),
+            Some("linear(time,0.25,2,0,0.5)")
+        );
+        assert_eq!(bind("thisProperty.key( thisProperty.numKeys - 1 ).value").as_deref(), Some("0.5"));
+        assert_eq!(bind("other.key(1).time").as_deref(), Some("other.key(1).time"));
+        assert_eq!(bind("numKeys").as_deref(), Some("3"));
+        assert_eq!(bind("effect('key(1).value')(1)+key(2).time").as_deref(), Some("effect('key(1).value')(1)+1"));
+        for bad in ["key(01).time", "key(0).time", "key(4).time", "key(foo()).time", "key(numKeys-99).time", "key(1).valueOf()", "key(1).time.foo"] {
+            assert!(bind(bad).is_none());
+        }
+    }
     #[test]
     fn diagnostics_only_report_recognized_code_categories() {
         assert_eq!(super::families("thisComp.layer('Math').effect(1)(1) // loopOut()"), (1 << 9) | (1 << 10));
