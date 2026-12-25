@@ -16,6 +16,7 @@ fn normalized(n: f64, max: f64) -> Option<f64> {
 }
 
 enum Colors {
+    Unspecified,
     Original,
     Pair(Paint, Paint),
 }
@@ -41,12 +42,26 @@ fn settings(h: &super::CompHeader, ctx: &Context<'_, '_, '_>, fields: &[EffectPa
     if radius.is_animated() {
         return Err("glow_radius_keys");
     }
-    let radius = read(radius).filter(|n| (0.0..=1000.).contains(n)).ok_or(if expression(radius) { "glow_radius_formula" } else { "glow_radius" })?;
+    let radius = read(radius)
+        .or_else(|| match radius.recorded_value() {
+            Some(craft_aep::ParamValue::Number(v)) if expression(radius) && v > 0. => Some(v),
+            _ => None,
+        })
+        .filter(|n| (0.0..=1000.).contains(n))
+        .ok_or(if expression(radius) { "glow_radius_formula" } else { "glow_radius" })?;
     let intensity = read(intensity).filter(|n| (0.0..=100.).contains(n)).ok_or("glow_intensity")?;
     let threshold =
         normalized(read(threshold).ok_or("glow_threshold")?, threshold.valid_max().ok_or("glow_threshold_range")?).ok_or("glow_threshold_units")?;
     if colors.is_animated() || expression(colors) {
         return Err("glow_colors_driven");
+    }
+    // A borrowed popup definition carries labels but has no authoritative
+    // selection. Preserve the measured geometry separately from the mode.
+    if colors.stored().is_none()
+        && colors.popup_selected_index().is_none()
+        && colors.items.as_ref().is_some_and(|items| items.iter().any(|s| s.eq_ignore_ascii_case("Original Colors")))
+    {
+        return Ok(Settings { radius, intensity, threshold, colors: Colors::Unspecified });
     }
     let mode = colors.popup_selected_item().ok_or(if colors.items.is_none() {
         "glow_menu_missing"
@@ -71,6 +86,12 @@ pub(super) fn project(ctx: &Context<'_, '_, '_>, fields: &[EffectParam<'_, '_>],
     let settings = settings(h, ctx, fields);
     let mut tags = std::collections::BTreeSet::new();
     if let Some(s) = field(fields, "Glow Radius").and_then(|v| v.stored()).and_then(|p| p.expression()).filter(|s| s.len() <= 4096) {
+        if settings.is_ok() && super::controllers::linked_scalar(ctx.p, ctx.owner, h, &s).is_none() {
+            tags.insert("glow_stored_radius");
+        }
+        if matches!(settings, Err("glow_radius_formula")) {
+            tags.insert(super::controllers::scalar_hint(ctx.p, ctx.owner, h, &s));
+        }
         for (token, kind) in [
             ("effect(", "glow_effect"),
             ("value", "glow_value"),
@@ -142,6 +163,10 @@ pub(super) fn project(ctx: &Context<'_, '_, '_>, fields: &[EffectParam<'_, '_>],
 
 fn apply(info: &mut super::literal::Inspection, fill: super::Color, settings: &Settings) {
     let c = match settings.colors {
+        Colors::Unspecified => {
+            info.fx_channels.insert("glow_unknown_palette");
+            fill
+        }
         Colors::Original => {
             info.glow_sources[0] = info.fill_source;
             fill

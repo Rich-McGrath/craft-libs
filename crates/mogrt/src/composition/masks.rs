@@ -124,7 +124,7 @@ fn path_times(path: craft_aep::Property<'_, '_>, clock: u32, count: usize) -> Re
     Ok(times)
 }
 
-fn vertices(shape: &ShapePath, canvas: (f64, f64)) -> Option<Vec<[f64; 6]>> {
+pub(super) fn vertices(shape: &ShapePath, canvas: (f64, f64)) -> Option<Vec<[f64; 6]>> {
     if shape.open || shape.closed_flag != 1 || !(2..=512).contains(&shape.vertex_count()) || !shape.points.len().is_multiple_of(3) {
         return None;
     }

@@ -332,6 +332,34 @@ fn visit(
             let child_scope = Scope { duration: window.source, ..scope };
             for mut l in visit(p, comps, child, seen, depth + 1, child_scope)? {
                 window.apply(&mut l)?;
+                // A path layer may inherit a keyed controller evaluated on
+                // its own precomposition clock. Retain stored fades when
+                // that formula cannot be projected in partial mode.
+                let mut projected_fades = None;
+                if partial
+                    && l.literal.fx_channels.contains("vector_plate")
+                    && scan.skipped_parent_expression
+                    && scan.omitted_channels().contains(&"opacity")
+                    && !(scan.opacity.is_some() && scan.projected & 2 != 0 && uses_expression_fades)
+                    && let Some(craft_aep::PropNode::Property(prop)) =
+                        layer.properties().and_then(|g| g.find(&["ADBE Transform Group", "ADBE Opacity"]))
+                    && prop.expression_enabled() == Some(true)
+                {
+                    let mut tags = vec![];
+                    projected_fades = super::controllers::group_opacity(p, layer, &h, prop, window.delay, &mut tags)
+                        .or_else(|| super::controllers::vector_opacity(p, layer, &h, prop, &mut tags));
+                    l.literal.fx_channels.extend(tags);
+                    if let Some(keys) = &mut projected_fades {
+                        for (_, v) in keys {
+                            *v *= 100.;
+                        }
+                        l.literal.fx_channels.insert("vector_opacity_projected");
+                    } else {
+                        l.literal.fx_channels.insert("vector_opacity_stored");
+                    }
+                }
+                let fades = projected_fades.as_ref().unwrap_or(&fades);
+                let inherited = projected_fades.as_ref().and_then(|k| k.first()).map_or(inherited, |k| k.1);
                 // An opacity formula rejected by the literal parser may have
                 // been resolved by a published controller. Check each parent
                 // separately before the flattened channel flags are merged.
@@ -340,11 +368,13 @@ fn visit(
                     && scan.skipped_parent_expression
                     && scan.omitted_channels().contains(&"opacity")
                 {
-                    l.literal.fx_channels.insert(if scan.opacity.is_some() && scan.projected & 2 != 0 && uses_expression_fades {
-                        "solid_parent_opacity_projected"
-                    } else {
-                        "solid_parent_opacity_unresolved"
-                    });
+                    l.literal.fx_channels.insert(
+                        if projected_fades.is_some() || (scan.opacity.is_some() && scan.projected & 2 != 0 && uses_expression_fades) {
+                            "solid_parent_opacity_projected"
+                        } else {
+                            "solid_parent_opacity_unresolved"
+                        },
+                    );
                 }
                 l.literal.inherit(&scan, scan.animated > accounted, partial && info.is_auto_oriented(), partial && !layer.effects().is_empty());
                 let m = sampled::Motion {
@@ -359,12 +389,12 @@ fn visit(
                     rotation,
                     rotations: &extra.angles,
                     opacity: inherited,
-                    fades: &fades,
+                    fades,
                 };
                 if partial && m.needs_samples(&l) {
                     m.apply(&mut l, h.time_base, duration)?;
                 } else {
-                    inherit_opacity(&mut l, inherited, &fades).ok_or(R::TransformOpacity)?;
+                    inherit_opacity(&mut l, inherited, fades).ok_or(R::TransformOpacity)?;
                     project(&mut l, a, origin, m.scale, &keys).ok_or(R::TransformScale)?;
                     if m.rotation != 0. {
                         parent::rotate(&mut l, origin, m.rotation).ok_or(R::TransformRotation)?;

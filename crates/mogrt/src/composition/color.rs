@@ -83,7 +83,7 @@ struct Context<'b, 'f, 'a> {
 fn expression(x: &EffectParam<'_, '_>) -> bool {
     x.stored().is_some_and(|v| v.expression_enabled() == Some(true))
 }
-fn static_color(x: &EffectParam<'_, '_>) -> Option<Color> {
+pub(super) fn static_color(x: &EffectParam<'_, '_>) -> Option<Color> {
     if x.kind != ParamKind::Color || x.is_animated() || expression(x) {
         return None;
     }

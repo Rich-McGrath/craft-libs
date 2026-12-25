@@ -144,9 +144,36 @@ fn field<'f, 'a>(
 }
 pub(super) fn linked_scalar<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader, s: &str) -> Option<f64> {
     let body = clean_color_expression(s)?;
-    let track = scalar(&body, |r| read(p, layer, h, r))?;
+    let track = scalar_expression(p, layer, h, &body, 0, &mut 16, None)?;
     let n = track.first()?.1;
     (n.is_finite() && track.iter().all(|(_, value)| *value == n)).then_some(n)
+}
+
+pub(super) fn scalar_hint<'f, 'a>(p: &Project<'f, 'a>, mut layer: Layer<'f, 'a>, _h: &CompHeader, s: &str) -> &'static str {
+    let Some(mut body) = clean_color_expression(s) else { return "glow_alias" };
+    for _ in 0..8 {
+        let Some((r, _)) = reference(&body) else {
+            return if body.contains("value") {
+                "glow_chain_value"
+            } else if body.contains("time") {
+                "glow_chain_time"
+            } else {
+                "glow_numeric"
+            };
+        };
+        let (owner, v, _) = match static_field(p, layer, r) {
+            Ok(x) => x,
+            Err(tag) => return tag,
+        };
+        if v.is_animated() {
+            return "glow_controller_keys";
+        }
+        let Some(prop) = v.stored().filter(|x| x.expression_enabled() == Some(true)) else { return "glow_static_target" };
+        let Some(src) = prop.expression().and_then(|x| clean_color_expression(&x)) else { return "glow_chain_alias" };
+        layer = owner;
+        body = src;
+    }
+    "glow_chain_limit"
 }
 
 pub(super) fn clean_color_expression(mut src: &str) -> Option<String> {
@@ -197,7 +224,73 @@ pub(super) fn clean_color_expression(mut src: &str) -> Option<String> {
 }
 
 type ColorField<'f, 'a> = (Layer<'f, 'a>, craft_aep::EffectParam<'f, 'a>, usize);
-fn color_field<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, r: Reference<'_>) -> Result<ColorField<'f, 'a>, &'static str> {
+// Cross-comp references can use unrelated clocks. Only resolve constant
+// channels here. Bound the total number of links, including failed branches.
+fn scalar_expression<'f, 'a>(
+    p: &Project<'f, 'a>,
+    layer: Layer<'f, 'a>,
+    h: &CompHeader,
+    body: &str,
+    depth: u8,
+    left: &mut u8,
+    base: Option<Track>,
+) -> Option<Track> {
+    if depth > 8
+        || body
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|n| matches!(n, "time" | "framesToTime" | "timeToFrames" | "frameDuration"))
+    {
+        return None;
+    }
+    let mut load = |r: Reference<'_>| {
+        *left = left.checked_sub(1)?;
+        scalar_field(p, layer, h, r, depth, left)
+    };
+    if let Some(v) = scalar(body, &mut load) {
+        return Some(v);
+    }
+    let clock = (h.time_base.timescale, h.time_base.frame_duration, i32::try_from(h.duration_units).ok()?);
+    numeric::project(body, clock, &mut None, base, &[], load)
+}
+fn scalar_field<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader, r: Reference<'_>, depth: u8, left: &mut u8) -> Option<Track> {
+    let (owner, v, _) = static_field(p, layer, r).ok()?;
+    if v.is_animated()
+        || !matches!(
+            v.kind,
+            craft_aep::ParamKind::FloatSlider
+                | craft_aep::ParamKind::FixedSlider
+                | craft_aep::ParamKind::IntSlider
+                | craft_aep::ParamKind::Checkbox
+                | craft_aep::ParamKind::Angle
+        )
+    {
+        return None;
+    }
+    if let Some(prop) = v.stored().filter(|prop| prop.expression_enabled() == Some(true)) {
+        let body = clean_color_expression(&prop.expression()?)?;
+        if let Some(n) = decimal(body.as_bytes()).filter(|v| v.abs() <= 100000.) {
+            return Some(vec![(0, n)]);
+        }
+        let base = match v.recorded_value() {
+            Some(ParamValue::Number(n)) if n.is_finite() => Some(vec![(0, n)]),
+            _ => None,
+        };
+        return scalar_expression(p, owner, h, &body, depth + 1, left, base);
+    }
+    let n = match v.value()? {
+        ParamValue::Number(n) => n,
+        ParamValue::Bool(b) => {
+            if b {
+                1.
+            } else {
+                0.
+            }
+        }
+        _ => return None,
+    };
+    (n.abs() <= 100_000.).then_some(vec![(0, n)])
+}
+fn static_field<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, r: Reference<'_>) -> Result<ColorField<'f, 'a>, &'static str> {
     // Uniform color sources have no clock. The timing of other compositions
     // may differ, but no animated property is accepted on this path.
     let source = if let Some(which) = r.layer {
@@ -225,6 +318,10 @@ fn color_field<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, r: Reference<'
         p.effect_params(e).into_iter().filter(|v| v.index != 0 && (r.param.matches(v.index, Some(&v.name)) || r.param == Pick::Name(&v.match_name))),
     )
     .ok_or("color_param_reference")?;
+    Ok((source, field, index))
+}
+fn color_field<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, r: Reference<'_>) -> Result<ColorField<'f, 'a>, &'static str> {
+    let (source, field, index) = static_field(p, layer, r)?;
     if field.kind != craft_aep::ParamKind::Color {
         return Err("color_param_type");
     }
@@ -374,6 +471,134 @@ fn opacity_units(keys: &mut [(i32, f64)]) -> Option<()> {
         k.1 = (if percent { k.1 / 100. } else { k.1 }).clamp(0., 1.);
     }
     Some(())
+}
+
+// A bounded, direct transform opacity link can follow a layer on a shared
+// clock. Do not recurse through chains or infer opacity from another field.
+fn opacity_reference(body: &str) -> Option<(Option<&str>, Pick<'_>)> {
+    let (comp, tail) = if let Some(rest) = body.strip_prefix("comp") {
+        let (Pick::Name(name), tail) = argument(rest)? else {
+            return None;
+        };
+        (Some(name), tail)
+    } else {
+        (None, body.strip_prefix("thisComp")?)
+    };
+    let (pick, tail) = argument(tail.strip_prefix(".layer")?)?;
+    let tail = tail.strip_prefix('.')?;
+    let field = tail.strip_prefix("transform.").unwrap_or(tail);
+    matches!(field, "opacity" | "opacity.value").then_some((comp, pick))
+}
+
+pub(super) fn vector_opacity<'f, 'a>(
+    p: &Project<'f, 'a>,
+    layer: Layer<'f, 'a>,
+    h: &CompHeader,
+    prop: craft_aep::Property<'f, 'a>,
+    tags: &mut Vec<&'static str>,
+) -> Option<Track> {
+    let body = clean_color_expression(&prop.expression()?)?;
+    for (token, tag) in [
+        ("opacity", "vector_opacity_link"),
+        ("thisComp.", "vector_opacity_local"),
+        ("+", "vector_opacity_add"),
+        ("-", "vector_opacity_sub"),
+        ("/", "vector_opacity_div"),
+        ("=", "vector_opacity_assign"),
+        (";", "vector_opacity_seq"),
+        ("index", "vector_opacity_index"),
+        ("source", "vector_opacity_source"),
+        ("layer(", "vector_opacity_layer"),
+        ("Opacity", "vector_opacity_named"),
+        ("value", "vector_opacity_value"),
+        ("active", "vector_opacity_active"),
+        ("enabled", "vector_opacity_enabled"),
+        ("parent", "vector_opacity_parent"),
+        ("*", "vector_opacity_mul"),
+        ("transform", "vector_opacity_transform"),
+        ("?", "vector_opacity_ternary"),
+        ("comp(", "vector_opacity_comp"),
+    ] {
+        if body.contains(token) {
+            tags.push(tag);
+        }
+    }
+    let (comp, pick, expr) = opacity_expression(&body)?;
+    if expr != "value" {
+        tags.push("vector_opacity_arithmetic");
+    }
+    tags.push("vector_opacity_direct");
+    let (src, _) = owner(p, layer, h, comp, Some(pick))?;
+    let info = src.header()?;
+    if info.stretch_den == 0 || u32::try_from(info.stretch).ok() != Some(info.stretch_den) {
+        return None;
+    }
+    let PropNode::Property(field) = src.properties()?.find(&["ADBE Transform Group", "ADBE Opacity"])? else { return None };
+    if field.expression_enabled() == Some(true) {
+        if comp.is_some() {
+            return None;
+        }
+        tags.push("vector_opacity_dependency");
+    }
+    let delay = super::graph::timing::ticks(info.start, h.time_base.timescale).ok()?;
+    let mut source = group_opacity(p, src, h, field, delay, tags)?;
+    if expr == "value" {
+        return Some(source);
+    }
+    for (_, v) in &mut source {
+        *v *= 100.;
+    }
+    let mut values = numeric::project(
+        &expr,
+        (h.time_base.timescale, h.time_base.frame_duration, i32::try_from(h.duration_units).ok()?),
+        &mut None,
+        Some(source),
+        &[],
+        |_| None,
+    )?;
+    for (_, v) in &mut values {
+        *v = (*v / 100.).clamp(0., 1.);
+    }
+    Some(values)
+}
+
+fn opacity_expression(body: &str) -> Option<(Option<&str>, Pick<'_>, String)> {
+    if let Some((comp, pick)) = opacity_reference(body) {
+        return Some((comp, pick, "value".into()));
+    }
+    // Only one complete layer reference is allowed as input. Reject
+    // additional code and ambiguous selectors. Numeric evaluation
+    // still validates all arithmetic surrounding the reference.
+    let start = body.find("layer(")?;
+    let (before, ref_body) = body.split_at(start);
+    let before = before.strip_suffix("thisComp.").unwrap_or(before);
+    if before.contains("value") || before.ends_with('.') || before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    let (pick, tail) = argument(ref_body.strip_prefix("layer")?)?;
+    let tail = tail.strip_prefix('.')?;
+    let rest = tail.strip_prefix("transform.").unwrap_or(tail).strip_prefix("opacity")?;
+    let rest = rest.strip_prefix(".value").unwrap_or(rest);
+    if rest.contains("value") || rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.') {
+        return None;
+    }
+    let expr = format!("{before}value{rest}");
+    if expr.contains(['\'', '"', '`']) {
+        return None;
+    }
+    Some((None, pick, expr))
+}
+
+#[test]
+fn opacity_layer_reference_never_selects_another_property() {
+    assert_eq!(opacity_reference("thisComp.layer(2).transform.opacity"), Some((None, Pick::Index(2))));
+    assert_eq!(opacity_reference("comp('A').layer('B').opacity.value"), Some((Some("A"), Pick::Name("B"))));
+    assert_eq!(opacity_reference("thisComp.layer(2).transform.opacity*2"), None);
+    assert_eq!(opacity_reference("thisComp.layer(2).effect(1)(1)"), None);
+    assert_eq!(opacity_expression("100 - thisComp.layer(2).transform.opacity"), Some((None, Pick::Index(2), "100 - value".into())));
+    assert_eq!(opacity_expression("layer(2).opacity/3"), Some((None, Pick::Index(2), "value/3".into())));
+    assert!(opacity_expression("thisComp.layer(1).opacity+value").is_none());
+    assert!(opacity_expression("fake.layer(1).opacity").is_none());
 }
 
 pub(super) fn group_opacity<'f, 'a>(

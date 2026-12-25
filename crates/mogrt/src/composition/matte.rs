@@ -363,7 +363,7 @@ fn translated_bounds(groups: &[craft_aep::ShapeGroup]) -> Option<(XY, XY, f32)> 
     center.iter().all(|n| n.abs() <= 100_000.).then_some((size.value, center, color.value[0] as f32))
 }
 
-fn shape_features(l: craft_aep::Layer<'_, '_>, reasons: &mut Vec<&'static str>) {
+pub(super) fn shape_features(l: craft_aep::Layer<'_, '_>, reasons: &mut Vec<&'static str>) {
     use craft_aep::{PropNode, Property, ShapeItem};
     let groups = l.shape_groups();
     let mut tag = |v: &'static str| {

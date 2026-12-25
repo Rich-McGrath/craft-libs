@@ -174,6 +174,226 @@ pub(super) fn rectangle(layer: &craft_aep::Layer<'_, '_>) -> Option<Content> {
     Some(Content::Rectangle { size: size.value, fill, stroke, width })
 }
 
+impl Layer {
+    /// Compositing mode on a native vector graphic with a typed blend mode.
+    pub fn vector_blend(&self) -> Option<&'static str> {
+        self.literal.vector_blend
+    }
+}
+fn vector_blend(mode: BlendMode) -> Option<&'static str> {
+    match mode {
+        BlendMode::Add => Some("add"),
+        BlendMode::Screen => Some("screen"),
+        BlendMode::Overlay => Some("overlay"),
+        BlendMode::Multiply => Some("multiply"),
+        BlendMode::Difference => Some("difference"),
+        _ => None,
+    }
+}
+
+// The positions come from the original key samples. Preserve authored
+// holds. Temporal Bezier interpolation is approximated as linear, and
+// reported separately from the spatial Bezier curve which remains exact.
+fn vector_frames(
+    prop: craft_aep::Property<'_, '_>,
+    clock: u32,
+    count: usize,
+    literal: &mut super::literal::Inspection,
+) -> Result<Vec<(i32, bool)>, R> {
+    use craft_aep::Interpolation;
+    if clock == 0 || prop.time_scale() != Some(clock) {
+        return Err(R::TimingClock);
+    }
+    let list = prop.keys().ok_or(R::Animation)?;
+    if list.len() != count {
+        return Err(R::Animation);
+    }
+    let mut times = Vec::new();
+    for k in list.keyframes() {
+        let t = k.time_units().ok_or(R::Animation)?;
+        if t < 0 || times.last().is_some_and(|(last, _)| *last >= t) {
+            return Err(R::Animation);
+        }
+        for mode in [k.interpolation_in(), k.interpolation_out()] {
+            match mode {
+                Some(Interpolation::Bezier) => {
+                    literal.fx_channels.insert("vector_temporal_linear");
+                }
+                Some(Interpolation::Linear | Interpolation::Hold) => (),
+                _ => return Err(R::Animation),
+            }
+        }
+        times.push((t, k.interpolation_out() == Some(Interpolation::Hold)));
+    }
+    Ok(times)
+}
+
+type ContourKeys = Vec<(i32, Vec<[f64; 6]>)>;
+fn vector_keys(paths: &[craft_aep::ShapePath], times: Vec<(i32, bool)>, delay: i32, offset: [f64; 2]) -> Result<(ContourKeys, [f64; 2]), R> {
+    if times.len() != paths.len() {
+        return Err(R::Mask);
+    }
+    let mut keys: Vec<(i32, Vec<[f64; 6]>)> = vec![];
+    let mut held = false;
+    let mut extent = [0f64; 2];
+    for ((time, hold), s) in times.into_iter().zip(paths) {
+        let time = time.checked_add(delay).ok_or(R::TimingClock)?;
+        if let Some((last, prev)) = keys.last() {
+            if prev.len() != s.vertex_count() {
+                return Err(R::Mask);
+            }
+            if held && time.saturating_sub(*last) > 1 {
+                keys.push((time - 1, prev.clone()));
+            }
+        }
+        if (keys.len() + 1) * s.vertex_count() > 8192 {
+            return Err(R::Mask);
+        }
+        let mut points = super::masks::vertices(s, (1., 1.)).ok_or(R::Mask)?;
+        for point in &mut points {
+            for i in 0..2 {
+                point[i] += offset[i];
+                for n in [point[i], point[i] + point[i + 2], point[i] + point[i + 4]] {
+                    if n.abs() > 8192. || !n.is_finite() {
+                        return Err(R::Transform);
+                    }
+                    extent[i] = extent[i].max(n.abs());
+                }
+            }
+        }
+        keys.push((time, points));
+        held = hold;
+    }
+    if extent.iter().any(|n| *n <= 0.) || extent[0] * extent[1] * 4. > 16_777_216. {
+        return Err(R::Mask);
+    }
+    Ok((keys, extent))
+}
+
+fn vector_stroke<'f, 'a>(
+    p: &Project<'f, 'a>,
+    layer: craft_aep::Layer<'f, 'a>,
+    h: &CompHeader,
+    stroke: &craft_aep::Stroke,
+    literal: &mut super::literal::Inspection,
+) -> Option<([f32; 4], f64)> {
+    let PropNode::Group(props) =
+        layer.properties()?.find(&["ADBE Root Vectors Group", "ADBE Vector Group", "ADBE Vectors Group", "ADBE Vector Graphic - Stroke"])?
+    else {
+        return None;
+    };
+    let PropNode::Property(w) = props.get("ADBE Vector Stroke Width")? else { return None };
+    if w.is_animated() {
+        return None;
+    }
+    let mut color = match props.get("ADBE Vector Stroke Color") {
+        None if stroke.color.is_none() => {
+            // T4 verified the default white in the same Stroke group.
+            // A present but unreadable property must never take this path.
+            literal.fx_channels.insert("vector_stroke_default");
+            [1.; 4]
+        }
+        Some(PropNode::Property(c)) if !c.is_animated() && c.expression_enabled() == Some(true) => {
+            let (_, field, _) = super::controllers::linked_color(p, layer, &c.expression()?).ok()?;
+            color::static_color(&field)?
+        }
+        Some(PropNode::Property(c)) if !c.is_animated() => {
+            let c = stroke.color.as_ref()?;
+            if c.source != ValueSource::Stored {
+                return None;
+            }
+            rgba(c.value)?
+        }
+        _ => return None,
+    };
+    let width = if w.expression_enabled() == Some(true) {
+        super::controllers::linked_scalar(p, layer, h, &w.expression()?)?
+    } else {
+        let w = stroke.width.as_ref()?;
+        if w.source != ValueSource::Stored {
+            return None;
+        }
+        w.value
+    };
+    if let Some(op) = props.get("ADBE Vector Stroke Opacity") {
+        let PropNode::Property(op) = op else { return None };
+        let keys = super::controllers::group_opacity(p, layer, h, op, 0, &mut vec![])?;
+        let alpha = keys.first()?.1;
+        if !(0.0..=1.).contains(&alpha) || keys.iter().any(|k| k.1 != alpha) {
+            return None;
+        }
+        color[3] *= alpha as f32;
+    }
+    ((0.001..=1000.).contains(&width) && color[3] > 0.).then_some((color, width))
+}
+
+// A single closed contour is rendered as a bounded rectangle with a
+// matching layer-local mask. Shape paths use pixels, unlike solid masks.
+fn vector_plate<'f, 'a>(
+    p: &Project<'f, 'a>,
+    layer: craft_aep::Layer<'f, 'a>,
+    masks: &mut Vec<super::masks::Mask>,
+    h: &CompHeader,
+    delay: i32,
+    literal: &mut super::literal::Inspection,
+) -> Result<Content, R> {
+    let groups = layer.shape_groups();
+    let [g] = groups.as_slice() else {
+        return Err(R::LayerLimit);
+    };
+    if !masks.is_empty() || !matches!(g.position.source, ValueSource::Default | ValueSource::Stored) {
+        return Err(R::Transform);
+    }
+    let mut shapes = None;
+    let mut stroke_style = None;
+    let mut fill = None;
+    for item in &g.items {
+        match item {
+            ShapeItem::Path { paths, .. } if shapes.is_none() => shapes = Some(paths),
+            ShapeItem::Fill { color: Some(c), .. } if c.source == ValueSource::Stored && fill.is_none() => fill = rgba(c.value),
+            ShapeItem::Stroke { stroke, .. } if stroke_style.is_none() => {
+                stroke_style = vector_stroke(p, layer, h, stroke, literal);
+                if stroke_style.is_none() {
+                    literal.fx_channels.insert("vector_stroke_omitted");
+                }
+            }
+            ShapeItem::GradientFill { .. } => {
+                literal.fx_channels.insert("vector_gradient_omitted");
+            }
+            _ => return Err(R::Shape),
+        }
+    }
+    if fill.is_none() && stroke_style.is_none() {
+        return Err(R::Source);
+    }
+    let fill = fill.unwrap_or([0.; 4]);
+    if stroke_style.is_some() {
+        literal.fx_channels.insert("vector_native_stroke");
+    }
+    let (stroke, width) = stroke_style.unwrap_or(([0.; 4], 0.));
+    let paths = shapes.ok_or(R::Shape)?;
+    if !(1..=256).contains(&paths.len()) {
+        return Err(R::Mask);
+    }
+    let Some(PropNode::Other(oms)) = layer.properties().and_then(|g| {
+        g.find(&["ADBE Root Vectors Group", "ADBE Vector Group", "ADBE Vectors Group", "ADBE Vector Shape - Group", "ADBE Vector Shape"])
+    }) else {
+        return Err(R::Graph);
+    };
+    let prop = oms.child_list(b"tdbs").and_then(craft_aep::Property::from_chunk).ok_or(R::Graph)?;
+    if prop.expression_enabled() == Some(true) {
+        return Err(R::Expression);
+    }
+    let times = if prop.is_animated() { vector_frames(prop, h.time_base.timescale, paths.len(), literal)? } else { vec![(0, false)] };
+    let (keys, extent) = vector_keys(paths, times, delay, g.position.value)?;
+    literal.fx_channels.insert("vector_plate");
+    if keys.len() > 1 {
+        literal.fx_channels.insert("vector_plate_motion");
+    }
+    masks.push(super::masks::Mask { mode: "add", inverted: false, opacity: 1., feather: 0., expansion: 0., keys, edges: vec![] });
+    Ok(Content::Rectangle { size: extent.map(|x| x * 2.), fill, stroke, width })
+}
+
 pub(super) fn linear_keys<T>(
     layer: craft_aep::Layer<'_, '_>,
     source: ValueSource,
@@ -190,9 +410,7 @@ pub(super) fn linear_keys<T>(
 // Use only two explicit scalar followers with a common clock. A static
 // main channel on its own is never evidence of separated dimensions.
 pub(super) fn position_count(layer: craft_aep::Layer<'_, '_>, clock: u32, pos: &mut super::formula::Motion) -> usize {
-    if !pos.is_empty() {
-        return 1;
-    }
+    let leader = usize::from(!pos.is_empty());
     let axis = |name| {
         let PropNode::Property(p) = layer.properties()?.find(&["ADBE Transform Group", name])? else { return None };
         if p.dims() != Some(1) || p.expression_enabled() == Some(true) {
@@ -208,13 +426,27 @@ pub(super) fn position_count(layer: craft_aep::Layer<'_, '_>, clock: u32, pos: &
             (n.abs() <= 100_000.).then(|| (vec![(0, n)], 0))
         }
     };
-    let (Some((x, i)), Some((y, j))) = (axis("ADBE Position_0"), axis("ADBE Position_1")) else { return 0 };
-    if i + j == 0 {
-        return 0;
+    let (Some((x, i)), Some((y, j))) = (axis("ADBE Position_0"), axis("ADBE Position_1")) else { return leader };
+    merge_followers(pos, &x, &y, i + j)
+}
+
+fn merge_followers(pos: &mut super::formula::Motion, x: &[(i32, f64)], y: &[(i32, f64)], keyed: usize) -> usize {
+    let leader = usize::from(!pos.is_empty());
+    if keyed == 0 {
+        return leader;
     }
-    let Some(track) = join_positions(&x, &y) else { return 0 };
+    let Some(track) = join_positions(x, y) else { return leader };
+    // A spatial leader can remain present alongside separated curves.
+    // Prefer their independent timing in a partial projection only if
+    // they describe the same endpoints, never a conflicting placement.
+    let agrees = |a: &[f64; 2], b: &[f64; 2]| (a[0] - b[0]).abs() < 1e-4 && (a[1] - b[1]).abs() < 1e-4;
+    if let (Some(first), Some(last)) = (pos.first(), pos.last())
+        && (!agrees(&first.1, &track[0].1) || !agrees(&last.1, &track[track.len() - 1].1))
+    {
+        return leader;
+    }
     *pos = track;
-    i + j
+    keyed + leader
 }
 
 pub(super) fn join_positions(x: &[(i32, f64)], y: &[(i32, f64)]) -> Option<super::formula::Motion> {
@@ -298,7 +530,7 @@ pub(super) fn check(layer: craft_aep::Layer<'_, '_>, duration: Rational, clock: 
     if info.is_adjustment() {
         return Err(R::Adjustment);
     }
-    if info.blend_mode != BlendMode::Normal {
+    if info.blend_mode != BlendMode::Normal && !(partial && info.layer_type == LayerType::Shape && vector_blend(info.blend_mode).is_some()) {
         return Err(R::LayerBlend);
     }
     if !partial && info.parent_id.is_some() {
@@ -328,7 +560,7 @@ pub(super) fn convert(
     let opacity = tr.opacity_percent.value;
     let mut anchors = if tr.anchor_fraction.source == ValueSource::Default || stored_plate_anchor {
         vec![]
-    } else if partial && h.layer_type == LayerType::Text && tr.anchor_fraction.source != ValueSource::Unreadable {
+    } else if partial && matches!(h.layer_type, LayerType::Text | LayerType::Shape) && tr.anchor_fraction.source != ValueSource::Unreadable {
         linear_keys(layer, tr.anchor_fraction.source, "ADBE Anchor Point", |v| Some([*v.first()?, *v.get(1)?])).ok_or(R::TransformAnchor)?
     } else {
         return Err(R::TransformAnchor);
@@ -472,11 +704,21 @@ pub(super) fn convert(
             literal.skipped_animation |= partial && !fx.is_empty() && (shadow.is_none() || fx.len() > 1);
             Content::Text { value: d.text, face: d.font.ok_or(R::Text)?, size: d.font_size, fill: rgba(d.fill_argb).ok_or(R::Text)?, shadow }
         }
+        LayerType::Shape if fx.is_empty() && partial => match rectangle(&layer) {
+            Some(c) => c,
+            None => vector_plate(project, layer, &mut masks, comp, window.delay, &mut literal)?,
+        },
         LayerType::Shape if fx.is_empty() => rectangle(&layer).ok_or(R::Shape)?,
         LayerType::Shape => return Err(R::Effect),
         LayerType::Av => plate.ok_or(R::LayerType)?,
         _ => return Err(R::LayerType),
     };
+    if partial && h.layer_type == LayerType::Shape {
+        literal.vector_blend = vector_blend(h.blend_mode);
+        if literal.vector_blend.is_some() {
+            literal.fx_channels.insert("vector_composite");
+        }
+    }
     let mut result = Layer {
         masks,
         matte_loss: vec![],
@@ -502,6 +744,71 @@ pub(super) fn convert(
 
 #[cfg(test)]
 mod position_tests {
+    #[test]
+    fn contour_offsets_keep_handles_and_hold_frames() -> Result<(), super::R> {
+        let first = craft_aep::ShapePath {
+            bbox: [0., 0., 1., 1.],
+            closed_flag: 1,
+            open: false,
+            points: vec![[0., 0.], [0.5, 0.], [1., 0.5], [1., 1.], [0.5, 1.], [0., 0.25]],
+        };
+        let mut last = first.clone();
+        last.points[0][0] = 0.2;
+        let paths = [first, last];
+        let times = vec![(0, true), (15, false)];
+        let (keys, extent) = super::vector_keys(&paths, times.clone(), -2, [10., 20.])?;
+        assert_eq!(extent, [11., 21.]);
+        assert_eq!(keys[0].1[0], [10., 20., 0., 0.25, 0.5, 0.]);
+        assert_eq!((keys[0].0, keys[1].0, keys[2].0), (-2, 12, 13));
+        assert_eq!(keys[0].1, keys[1].1);
+        assert_ne!(keys[1].1, keys[2].1);
+        assert!(super::vector_keys(&paths, times.clone(), 0, [6000., 6000.]).is_err());
+        let mut bad = paths;
+        bad[1].open = true;
+        assert!(super::vector_keys(&bad, times, 0, [0., 0.]).is_err());
+        Ok(())
+    }
+    #[test]
+    fn tier_one_stroke_default_comes_from_absent_color() -> Result<(), super::R> {
+        use super::{Content, Project, PropNode, R};
+        let Some(dir) = craft_testkit::corpus::pinned(Some("CRAFT_MOGRT"), include_str!("../../tests/it/local.tsv")) else { return Ok(()) };
+        let data = std::fs::read(dir.join("04-no-controls.mogrt")).map_err(|_| R::Graph)?;
+        let report = crate::read(data.into(), &crate::Options::default()).map_err(|_| R::Graph)?;
+        let Some(crate::Project::Aep { bytes, .. }) = &report.template.project else { return Err(R::Graph) };
+        let file = craft_aep::parse(bytes).map_err(|_| R::Graph)?;
+        let p = Project::new(&file).ok_or(R::Graph)?;
+        let (id, comps) = crate::composition::graph::index(&p, &report.template).ok_or(R::Graph)?;
+        let layer = comps.get(&id).ok_or(R::Graph)?.layers().find(|l| super::rectangle(l).is_some()).ok_or(R::Shape)?;
+        let Some(PropNode::Group(stroke)) = layer
+            .properties()
+            .and_then(|g| g.find(&["ADBE Root Vectors Group", "ADBE Vector Group", "ADBE Vectors Group", "ADBE Vector Graphic - Stroke"]))
+        else {
+            return Err(R::Shape);
+        };
+        // T4's authored 2 px white stroke has an actual stroke group.
+        // Missing default color and unreadable data are different states.
+        assert!(stroke.get("ADBE Vector Stroke Color").is_none());
+        let Some(Content::Rectangle { stroke, width, .. }) = super::rectangle(&layer) else { return Err(R::Shape) };
+        assert_eq!((stroke, width), ([1.; 4], 2.));
+        Ok(())
+    }
+    #[test]
+    fn only_known_shape_composites_are_mapped() {
+        use super::{BlendMode, vector_blend};
+        assert_eq!(vector_blend(BlendMode::Screen), Some("screen"));
+        assert_eq!(vector_blend(BlendMode::Other(0)), None);
+        assert_eq!(vector_blend(BlendMode::Normal), None);
+    }
+
+    #[test]
+    fn one_keyed_follower_uses_the_other_static_axis() {
+        let mut pos = vec![(0, [10., 40.]), (10, [20., 40.])];
+        assert_eq!(super::merge_followers(&mut pos, &[(0, 0.)], &[(0, 0.)], 0), 1);
+        assert_eq!(super::merge_followers(&mut pos, &[(0, 10.), (10, 20.)], &[(0, 1.)], 1), 1);
+        assert_eq!(pos[0].1, [10., 40.]);
+        assert_eq!(super::merge_followers(&mut pos, &[(0, 10.), (5, 18.), (10, 20.)], &[(0, 40.)], 1), 2);
+        assert_eq!(pos, [(0, [10., 40.]), (5, [18., 40.]), (10, [20., 40.])]);
+    }
     #[test]
     fn solid_masks_use_source_coordinates_and_relative_handles() {
         let mut path = [[0., 0., 4., 8., -4., -8.], [1920., 1080., 0., 0., 0., 0.]];
