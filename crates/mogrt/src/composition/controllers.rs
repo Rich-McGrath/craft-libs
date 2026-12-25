@@ -149,7 +149,9 @@ pub(super) fn apply<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompH
         return;
     }
     let Some(group) = layer.properties() else { return };
-    let load = |name: &str| -> Option<Track> {
+    let mut key_failure = false;
+    let mut issue = None;
+    let mut load = |name: &str| -> Option<Track> {
         let PropNode::Property(prop) = (if name == "ADBE Time Remapping" { group.get(name) } else { group.find(&["ADBE Transform Group", name]) })?
         else {
             return None;
@@ -169,14 +171,27 @@ pub(super) fn apply<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompH
         let end = i32::try_from(h.duration_units).ok()?;
         let remap = name == "ADBE Time Remapping";
         let base = if remap && prop.is_animated() {
-            if prop.time_scale() == Some(clock) && layer.header()?.start.num == 0 { curves::keys(prop, |v| v.first().copied()) } else { None }
+            if prop.time_scale() == Some(clock) {
+                curves::keys(prop, |v| v.first().copied()).and_then(|mut keys| {
+                    let offset = super::graph::timing::ticks(layer.header()?.start, clock).ok()?;
+                    for key in &mut keys {
+                        key.0 = key.0.checked_add(offset)?;
+                    }
+                    Some(keys)
+                })
+            } else {
+                None
+            }
         } else if remap {
             prop.static_value().and_then(|v| v.first().copied()).map(|x| vec![(0, x)])
         } else {
             let tr = layer.transform(h.width.into(), h.height.into())?;
             Some(vec![(0, if name == "ADBE Opacity" { tr.opacity_percent.value } else { tr.rotation_degrees.value })])
         };
-        let expr = super::literal::key_symbols(body, prop, layer, h)?;
+        let Some(expr) = super::literal::key_symbols(body, prop, layer, h) else {
+            key_failure |= remap;
+            return None;
+        };
         let mut count = 0;
         let info = layer.header()?;
         let sec = |v: craft_aep::Rational| (v.den > 0).then(|| v.num as f64 / v.den as f64);
@@ -191,13 +206,18 @@ pub(super) fn apply<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompH
             ("thisComp.duration", f64::from(end) / f64::from(clock)),
             ("thisComp.frameDuration", f64::from(frame) / f64::from(clock)),
         ];
-        numeric::project(&expr, clock, frame, end, base, &symbols, |r| {
+        let mut local = None;
+        let result = numeric::project(&expr, (clock, frame, end), &mut local, base, &symbols, |r| {
             count += 1;
             if count > 8 {
                 return None;
             }
             read(p, layer, h, r)
-        })
+        });
+        if remap {
+            issue = local;
+        }
+        result
     };
     if !spatial_only {
         if scan.remap.is_none()
@@ -226,6 +246,10 @@ pub(super) fn apply<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompH
         scan.projected |= 4;
         scan.rotation = keys.first().map(|k| k.1);
         scan.rotation_keys = keys;
+    }
+    scan.sampling_issue = issue;
+    if key_failure {
+        scan.projected |= 128;
     }
 }
 #[cfg(test)]

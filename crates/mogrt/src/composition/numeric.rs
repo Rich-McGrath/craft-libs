@@ -28,6 +28,20 @@ fn checked(v: Values) -> Option<Values> {
 fn binary(op: &str, a: f64, b: f64) -> Option<f64> {
     let flag = |x: bool| if x { 1. } else { 0. };
     Some(match op {
+        "&&" => {
+            if a != 0. {
+                b
+            } else {
+                a
+            }
+        }
+        "||" => {
+            if a != 0. {
+                a
+            } else {
+                b
+            }
+        }
         "+" => a + b,
         "-" => a - b,
         "*" => a * b,
@@ -89,6 +103,9 @@ impl<'a, F: FnMut(Reference<'a>) -> Option<Track>> Formula<'a, '_, F> {
             let v = self.expr(0, d + 1)?;
             return self.take(")").then_some(v);
         }
+        if self.take("!") {
+            return Some(self.atom(d + 1)?.into_iter().map(|x| if x == 0. { 1. } else { 0. }).collect());
+        }
         if self.take("-") {
             return Some(self.atom(d + 1)?.into_iter().map(|n| -n).collect());
         }
@@ -133,7 +150,21 @@ impl<'a, F: FnMut(Reference<'a>) -> Option<Track>> Formula<'a, '_, F> {
     fn expr(&mut self, min: u8, d: u8) -> Option<Values> {
         let mut x = self.atom(d)?;
         loop {
-            let ops = [("<=", 1), (">=", 1), ("==", 1), ("!=", 1), ("<", 1), (">", 1), ("+", 2), ("-", 2), ("*", 3), ("/", 3), ("%", 3)];
+            let ops = [
+                ("||", 1),
+                ("&&", 2),
+                ("==", 3),
+                ("!=", 3),
+                ("<=", 4),
+                (">=", 4),
+                ("<", 4),
+                (">", 4),
+                ("+", 5),
+                ("-", 5),
+                ("*", 6),
+                ("/", 6),
+                ("%", 6),
+            ];
             let Some((op, rank)) = ops.into_iter().find(|(op, r)| *r >= min && self.rest.starts_with(*op)) else { break };
             self.take(op);
             let y = self.expr(rank + 1, d + 1)?;
@@ -159,6 +190,10 @@ impl<'a, F: FnMut(Reference<'a>) -> Option<Track>> Formula<'a, '_, F> {
             return None;
         }
         let block = self.take("{");
+        let count = self.inputs.len();
+        if block {
+            self.declarations()?;
+        }
         let result = if self.rest.strip_prefix("if").is_some_and(|s| s.trim_ascii_start().starts_with('(')) {
             self.take("if");
             if !self.take("(") {
@@ -169,19 +204,19 @@ impl<'a, F: FnMut(Reference<'a>) -> Option<Track>> Formula<'a, '_, F> {
                 return None;
             }
             let (yes_name, mut yes) = self.branch(depth + 1)?;
-            if !self.take("else") {
-                return None;
-            }
-            let (no_name, no) = self.branch(depth + 1)?;
-            if yes_name != no_name {
-                return None;
-            }
+            let (no_name, no) = if self.take("else") {
+                self.branch(depth + 1)?
+            } else {
+                let v = self.inputs.iter().find(|(n, _)| Some(*n) == yes_name)?;
+                (yes_name, v.1.clone())
+            };
+
             for (i, v) in yes.iter_mut().enumerate() {
                 if cond[i] == 0. {
                     *v = no[i];
                 }
             }
-            (yes_name, yes)
+            (if yes_name == no_name { yes_name } else { None }, yes)
         } else {
             let saved = self.rest;
             let target = self
@@ -197,9 +232,10 @@ impl<'a, F: FnMut(Reference<'a>) -> Option<Track>> Formula<'a, '_, F> {
         if block && !self.take("}") {
             return None;
         }
+        self.inputs.truncate(count);
         Some(result)
     }
-    fn compute(&mut self) -> Option<Values> {
+    fn declarations(&mut self) -> Option<()> {
         loop {
             let before = self.rest;
             let _ = self.take("var ") || self.take("let ") || self.take("const ");
@@ -214,18 +250,34 @@ impl<'a, F: FnMut(Reference<'a>) -> Option<Track>> Formula<'a, '_, F> {
             if key.contains('.')
                 || key.starts_with(|c: char| c.is_ascii_digit())
                 || matches!(key, "time" | "value" | "thisComp" | "thisLayer" | "effect" | "comp" | "key")
-                || self.inputs.len() >= 16
-                || self.inputs.iter().any(|(n, _)| *n == key)
+                || self.inputs.len() >= 24
             {
                 return None;
             }
+            let duplicate = self.inputs.iter().any(|(n, _)| *n == key);
             let v = self.expr(0, 0)?;
-            if !self.take(";") {
+            let semi = self.take(";");
+            if self.rest.is_empty() || self.rest.starts_with('}') {
+                self.rest = before;
+                break;
+            }
+            if duplicate {
                 return None;
+            }
+            if !semi {
+                let prefix = before.get(..before.len() - self.rest.len())?;
+                if !prefix.trim_end_matches([' ', '\t']).ends_with(['\n', '\r']) {
+                    return None;
+                }
             }
             self.inputs.push((key, v));
         }
+        Some(())
+    }
+    fn compute(&mut self) -> Option<Values> {
+        self.declarations()?;
         let (target, v) = self.branch(0)?;
+        self.take(";");
         if let Some(id) = target
             && !self.rest.is_empty()
             && self.name()? != id
@@ -239,18 +291,20 @@ impl<'a, F: FnMut(Reference<'a>) -> Option<Track>> Formula<'a, '_, F> {
 
 pub(super) fn project<'a>(
     s: &'a str,
-    clock: u32,
-    frame: u32,
-    end: i32,
+    clock_spec: (u32, u32, i32),
+    issue: &mut Option<&'static str>,
     base: Option<Track>,
     constants: &[(&'a str, f64)],
     lookup: impl FnMut(Reference<'a>) -> Option<Track>,
 ) -> Option<Track> {
+    let (clock, frame, end) = clock_spec;
+    *issue = Some("formula_input");
     if clock == 0 || frame == 0 || end <= 0 || s.len() > 4096 || s.contains("++") || s.contains("--") {
         return None;
     }
     let end = u32::try_from(end).ok()?;
     if end.div_ceil(frame) > 511 {
+        *issue = Some("formula_span");
         return None;
     }
     let times = (0..end).step_by(frame as usize).chain([end]).map(|i| (i as i32, f64::from(i) / f64::from(clock))).collect::<Vec<_>>();
@@ -264,7 +318,26 @@ pub(super) fn project<'a>(
     if let Some(v) = base {
         f.inputs.push(("value", times.iter().map(|(t, _)| at(&v, *t)).collect::<Option<_>>()?));
     }
-    let values = f.compute()?;
+    let Some(values) = f.compute() else {
+        *issue = Some(if f.budget == 0 {
+            "formula_budget"
+        } else if f.rest.is_empty() {
+            "formula_terminal"
+        } else {
+            match f.rest.as_bytes()[0] {
+                b')' | b'(' => "formula_group",
+                b'}' | b'{' => "formula_block",
+                b';' => "formula_statement",
+                b'[' | b']' => "formula_vector",
+                b'=' | b'<' | b'>' | b'!' => "formula_condition",
+                b',' => "formula_arguments",
+                b'+' | b'-' | b'*' | b'/' => "formula_arithmetic",
+                _ => "formula_binding",
+            }
+        });
+        return None;
+    };
+    *issue = None;
     if values.iter().any(|v| v.abs() > 100_000.) {
         return None;
     }
@@ -284,7 +357,7 @@ mod tests {
     use super::*;
     #[test]
     fn frame_clock_dependencies_and_limits() {
-        let run = |s: &str| project(s, 100, 25, 100, Some(vec![(0, 2.)]), &[], |_| Some(vec![(0, 4.), (100, 8.)]));
+        let run = |s: &str| project(s, (100, 25, 100), &mut None, Some(vec![(0, 2.)]), &[], |_| Some(vec![(0, 4.), (100, 8.)]));
         let v = run("var a = 2 * value; t = time + 1; ease(t,1,2,0,a)").unwrap_or_default();
         assert_eq!(v.first(), Some(&(0, 0.)));
         assert_eq!(v.get(1), Some(&(25, 0.625)));
@@ -293,10 +366,13 @@ mod tests {
         assert_eq!(run("var x=effect('speed')(1); x*2+1"), Some(vec![(0, 9.), (100, 17.)]));
         assert_eq!(run("if (time < 0.5) {t=1;} else {t=4;} t;"), run("time<0.5?1:4"));
         assert_eq!(run("if (time < 0.5) 1; else if(time<1) 4; else 4;"), run("time<0.5?1:4"));
+        assert_eq!(run("if(time >= 0 && time <= 1){var n=1; if (time < 0.5){linear(time,0,1,n,n)}else{4}}else{value}"), run("time<0.5?1:4"));
+        assert_eq!(run("a=2; if(a>0 && !0){x=linear(time,0,1,1,3);}else{value;}"), run("1 + time*2"));
+        assert_eq!(run("t=value; if(time<0.5){t=1;} t"), run("time<0.5?1:value"));
         for bad in ["time;alert(1)", "1/0", "a=b;b=1;a", "effect(0)(1)", "value++", "Math.random()", "let x=1; x=2; x", "1?1:bad()", "time.foo"] {
             assert!(run(bad).is_none())
         }
-        assert!(project("time", 600, 1, 600, None, &[], |_| None).is_none());
+        assert!(project("time", (600, 1, 600), &mut None, None, &[], |_| None).is_none());
         assert!(run(&format!("{}1{}", "(".repeat(100), ")".repeat(100))).is_none());
     }
 }
