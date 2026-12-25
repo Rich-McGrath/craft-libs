@@ -6,7 +6,7 @@ use craft_aep::{Comp, CompHeader, LayerType, Rational, ValueSource};
 use std::collections::{HashMap, HashSet};
 
 #[path = "parent.rs"]
-mod parent;
+pub(super) mod parent;
 #[path = "sampled.rs"]
 mod sampled;
 #[path = "timing.rs"]

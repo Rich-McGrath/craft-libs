@@ -26,7 +26,7 @@ pub(super) fn apply<'f, 'a>(
         }
         previous = Some(candidate);
     }
-    let rect = selected.and_then(|v| Rectangle::read(p, v, h, duration, matte.mode, true));
+    let rect = selected.and_then(|v| Rectangle::read(p, comp, v, h, duration, matte.mode, true));
     let omissions = if rect.is_some() { vec!["projection"] } else { describe(p, selected, h, matte.mode, true) };
     for l in out {
         if let Some(mask) = rect.as_ref().and_then(|r| r.project(l, h, duration)) {
@@ -95,6 +95,48 @@ fn translated_bounds(groups: &[craft_aep::ShapeGroup]) -> Option<(XY, XY, f32)> 
     center.iter().all(|n| n.abs() <= 100_000.).then_some((size.value, center, color.value[0] as f32))
 }
 
+fn shape_features(l: craft_aep::Layer<'_, '_>, reasons: &mut Vec<&'static str>) {
+    use craft_aep::{PropNode, Property, ShapeItem};
+    let groups = l.shape_groups();
+    let mut tag = |v: &'static str| {
+        if !reasons.contains(&v) {
+            reasons.push(v)
+        }
+    };
+    if groups.is_empty() {
+        tag("no_group")
+    }
+    if groups.len() > 1 {
+        tag("multiple_groups")
+    }
+    for g in groups.iter().take(16) {
+        for item in g.items.iter().take(16) {
+            tag(match item {
+                ShapeItem::Rect { size: Some(size), .. } if size.source == ValueSource::Keyframed => "animated_rectangle",
+                ShapeItem::Rect { .. } => "rectangle",
+                ShapeItem::Path { paths, .. } if paths.len() > 1 => "animated_path",
+                ShapeItem::Path { .. } => "path",
+                ShapeItem::Stroke { .. } => "stroke",
+                ShapeItem::Fill { color: None, .. } => "default_fill",
+                ShapeItem::Fill { .. } => "fill",
+                ShapeItem::GradientFill { .. } => "gradient",
+                ShapeItem::RoundCorners { .. } => "round_corners",
+                _ => "other_shape",
+            });
+        }
+    }
+    for (name, label) in [("ADBE Transform Group", "matte_transform_expression"), ("ADBE Root Vectors Group", "vector_expression")] {
+        if let Some(PropNode::Group(group)) = l.properties().and_then(|g| g.get(name))
+            && group
+                .chunk()
+                .descendants()
+                .any(|(_, n)| n.is_list(b"tdbs") && Property::from_chunk(n).is_some_and(|p| p.expression_enabled() == Some(true)))
+        {
+            tag(label);
+        }
+    }
+}
+
 fn describe<'f, 'a>(
     p: &Project<'f, 'a>,
     source: Option<craft_aep::Layer<'f, 'a>>,
@@ -125,7 +167,10 @@ fn describe<'f, 'a>(
         }
     }
     match info.layer_type {
-        LayerType::Shape => reasons.push(if layers::rectangle(&l).is_some() { "rectangle" } else { "shape" }),
+        LayerType::Shape => {
+            reasons.push("shape");
+            shape_features(l, &mut reasons);
+        }
         LayerType::Text => reasons.push("text"),
         LayerType::Av => {
             if let Some(comp) = p.layer_source(&l).and_then(|s| s.comp()) {
@@ -154,6 +199,7 @@ fn describe<'f, 'a>(
 
 type XY = [f64; 2];
 struct Rectangle {
+    parent: Option<Box<Layer>>,
     inner: Option<(i32, Box<Rectangle>)>,
     visible: Option<(i32, i32)>,
     center: XY,
@@ -185,9 +231,44 @@ fn pair(a: XY, b: XY, f: f64) -> XY {
     [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]
 }
 
+// The parent's position, scale and rotation are inherited. Parent effects
+// and opacity do not contribute to matte alpha.
+fn parent_frame<'f, 'a>(p: &Project<'f, 'a>, comp: &Comp<'f, 'a>, h: &CompHeader, duration: Rational, id: u32, pid: u32) -> Option<Layer> {
+    let mut frame = Layer {
+        matte_loss: vec![],
+        masks: vec![],
+        literal: Default::default(),
+        composition: 0,
+        alignment: 1,
+        positions: vec![],
+        rotations: vec![],
+        opacities: vec![],
+        id,
+        position: [0.; 2],
+        opacity: 100.,
+        rotation: 0.,
+        scale: 100.,
+        keys: vec![],
+        content: Content::Rectangle { size: [1.; 2], fill: [1.; 4], stroke: [0.; 4], width: 0. },
+    };
+    graph::parent::apply(p, comp, h, duration, id, pid, std::slice::from_mut(&mut frame)).ok()?;
+    if frame.omitted_parent_expression() || frame.omitted_animation() || !frame.omitted_channels().is_empty() {
+        return None;
+    }
+    Some(frame)
+}
+fn inherit(frame: &Layer, at: i32, point: XY) -> XY {
+    let v = |a: f64, b: f64, f: f64| a + (b - a) * f;
+    let sy = sample(&frame.keys, frame.scale, at, v) / 100.;
+    let sx = frame.horizontal_scale().map_or(sy, |w| sample(frame.horizontal_keys(), w, at, v) / 100.);
+    let offset = sample(&frame.positions, frame.position, at, pair);
+    let d = turn([point[0] * sx, point[1] * sy], sample(&frame.rotations, frame.rotation, at, v));
+    [offset[0] + d[0], offset[1] + d[1]]
+}
 impl Rectangle {
     fn read<'f, 'a>(
         p: &Project<'f, 'a>,
+        comp: &Comp<'f, 'a>,
         l: craft_aep::Layer<'f, 'a>,
         h: &CompHeader,
         duration: Rational,
@@ -200,7 +281,7 @@ impl Rectangle {
             _ => return None,
         };
         let info = l.header()?;
-        if info.parent_id.is_some()
+        if info.is_auto_oriented()
             || info.is_three_d()
             || info.is_null_object()
             || info.is_adjustment()
@@ -276,7 +357,9 @@ impl Rectangle {
         if !(0.0..=1.).contains(&opacity) {
             return None;
         }
+        let parent = if let Some(id) = info.parent_id { Some(Box::new(parent_frame(p, comp, h, duration, info.id, id)?)) } else { None };
         Some(Self {
+            parent,
             inner,
             visible: window.visible,
             center,
@@ -316,7 +399,7 @@ impl Rectangle {
                 child = Some(l);
             }
         }
-        Self::read(p, child?, &h, duration, MatteMode::Alpha, false)
+        Self::read(p, comp, child?, &h, duration, MatteMode::Alpha, false)
     }
     fn alpha(&self, t: i32) -> Option<f64> {
         if self.visible.is_some_and(|(a, b)| t < a || t >= b) {
@@ -348,6 +431,12 @@ impl Rectangle {
         for t in self.rotations.iter().chain(&self.opacities).map(|k| k.0).chain(self.scales.iter().chain(&self.positions).map(|k| k.0)) {
             add(t)?;
         }
+        if let Some(frame) = &self.parent {
+            for t in frame.keys.iter().chain(frame.horizontal_keys()).chain(&frame.rotations).map(|k| k.0).chain(frame.positions.iter().map(|k| k.0))
+            {
+                add(t)?;
+            }
+        }
         if let Some((d, child)) = &self.inner {
             child.times(*d, out)?;
         }
@@ -359,7 +448,13 @@ impl Rectangle {
         }
         let mut times = vec![0];
         self.times(0, &mut times)?;
-        if self.inner.is_some() || !self.rotations.is_empty() || !l.rotations.is_empty() || !l.keys.is_empty() || !l.horizontal_keys().is_empty() {
+        if self.parent.is_some()
+            || self.inner.is_some()
+            || !self.rotations.is_empty()
+            || !l.rotations.is_empty()
+            || !l.keys.is_empty()
+            || !l.horizontal_keys().is_empty()
+        {
             let step = usize::try_from(h.time_base.frame_duration).ok()?;
             let end = i32::try_from((i128::from(duration.num) * i128::from(h.time_base.timescale)).checked_div(i128::from(duration.den))?).ok()?;
             if step == 0 || end <= 0 || end as usize / step >= 512 {
@@ -432,7 +527,9 @@ impl Rectangle {
         let mut points = vec![];
         for [x, y] in self.local_corners(t)? {
             let a = turn([x * scale[0], y * scale[1]], rotation);
-            let b = turn([a[0] + pos[0] - origin[0], a[1] + pos[1] - origin[1]], -angle);
+            let pt = [a[0] + pos[0], a[1] + pos[1]];
+            let projected = self.parent.as_ref().map_or(pt, |p| inherit(p, t, pt));
+            let b = turn([projected[0] - origin[0], projected[1] - origin[1]], -angle);
             let (x, y) = (b[0] / sx, b[1] / sy);
             if !(x.abs() <= 100_000. && y.abs() <= 100_000.) {
                 return None;
@@ -445,6 +542,7 @@ impl Rectangle {
 #[test]
 fn matte_corners_follow_relative_position_and_scale() {
     let rect = Rectangle {
+        parent: None,
         inner: None,
         visible: None,
         center: [0., 0.],
@@ -489,6 +587,7 @@ fn trimmed_alpha_matte_preserves_opacity_curve_and_exclusive_out() -> Result<(),
         content: Content::Rectangle { size: [100., 80.], fill: [1.; 4], stroke: [0.; 4], width: 0. },
     };
     let mut rect = Rectangle {
+        parent: None,
         inner: None,
         visible: Some((20, 81)),
         center: [0., 0.],
@@ -531,11 +630,18 @@ fn single_plate_precomp_uses_child_bounds_and_outer_scale() -> Result<(), Reason
         let comp = p.all_items().into_iter().filter_map(|i| i.comp()).find(|c| c.name() == composition_hint).ok_or(Reason::Graph)?;
         let l = comp.layers().find(|l| l.header().is_some_and(|h| h.layer_type == LayerType::Av)).ok_or(Reason::Graph)?;
         let h = comp.header().ok_or(Reason::Graph)?;
+        let duration = comp.duration_ratio().ok_or(Reason::Graph)?;
+        let pid = l.header().ok_or(Reason::Graph)?.id;
+        let parent = parent_frame(&p, &comp, &h, duration, 0, pid).ok_or(Reason::ParentProjection)?;
+        assert_eq!(inherit(&parent, 0, [720., 450.]), [720., 450.]);
+        assert_eq!(inherit(&parent, 149 * 1024, [720., 450.]), [840., 495.]);
+        assert!(parent_frame(&p, &comp, &h, duration, pid, pid).is_none());
         assert_eq!(describe(&p, None, &h, MatteMode::Alpha, true), ["missing_source"]);
         let loss = describe(&p, Some(l), &h, MatteMode::Luma, true);
         assert!(loss.contains(&"precomp") && loss.contains(&"luma"));
         Ok::<_, Reason>(Rectangle::read(
             &p,
+            &comp,
             l,
             &comp.header().ok_or(Reason::Graph)?,
             comp.duration_ratio().ok_or(Reason::Graph)?,

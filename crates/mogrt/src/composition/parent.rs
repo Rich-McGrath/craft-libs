@@ -28,7 +28,7 @@ pub(super) fn expression_angles(
     Ok(a)
 }
 
-pub(super) fn apply<'f, 'a>(
+pub(in crate::composition) fn apply<'f, 'a>(
     p: &Project<'f, 'a>,
     comp: &Comp<'f, 'a>,
     h: &CompHeader,
