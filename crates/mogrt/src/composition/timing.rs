@@ -366,8 +366,8 @@ mod warp_tests {
             ("value + 0.5", [150., 150., 150.]),
         ] {
             let mut w = base.clone();
-            w.remap_expression(Remap::parse(expr, 100, Some(1.)).unwrap(), 100, span)?;
-            let warp = w.warp.as_ref().unwrap();
+            w.remap_expression(Remap::parse(expr, 100, Some(1.)).ok_or(R::TimingRemap)?, 100, span)?;
+            let warp = w.warp.as_ref().ok_or(R::TimingRemap)?;
             assert_eq!([warp.source(50)?, warp.source(150)?, warp.source(250)?], want);
             assert!(!w.remap);
             let mut keys = vec![(0, 0.), (500, 100.)];
@@ -380,17 +380,17 @@ mod warp_tests {
         full.delay = 0;
         full.remap = true;
         full.warp = Some(Warp::new(vec![(0, 0.), (400, 200.)], 0, 400)?);
-        full.remap_expression(Remap::parse("time", 100, None).unwrap(), 100, span)?;
-        assert_eq!(full.warp.unwrap().0, [(0, 0.), (400, 400.)]);
+        full.remap_expression(Remap::parse("time", 100, None).ok_or(R::TimingRemap)?, 100, span)?;
+        assert_eq!(full.warp.ok_or(R::TimingRemap)?.0, [(0, 0.), (400, 400.)]);
         let mut w = base;
         w.remap = true;
         w.warp = Some(Warp::new(vec![(50, 0.), (100, 140.), (250, 0.)], 50, 250)?);
-        w.remap_expression(Remap::parse("value + 0.5", 100, None).unwrap(), 100, span)?;
+        w.remap_expression(Remap::parse("value + 0.5", 100, None).ok_or(R::TimingRemap)?, 100, span)?;
         let expected = vec![(50, 50.), (100, 190.), (250, 50.)];
-        assert_eq!(w.warp.as_ref().unwrap().0, expected);
+        assert_eq!(w.warp.as_ref().ok_or(R::TimingRemap)?.0, expected);
         for invalid in ["time * 3", "value - 1", "-time"] {
-            assert!(w.remap_expression(Remap::parse(invalid, 100, None).unwrap(), 100, span).is_err());
-            assert_eq!(w.warp.as_ref().unwrap().0, expected);
+            assert!(w.remap_expression(Remap::parse(invalid, 100, None).ok_or(R::TimingRemap)?, 100, span).is_err());
+            assert_eq!(w.warp.as_ref().ok_or(R::TimingRemap)?.0, expected);
         }
         for invalid in ["time*time", "value/0", "time; run()", "foo(time)", "linear(time,0,1,value,2)", "value--1", "linear(time,0,1,0,2);eval()"] {
             assert!(Remap::parse(invalid, 100, None).is_none());
