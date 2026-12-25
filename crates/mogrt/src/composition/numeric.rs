@@ -1,0 +1,302 @@
+//! Pure scalar formula projection over the source frame clock.
+//! The only external inputs are bounded typed tracks. No script runtime,
+//! I/O, dynamic calls, user functions or iteration over expression text.
+use super::{Reference, Track, decimal, reference};
+type Values = Vec<f64>;
+
+struct Formula<'a, 'b, F> {
+    rest: &'a str,
+    budget: u16,
+    inputs: Vec<(&'a str, Values)>,
+    times: &'b [(i32, f64)],
+    step: f64,
+    lookup: F,
+}
+
+fn at(track: &Track, t: i32) -> Option<f64> {
+    let i = track.partition_point(|p| p.0 < t);
+    let &(a, x) = track.get(i.saturating_sub(1))?;
+    let Some(&(b, y)) = track.get(i) else { return Some(x) };
+    if i == 0 || b == t {
+        return Some(y);
+    }
+    Some(x + (y - x) * ((f64::from(t) - f64::from(a)) / (f64::from(b) - f64::from(a))))
+}
+fn checked(v: Values) -> Option<Values> {
+    v.iter().all(|n| n.abs() <= 1e9).then_some(v)
+}
+fn binary(op: &str, a: f64, b: f64) -> Option<f64> {
+    let flag = |x: bool| if x { 1. } else { 0. };
+    Some(match op {
+        "+" => a + b,
+        "-" => a - b,
+        "*" => a * b,
+        "/" if b != 0. => a / b,
+        "%" if b != 0. => a % b,
+        "<" => flag(a < b),
+        ">" => flag(a > b),
+        "<=" => flag(a <= b),
+        ">=" => flag(a >= b),
+        "==" => flag(a == b),
+        "!=" => flag(a != b),
+        _ => return None,
+    })
+}
+fn call(name: &str, v: &[f64], step: f64) -> Option<f64> {
+    Some(match (name, v) {
+        ("Math.min", [a, b]) => a.min(*b),
+        ("Math.max", [a, b]) => a.max(*b),
+        ("Math.abs", [a]) => a.abs(),
+        ("Math.round", [a]) => (a + 0.5).floor(),
+        ("Math.floor", [a]) => a.floor(),
+        ("Math.ceil", [a]) => a.ceil(),
+        ("Math.sin", [a]) => a.sin(),
+        ("Math.cos", [a]) => a.cos(),
+        ("framesToTime", [n]) => n * step,
+        ("clamp", [x, lo, hi]) if lo <= hi => x.clamp(*lo, *hi),
+        (op @ ("ease" | "linear"), [x, a, b]) => call(op, &[*x, 0., 1., *a, *b], step)?,
+        (op @ ("ease" | "linear"), [x, lo, hi, a, b]) if hi > lo => {
+            let t = ((x - lo) / (hi - lo)).clamp(0., 1.);
+            let u = if op == "linear" { t } else { t * t * (3. - 2. * t) };
+            a + (b - a) * u
+        }
+        _ => return None,
+    })
+}
+
+impl<'a, F: FnMut(Reference<'a>) -> Option<Track>> Formula<'a, '_, F> {
+    fn take(&mut self, s: &str) -> bool {
+        self.rest = self.rest.trim_ascii_start();
+        let Some(tail) = self.rest.strip_prefix(s) else { return false };
+        self.rest = tail.trim_ascii_start();
+        true
+    }
+    fn name(&mut self) -> Option<&'a str> {
+        let n = self.rest.as_bytes().iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_' || **c == b'.').count();
+        if n == 0 || n > 80 {
+            return None;
+        }
+        let (key, tail) = self.rest.split_at(n);
+        self.rest = tail.trim_ascii_start();
+        Some(key)
+    }
+    fn atom(&mut self, d: u8) -> Option<Values> {
+        if d > 16 {
+            return None;
+        }
+        self.budget = self.budget.checked_sub(1)?;
+        if self.take("(") {
+            let v = self.expr(0, d + 1)?;
+            return self.take(")").then_some(v);
+        }
+        if self.take("-") {
+            return Some(self.atom(d + 1)?.into_iter().map(|n| -n).collect());
+        }
+        if let Some((r, rest)) = reference(self.rest) {
+            let keys = (self.lookup)(r)?;
+            self.rest = rest;
+            return self.times.iter().map(|(t, _)| at(&keys, *t)).collect();
+        }
+        let name = self.name()?;
+        if self.take("(") {
+            let mut args = vec![self.expr(0, d + 1)?];
+            while self.take(",") {
+                if args.len() >= 5 {
+                    return None;
+                }
+                args.push(self.expr(0, d + 1)?);
+            }
+            if !self.take(")") {
+                return None;
+            }
+            let mut a = [0.; 5];
+            return checked(
+                (0..self.times.len())
+                    .map(|i| {
+                        for (j, v) in args.iter().enumerate() {
+                            a[j] = v[i];
+                        }
+                        call(name, &a[..args.len()], self.step)
+                    })
+                    .collect::<Option<_>>()?,
+            );
+        }
+        if let Some(x) = decimal(name.as_bytes()) {
+            return Some(vec![x; self.times.len()]);
+        }
+        match name {
+            "time" => Some(self.times.iter().map(|p| p.1).collect()),
+            "Math.PI" => Some(vec![std::f64::consts::PI; self.times.len()]),
+            _ => self.inputs.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone()),
+        }
+    }
+    fn expr(&mut self, min: u8, d: u8) -> Option<Values> {
+        let mut x = self.atom(d)?;
+        loop {
+            let ops = [("<=", 1), (">=", 1), ("==", 1), ("!=", 1), ("<", 1), (">", 1), ("+", 2), ("-", 2), ("*", 3), ("/", 3), ("%", 3)];
+            let Some((op, rank)) = ops.into_iter().find(|(op, r)| *r >= min && self.rest.starts_with(*op)) else { break };
+            self.take(op);
+            let y = self.expr(rank + 1, d + 1)?;
+            for (a, b) in x.iter_mut().zip(y) {
+                *a = binary(op, *a, b)?;
+            }
+            x = checked(x)?;
+        }
+        if min == 0 && self.take("?") {
+            let yes = self.expr(0, d + 1)?;
+            if !self.take(":") {
+                return None;
+            }
+            let no = self.expr(0, d + 1)?;
+            for (i, a) in x.iter_mut().enumerate() {
+                *a = if *a != 0. { yes[i] } else { no[i] };
+            }
+        }
+        Some(x)
+    }
+    fn branch(&mut self, depth: u8) -> Option<(Option<&'a str>, Values)> {
+        if depth > 8 {
+            return None;
+        }
+        let block = self.take("{");
+        let result = if self.rest.strip_prefix("if").is_some_and(|s| s.trim_ascii_start().starts_with('(')) {
+            self.take("if");
+            if !self.take("(") {
+                return None;
+            }
+            let cond = self.expr(0, 0)?;
+            if !self.take(")") {
+                return None;
+            }
+            let (yes_name, mut yes) = self.branch(depth + 1)?;
+            if !self.take("else") {
+                return None;
+            }
+            let (no_name, no) = self.branch(depth + 1)?;
+            if yes_name != no_name {
+                return None;
+            }
+            for (i, v) in yes.iter_mut().enumerate() {
+                if cond[i] == 0. {
+                    *v = no[i];
+                }
+            }
+            (yes_name, yes)
+        } else {
+            let saved = self.rest;
+            let target = self
+                .name()
+                .filter(|s| !s.contains('.') && !s.starts_with(|c: char| c.is_ascii_digit()) && !self.rest.starts_with("==") && self.take("="));
+            if target.is_none() {
+                self.rest = saved
+            }
+            let values = self.expr(0, 0)?;
+            self.take(";");
+            (target, values)
+        };
+        if block && !self.take("}") {
+            return None;
+        }
+        Some(result)
+    }
+    fn compute(&mut self) -> Option<Values> {
+        loop {
+            let before = self.rest;
+            let _ = self.take("var ") || self.take("let ") || self.take("const ");
+            let Some(key) = self.name() else {
+                self.rest = before;
+                break;
+            };
+            if self.rest.starts_with("==") || !self.take("=") {
+                self.rest = before;
+                break;
+            }
+            if key.contains('.')
+                || key.starts_with(|c: char| c.is_ascii_digit())
+                || matches!(key, "time" | "value" | "thisComp" | "thisLayer" | "effect" | "comp" | "key")
+                || self.inputs.len() >= 16
+                || self.inputs.iter().any(|(n, _)| *n == key)
+            {
+                return None;
+            }
+            let v = self.expr(0, 0)?;
+            if !self.take(";") {
+                return None;
+            }
+            self.inputs.push((key, v));
+        }
+        let (target, v) = self.branch(0)?;
+        if let Some(id) = target
+            && !self.rest.is_empty()
+            && self.name()? != id
+        {
+            return None;
+        }
+        self.take(";");
+        self.rest.is_empty().then_some(v)
+    }
+}
+
+pub(super) fn project<'a>(
+    s: &'a str,
+    clock: u32,
+    frame: u32,
+    end: i32,
+    base: Option<Track>,
+    constants: &[(&'a str, f64)],
+    lookup: impl FnMut(Reference<'a>) -> Option<Track>,
+) -> Option<Track> {
+    if clock == 0 || frame == 0 || end <= 0 || s.len() > 4096 || s.contains("++") || s.contains("--") {
+        return None;
+    }
+    let end = u32::try_from(end).ok()?;
+    if end.div_ceil(frame) > 511 {
+        return None;
+    }
+    let times = (0..end).step_by(frame as usize).chain([end]).map(|i| (i as i32, f64::from(i) / f64::from(clock))).collect::<Vec<_>>();
+    let mut f = Formula { rest: s.trim_ascii(), budget: 96, inputs: Vec::new(), times: &times, step: f64::from(frame) / f64::from(clock), lookup };
+    for &(name, x) in constants {
+        if !x.is_finite() {
+            return None;
+        }
+        f.inputs.push((name, vec![x; times.len()]));
+    }
+    if let Some(v) = base {
+        f.inputs.push(("value", times.iter().map(|(t, _)| at(&v, *t)).collect::<Option<_>>()?));
+    }
+    let values = f.compute()?;
+    if values.iter().any(|v| v.abs() > 100_000.) {
+        return None;
+    }
+    let mut result = Vec::new();
+    for (i, (t, _)) in times.iter().enumerate() {
+        if i > 0 && i + 1 < values.len() && (values[i] * 2. - values[i - 1] - values[i + 1]).abs() < 1e-10 && t - times[i - 1].0 == times[i + 1].0 - t
+        {
+            continue;
+        }
+        result.push((*t, values[i]));
+    }
+    Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn frame_clock_dependencies_and_limits() {
+        let run = |s: &str| project(s, 100, 25, 100, Some(vec![(0, 2.)]), &[], |_| Some(vec![(0, 4.), (100, 8.)]));
+        let v = run("var a = 2 * value; t = time + 1; ease(t,1,2,0,a)").unwrap_or_default();
+        assert_eq!(v.first(), Some(&(0, 0.)));
+        assert_eq!(v.get(1), Some(&(25, 0.625)));
+        assert_eq!(v.last(), Some(&(100, 4.)));
+        assert_eq!(run("time < 0.5 ? 1 : 4"), Some(vec![(0, 1.), (25, 1.), (50, 4.), (100, 4.)]));
+        assert_eq!(run("var x=effect('speed')(1); x*2+1"), Some(vec![(0, 9.), (100, 17.)]));
+        assert_eq!(run("if (time < 0.5) {t=1;} else {t=4;} t;"), run("time<0.5?1:4"));
+        assert_eq!(run("if (time < 0.5) 1; else if(time<1) 4; else 4;"), run("time<0.5?1:4"));
+        for bad in ["time;alert(1)", "1/0", "a=b;b=1;a", "effect(0)(1)", "value++", "Math.random()", "let x=1; x=2; x", "1?1:bad()", "time.foo"] {
+            assert!(run(bad).is_none())
+        }
+        assert!(project("time", 600, 1, 600, None, &[], |_| None).is_none());
+        assert!(run(&format!("{}1{}", "(".repeat(100), ")".repeat(100))).is_none());
+    }
+}

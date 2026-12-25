@@ -251,6 +251,7 @@ fn visit(
             if let Some(expr) = scan.remap.take()
                 && window.remap_expression(expr, h.time_base.timescale, nested.duration_ratio().ok_or(R::TimingSource)?).is_err()
             {
+                scan.projected = (scan.projected & !1) | 64;
                 scan.omit_remap();
             }
             if nh.time_base.timescale != h.time_base.timescale

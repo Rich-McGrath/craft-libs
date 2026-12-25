@@ -1,5 +1,7 @@
 //! Bounded scalar controller references, never an expression interpreter.
 //! Select only a unique typed parameter, never the first string match.
+#[path = "numeric.rs"]
+mod numeric;
 use super::{
     curves, formula,
     literal::{Inspection, Remap, decimal},
@@ -156,22 +158,72 @@ pub(super) fn apply<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompH
             return None;
         }
         let raw = prop.chunk().child(b"Utf8")?.bytes()?;
-        scalar(formula::body(raw)?, |r| read(p, layer, h, r))
+        let body = std::str::from_utf8(raw).ok()?.trim_ascii();
+        if body.len() > 4096 {
+            return None;
+        }
+        if let Some(v) = formula::body(raw).and_then(|expr| scalar(expr, |r| read(p, layer, h, r))) {
+            return Some(v);
+        }
+        let (clock, frame) = (h.time_base.timescale, h.time_base.frame_duration);
+        let end = i32::try_from(h.duration_units).ok()?;
+        let remap = name == "ADBE Time Remapping";
+        let base = if remap && prop.is_animated() {
+            if prop.time_scale() == Some(clock) && layer.header()?.start.num == 0 { curves::keys(prop, |v| v.first().copied()) } else { None }
+        } else if remap {
+            prop.static_value().and_then(|v| v.first().copied()).map(|x| vec![(0, x)])
+        } else {
+            let tr = layer.transform(h.width.into(), h.height.into())?;
+            Some(vec![(0, if name == "ADBE Opacity" { tr.opacity_percent.value } else { tr.rotation_degrees.value })])
+        };
+        let expr = super::literal::key_symbols(body, prop, layer, h)?;
+        let mut count = 0;
+        let info = layer.header()?;
+        let sec = |v: craft_aep::Rational| (v.den > 0).then(|| v.num as f64 / v.den as f64);
+        let (a, b, start) = (sec(info.in_point()?)?, sec(info.out_point()?)?, sec(info.start)?);
+        let symbols = [
+            ("inPoint", a),
+            ("outPoint", b),
+            ("startTime", start),
+            ("thisLayer.inPoint", a),
+            ("thisLayer.outPoint", b),
+            ("thisLayer.startTime", start),
+            ("thisComp.duration", f64::from(end) / f64::from(clock)),
+            ("thisComp.frameDuration", f64::from(frame) / f64::from(clock)),
+        ];
+        numeric::project(&expr, clock, frame, end, base, &symbols, |r| {
+            count += 1;
+            if count > 8 {
+                return None;
+            }
+            read(p, layer, h, r)
+        })
     };
     if !spatial_only {
-        if let Some(keys) = load("ADBE Time Remapping")
+        if scan.remap.is_none()
+            && let Some(keys) = load("ADBE Time Remapping")
             && keys.iter().all(|(_, v)| *v >= 0.)
         {
             scan.remap = Some(Remap::Ramp(keys));
+            scan.projected |= 1;
+        } else if scan.remap.is_none()
+            && matches!(group.get("ADBE Time Remapping"),Some(PropNode::Property(prop)) if prop.expression_enabled()==Some(true))
+        {
+            scan.projected |= 32;
         }
-        if let Some(keys) = load("ADBE Opacity")
+        if scan.opacity.is_none()
+            && let Some(keys) = load("ADBE Opacity")
             && keys.iter().all(|(_, v)| (0.0..=100.).contains(v))
         {
+            scan.projected |= 2;
             scan.opacity = keys.first().map(|k| k.1);
             scan.opacity_keys = keys;
         }
     }
-    if let Some(keys) = load("ADBE Rotate Z") {
+    if scan.rotation.is_none()
+        && let Some(keys) = load("ADBE Rotate Z")
+    {
+        scan.projected |= 4;
         scan.rotation = keys.first().map(|k| k.1);
         scan.rotation_keys = keys;
     }
