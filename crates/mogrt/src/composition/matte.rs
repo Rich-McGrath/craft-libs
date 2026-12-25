@@ -55,9 +55,84 @@ fn active_effects(layer: craft_aep::Layer<'_, '_>) -> bool {
     layer.header().is_none_or(|h| h.is_effects_enabled()) && layer.effects().iter().any(|fx| fx.enabled() != Some(false))
 }
 
+#[derive(Default)]
+struct PlateMotion {
+    sizes: super::formula::Motion,
+    group: super::formula::Motion,
+    offset: super::formula::Motion,
+}
+fn vector_curve(
+    node: Option<craft_aep::PropNode<'_, '_>>,
+    base: XY,
+    l: craft_aep::Layer<'_, '_>,
+    h: &CompHeader,
+    delay: i32,
+    omitted: &mut Vec<&'static str>,
+    label: &'static str,
+) -> Option<super::formula::Motion> {
+    use super::formula;
+    let Some(node) = node else { return Some(vec![]) };
+    let craft_aep::PropNode::Property(p) = node else { return None };
+    let mut keys = Vec::new();
+    if p.is_animated() {
+        if p.time_scale() != Some(h.time_base.timescale) {
+            return None;
+        }
+        keys = super::curves::keys(p, |v| Some([*v.first()?, *v.get(1)?]))?;
+        for (t, _) in &mut keys {
+            *t = t.checked_add(delay)?;
+        }
+    }
+    if p.expression_enabled() == Some(true) {
+        let raw = p.chunk().child(b"Utf8")?.bytes()?;
+        let parsed = formula::body(raw).and_then(|body| {
+            if body == "value" {
+                return Some(keys.clone());
+            }
+            if p.is_animated() && body.contains("value") {
+                return None;
+            }
+            let normalized = formula::clock_symbols(body, &l.header()?, h)?;
+            formula::position(&normalized, base, h)
+        });
+        if let Some(result) = parsed {
+            keys = result
+        } else {
+            if raw.len() > 65536 {
+                return None;
+            }
+            let hints = super::literal::expression_categories(std::str::from_utf8(raw).ok()?);
+            for tag in ["approximate_matte_bounds", label].into_iter().chain(hints) {
+                if !omitted.contains(&tag) {
+                    omitted.push(tag);
+                }
+            }
+        }
+    }
+    if keys.len() > 512 || keys.iter().any(|(_, xy)| xy.iter().any(|v| v.abs() > 100_000. || !v.is_finite())) {
+        return None;
+    }
+    if label != "size_expression" {
+        for (_, xy) in &mut keys {
+            xy[0] -= base[0];
+            xy[1] -= base[1];
+        }
+    } else if keys.iter().any(|(_, xy)| xy.iter().any(|v| !(0.0..=16384.).contains(v))) {
+        return None;
+    }
+    Some(keys)
+}
+
 // Preserve known offsets and stored bounds. Additional group properties
 // are flagged as approximate rather than interpreted as a transform.
-fn plates(l: craft_aep::Layer<'_, '_>, additional: &mut Vec<(XY, XY)>, omitted: &mut Vec<&'static str>) -> Option<(XY, XY, f32)> {
+fn plates(
+    l: craft_aep::Layer<'_, '_>,
+    h: &CompHeader,
+    delay: i32,
+    motions: &mut Vec<PlateMotion>,
+    additional: &mut Vec<(XY, XY)>,
+    omitted: &mut Vec<&'static str>,
+) -> Option<(XY, XY, f32)> {
     use craft_aep::PropNode;
     let PropNode::Group(root) = l.properties()?.get("ADBE Root Vectors Group")? else { return None };
     let entries = root.entries();
@@ -68,12 +143,17 @@ fn plates(l: craft_aep::Layer<'_, '_>, additional: &mut Vec<(XY, XY)>, omitted: 
     let mut first = None;
     for (group, g) in entries.iter().zip(&groups) {
         let mut shape = g.clone();
+        let mut motion = PlateMotion::default();
         if group.match_name != "ADBE Vector Group" {
             return None;
         }
         let PropNode::Group(v) = &group.node else { return None };
         if let Some(transform) = v.get("ADBE Vector Transform Group") {
             let PropNode::Group(transform) = transform else { return None };
+            motion.group = vector_curve(transform.get("ADBE Vector Position"), shape.position.value, l, h, delay, omitted, "group_expression")?;
+            if shape.position.source == ValueSource::Keyframed && !motion.group.is_empty() {
+                shape.position.source = ValueSource::Stored;
+            }
             if transform.entries().iter().any(|e| e.match_name != "ADBE Vector Position") {
                 for tag in ["approximate_matte_bounds", "group_transform"] {
                     if !omitted.contains(&tag) {
@@ -83,6 +163,18 @@ fn plates(l: craft_aep::Layer<'_, '_>, additional: &mut Vec<(XY, XY)>, omitted: 
             }
         }
         let PropNode::Group(contents) = v.get("ADBE Vectors Group")? else { return None };
+        let PropNode::Group(rect) = contents.get("ADBE Vector Shape - Rect")? else { return None };
+        let Some(craft_aep::ShapeItem::Rect { size: Some(size), .. }) = shape.items.first_mut() else { return None };
+        let Some(craft_aep::ShapeDetail::RectPosition { position, .. }) = shape.details.first_mut() else { return None };
+        motion.sizes = vector_curve(rect.get("ADBE Vector Rect Size"), size.value, l, h, delay, omitted, "size_expression")?;
+        motion.offset = vector_curve(rect.get("ADBE Vector Rect Position"), position.value, l, h, delay, omitted, "rect_position_expression")?;
+        if size.source == ValueSource::Keyframed && !motion.sizes.is_empty() {
+            size.source = ValueSource::Stored;
+        }
+        if position.source == ValueSource::Keyframed && !motion.offset.is_empty() {
+            position.source = ValueSource::Stored;
+        }
+        motions.push(motion);
         for entry in contents.entries() {
             let PropNode::Group(g) = entry.node else { return None };
             let allowed: &[&str] = match entry.match_name.as_str() {
@@ -280,6 +372,8 @@ fn describe<'f, 'a>(
 
 type XY = [f64; 2];
 struct Rectangle {
+    motions: Vec<PlateMotion>,
+    part: usize,
     additional: Vec<(XY, XY)>,
     omitted: Vec<&'static str>,
     parent: Option<Box<Layer>>,
@@ -413,6 +507,7 @@ impl Rectangle {
         let mut scan = super::literal::parent(l, h, false).ok()?;
         let mut omitted = Vec::new();
         let mut additional = Vec::new();
+        let mut motions = Vec::new();
         if scan.remap.is_some() {
             return None;
         }
@@ -422,11 +517,7 @@ impl Rectangle {
             }
             let mut tags = vec![];
             shape_features(l, &mut tags);
-            omitted.push("approximate_matte_bounds");
-            if !tags.contains(&"vector_expression") {
-                omitted.push("matte_auxiliary_motion");
-            }
-            omitted.extend(tags.into_iter().filter(|s| s.ends_with("_expression")));
+            omitted.extend(tags.into_iter().filter(|s| matches!(*s, "other_vector_expression" | "fill_expression")));
         }
         super::controllers::apply(p, l, h, &mut scan, false);
         if scan.animated != [positions.len(), scales.len(), rotations.len(), opacities.len()].iter().filter(|n| **n > 0).count() {
@@ -438,7 +529,9 @@ impl Rectangle {
         }
         let mut inner = None;
         let (size, center, alpha) = match info.layer_type {
-            LayerType::Shape if tr.anchor_fraction.source == ValueSource::Default => plates(l, &mut additional, &mut omitted)?,
+            LayerType::Shape if tr.anchor_fraction.source == ValueSource::Default => {
+                plates(l, h, window.delay, &mut motions, &mut additional, &mut omitted)?
+            }
             LayerType::Av => {
                 let (w, height) = p.layer_source_size(&l)?;
                 let size = [f64::from(w), f64::from(height)];
@@ -477,6 +570,8 @@ impl Rectangle {
         }
         let parent = if let Some(id) = info.parent_id { Some(Box::new(parent_frame(p, comp, h, duration, info.id, id)?)) } else { None };
         let mut r = Self {
+            motions,
+            part: 0,
             additional,
             omitted,
             parent,
@@ -597,6 +692,11 @@ impl Rectangle {
                 add(t)?;
             }
         }
+        if let Some(m) = self.motions.get(self.part) {
+            for (t, _) in m.sizes.iter().chain(&m.group).chain(&m.offset) {
+                add(*t)?;
+            }
+        }
         if let Some((d, child)) = &self.inner {
             child.times(*d, out)?;
         }
@@ -619,9 +719,11 @@ impl Rectangle {
         let saved = (self.size, self.center);
         let mut masks = vec![];
         let mut budget = 8192usize;
-        for plate in std::iter::once(saved).chain(self.additional.iter().copied()) {
+        for (index, plate) in std::iter::once(saved).chain(self.additional.iter().copied()).enumerate() {
+            self.part = index;
             (self.size, self.center) = plate;
             let projected = self.project(l, h, duration);
+            self.part = 0;
             (self.size, self.center) = saved;
             let mut mask = projected?;
             budget = budget.checked_sub(mask.keys.len() * 4)?;
@@ -639,6 +741,7 @@ impl Rectangle {
         let mut times = vec![0];
         self.times(0, &mut times)?;
         if self.parent.is_some()
+            || (!self.scales.is_empty() && !self.motions.is_empty())
             || self.inner.is_some()
             || !self.rotations.is_empty()
             || !l.rotations.is_empty()
@@ -688,7 +791,16 @@ impl Rectangle {
         })
     }
     fn local_corners(&self, t: i32) -> Option<[XY; 4]> {
-        let mut corners = [[0., 0.], [self.size[0], 0.], self.size, [0., self.size[1]]];
+        let (mut size, mut center) = (self.size, self.center);
+        if let Some(m) = self.motions.get(self.part) {
+            size = sample(&m.sizes, size, t, pair);
+            for curve in [&m.offset, &m.group] {
+                let delta = sample(curve, [0.; 2], t, pair);
+                center[0] += delta[0];
+                center[1] += delta[1];
+            }
+        }
+        let mut corners = [[0., 0.], [size[0], 0.], size, [0., size[1]]];
         if let Some((delay, child)) = &self.inner {
             let at = t.checked_sub(*delay)?;
             let position = sample(&child.positions, child.position, at, pair);
@@ -706,7 +818,7 @@ impl Rectangle {
         }
         for p in &mut corners {
             for (i, v) in p.iter_mut().enumerate() {
-                *v += self.center[i] - self.size[i] * 0.5;
+                *v += center[i] - size[i] * 0.5;
             }
         }
         Some(corners)
@@ -732,6 +844,8 @@ impl Rectangle {
 #[test]
 fn matte_corners_follow_relative_position_and_scale() {
     let rect = Rectangle {
+        motions: vec![],
+        part: 0,
         additional: vec![],
         omitted: vec![],
         parent: None,
@@ -779,6 +893,8 @@ fn trimmed_alpha_matte_preserves_opacity_curve_and_exclusive_out() -> Result<(),
         content: Content::Rectangle { size: [100., 80.], fill: [1.; 4], stroke: [0.; 4], width: 0. },
     };
     let mut rect = Rectangle {
+        motions: vec![],
+        part: 0,
         additional: vec![],
         omitted: vec![],
         parent: None,
@@ -860,7 +976,8 @@ fn single_plate_precomp_uses_child_bounds_and_outer_scale() -> Result<(), Reason
             .filter_map(|i| i.comp())
             .find_map(|c| c.layers().find(|l| l.header().is_some_and(|h| h.layer_type == LayerType::Shape)))
             .ok_or(Reason::Graph)?;
-        assert_eq!(plates(shape, &mut Vec::new(), &mut Vec::new()), Some(([480., 180.], [0., 0.], 1.)));
+        let h = p.all_items().into_iter().find_map(|v| v.comp()?.header()).ok_or(Reason::Graph)?;
+        assert_eq!(plates(shape, &h, 0, &mut Vec::new(), &mut Vec::new(), &mut Vec::new()), Some(([480., 180.], [0., 0.], 1.)));
         let mut groups = shape.shape_groups();
         let g = groups.first_mut().ok_or(Reason::Graph)?;
         g.position = craft_aep::Tracked { value: [110., -5.], source: ValueSource::Stored };
@@ -1001,5 +1118,58 @@ fn multiple_opaque_plates_form_a_union_or_its_complement() -> Result<(), Reason>
     assert!(m.project_all(l, &h, duration).ok_or(Reason::Matte)?.iter().all(|mask| mask.mode == "subtract"));
     m.opacity = 0.5;
     assert!(m.project_all(l, &h, duration).is_none());
+    Ok(())
+}
+
+#[test]
+fn rectangle_size_expression_preserves_authored_times_and_flags_unsupported_calls() -> Result<(), Reason> {
+    use craft_aep::{Body, Chunk};
+    // The same in-memory expression flag variation as the Native27 parent tests.
+    fn expression(children: &mut [Chunk<'static>], body: &[u8]) -> Option<()> {
+        for i in 0..children.len() {
+            if children[i].is(b"tdmn") && children[i].bytes()?.split(|v| *v == 0).next() == Some(b"ADBE Vector Rect Size") {
+                let node = children[i + 1..].iter_mut().find(|n| n.is_list(b"tdbs"))?;
+                let Body::List { children: pieces, .. } = &mut node.body else { return None };
+                let h = pieces.iter_mut().find(|n| n.is(b"tdb4"))?;
+                let Body::Data(data) = &mut h.body else { return None };
+                *data.to_mut().get_mut(120)? = 1;
+                pieces.push(Chunk::data(*b"Utf8", body.to_vec()));
+                return Some(());
+            }
+            if expression(children[i].children_mut(), body).is_some() {
+                return Some(());
+            }
+        }
+        None
+    }
+    let Some(dir) = craft_testkit::corpus::pinned(Some("CRAFT_MOGRT_NATIVE"), include_str!("../../tests/it/native.tsv")) else { return Ok(()) };
+    let data = std::fs::read(dir.join("Export4/Native27.mogrt")).map_err(|_| Reason::Graph)?;
+    let report = crate::read(data.into(), &crate::Options::default()).map_err(|_| Reason::Graph)?;
+    let Some(crate::Project::Aep { bytes, .. }) = &report.template.project else { return Err(Reason::Graph) };
+    for (expr, motion) in [("linear(time,0,2,[480,180],[120,60])", true), ("unsupportedCall()", false)] {
+        let mut f = craft_aep::parse(bytes).map_err(|_| Reason::Graph)?.into_owned();
+        expression(&mut f.chunks, expr.as_bytes()).ok_or(Reason::Graph)?;
+        let p = Project::new(&f).ok_or(Reason::Graph)?;
+        let comp = p
+            .all_items()
+            .into_iter()
+            .filter_map(|i| i.comp())
+            .find(|c| c.layers().any(|l| l.header().is_some_and(|h| h.layer_type == LayerType::Shape)))
+            .ok_or(Reason::Graph)?;
+        let layer = comp.layers().find(|l| l.header().is_some_and(|h| h.layer_type == LayerType::Shape)).ok_or(Reason::Graph)?;
+        let h = comp.header().ok_or(Reason::Graph)?;
+        let plate =
+            Rectangle::read(&p, &comp, layer, &h, comp.duration_ratio().ok_or(Reason::Graph)?, MatteMode::Alpha, true).ok_or(Reason::Matte)?;
+        assert_eq!(plate.local_corners(0).ok_or(Reason::Graph)?[0], [-240., -90.]);
+        let pt = plate.local_corners(30720).ok_or(Reason::Graph)?[0];
+        if motion {
+            assert_eq!(pt, [-150., -60.]);
+            assert!(plate.omitted.is_empty());
+        } else {
+            assert_eq!(pt, [-240., -90.]);
+            assert!(plate.omitted.contains(&"size_expression"));
+            assert!(plate.omitted.contains(&"approximate_matte_bounds"));
+        }
+    }
     Ok(())
 }
