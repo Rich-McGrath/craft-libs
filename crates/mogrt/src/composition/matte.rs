@@ -43,6 +43,58 @@ pub(super) fn apply<'f, 'a>(
     Ok(())
 }
 
+fn active_effects(layer: craft_aep::Layer<'_, '_>) -> bool {
+    layer.header().is_none_or(|h| h.is_effects_enabled()) && layer.effects().iter().any(|fx| fx.enabled() != Some(false))
+}
+
+// A translated fill-only plate can be expressed as a local rectangle.
+// Reject other authored group transforms rather than omitting their effect.
+fn translated_plate(l: craft_aep::Layer<'_, '_>) -> Option<(XY, XY, f32)> {
+    use craft_aep::PropNode;
+    let PropNode::Group(root) = l.properties()?.get("ADBE Root Vectors Group")? else { return None };
+    let entries = root.entries();
+    let [group] = entries.as_slice() else { return None };
+    if group.match_name != "ADBE Vector Group" {
+        return None;
+    }
+    let PropNode::Group(v) = &group.node else { return None };
+    if let Some(transform) = v.get("ADBE Vector Transform Group") {
+        let PropNode::Group(transform) = transform else { return None };
+        if transform.entries().iter().any(|e| e.match_name != "ADBE Vector Position") {
+            return None;
+        }
+    }
+    let PropNode::Group(contents) = v.get("ADBE Vectors Group")? else { return None };
+    for entry in contents.entries() {
+        let PropNode::Group(g) = entry.node else { return None };
+        let allowed: &[&str] = match entry.match_name.as_str() {
+            "ADBE Vector Shape - Rect" => &["ADBE Vector Rect Size", "ADBE Vector Rect Position"],
+            "ADBE Vector Graphic - Fill" => &["ADBE Vector Fill Color"],
+            _ => return None,
+        };
+        if g.entries().iter().any(|e| !allowed.contains(&e.match_name.as_str())) {
+            return None;
+        }
+    }
+    translated_bounds(&l.shape_groups())
+}
+fn translated_bounds(groups: &[craft_aep::ShapeGroup]) -> Option<(XY, XY, f32)> {
+    use craft_aep::{ShapeDetail, ShapeItem};
+    let [g] = groups else { return None };
+    let [ShapeItem::Rect { size: Some(size), .. }, ShapeItem::Fill { color: Some(color), .. }] = g.items.as_slice() else { return None };
+    let [ShapeDetail::RectPosition { item_index: 0, position }] = g.details.as_slice() else { return None };
+    if size.source != ValueSource::Stored
+        || color.source != ValueSource::Stored
+        || !size.value.iter().all(|n| (0.01..=16384.).contains(n))
+        || ![position.source, g.position.source].iter().all(|s| matches!(s, ValueSource::Default | ValueSource::Stored))
+        || !(0.0..=1.).contains(&color.value[0])
+    {
+        return None;
+    }
+    let center: XY = std::array::from_fn(|i| position.value[i] + g.position.value[i]);
+    center.iter().all(|n| n.abs() <= 100_000.).then_some((size.value, center, color.value[0] as f32))
+}
+
 fn describe<'f, 'a>(
     p: &Project<'f, 'a>,
     source: Option<craft_aep::Layer<'f, 'a>>,
@@ -63,7 +115,7 @@ fn describe<'f, 'a>(
         (info.is_three_d(), "3d"),
         (info.is_guide() || info.is_adjustment() || info.is_null_object(), "layer_flags"),
         (info.stretch_den == 0 || u32::try_from(info.stretch).ok() != Some(info.stretch_den), "stretch"),
-        (!l.effects().is_empty(), "effect"),
+        (active_effects(l), "effect"),
         (l.track_matte().is_some(), "chained_matte"),
         (!l.mask_atoms().is_empty(), "mask"),
         (super::literal::scan(l, false, false, false, h).is_none(), "expression_or_property"),
@@ -155,7 +207,7 @@ impl Rectangle {
             || info.is_guide()
             || info.stretch_den == 0
             || u32::try_from(info.stretch).ok() != Some(info.stretch_den)
-            || !l.effects().is_empty()
+            || active_effects(l)
             || l.track_matte().is_some()
             || !l.mask_atoms().is_empty()
         {
@@ -187,13 +239,11 @@ impl Rectangle {
         }
         let mut inner = None;
         let (size, center, alpha) = match info.layer_type {
-            LayerType::Shape if tr.anchor_fraction.source == ValueSource::Default => {
-                let Content::Rectangle { size, fill, width, .. } = layers::rectangle(&l)? else { return None };
-                if width != 0. {
-                    return None;
-                }
-                (size, [0., 0.], fill[3])
-            }
+            LayerType::Shape if tr.anchor_fraction.source == ValueSource::Default => match layers::rectangle(&l) {
+                Some(Content::Rectangle { size, fill, width: 0., .. }) => (size, [0., 0.], fill[3]),
+                None => translated_plate(l)?,
+                _ => return None,
+            },
             LayerType::Av => {
                 let (w, height) = p.layer_source_size(&l)?;
                 let size = [f64::from(w), f64::from(height)];
@@ -504,6 +554,21 @@ fn single_plate_precomp_uses_child_bounds_and_outer_scale() -> Result<(), Reason
             .filter_map(|i| i.comp())
             .find_map(|c| c.layers().find(|l| l.header().is_some_and(|h| h.layer_type == LayerType::Text)))
             .ok_or(Reason::Graph)?;
+        let shape = p
+            .all_items()
+            .into_iter()
+            .filter_map(|i| i.comp())
+            .find_map(|c| c.layers().find(|l| l.header().is_some_and(|h| h.layer_type == LayerType::Shape)))
+            .ok_or(Reason::Graph)?;
+        assert_eq!(translated_plate(shape), Some(([480., 180.], [0., 0.], 1.)));
+        let mut groups = shape.shape_groups();
+        let g = groups.first_mut().ok_or(Reason::Graph)?;
+        g.position = craft_aep::Tracked { value: [110., -5.], source: ValueSource::Stored };
+        let Some(craft_aep::ShapeDetail::RectPosition { position, .. }) = g.details.first_mut() else { return Err(Reason::Graph) };
+        *position = craft_aep::Tracked { value: [-30., 19.], source: ValueSource::Stored };
+        assert_eq!(translated_bounds(&groups), Some(([480., 180.], [80., 14.], 1.)));
+        groups[0].position.source = ValueSource::Keyframed;
+        assert!(translated_bounds(&groups).is_none());
         let body = l.chunk().child(b"ldta").ok_or(Reason::Graph)?.bytes().ok_or(Reason::Graph)?;
         body.as_ptr() as usize - input.as_ptr() as usize
     };
@@ -552,5 +617,26 @@ fn missing_source_diagnostic_survives_partial_text_projection() -> Result<(), Re
     let layer = c.layers.first().ok_or(Reason::Graph)?;
     assert!(layer.omitted_matte());
     assert_eq!(layer.matte_omissions(), ["missing_source"]);
+    Ok(())
+}
+#[test]
+fn disabled_shadow_does_not_block_plate_geometry() -> Result<(), Reason> {
+    let Some(dir) = craft_testkit::corpus::pinned(Some("CRAFT_MOGRT"), include_str!("../../tests/it/local.tsv")) else { return Ok(()) };
+    let data = std::fs::read(dir.join("01-lower-third.mogrt")).map_err(|_| Reason::Graph)?;
+    let report = crate::read(data.into(), &crate::Options::default()).map_err(|_| Reason::Graph)?;
+    let Some(crate::Project::Aep { bytes, .. }) = report.template.project else { return Err(Reason::Graph) };
+    let mut input = bytes.to_vec();
+    let inspect = |input: &[u8]| {
+        let f = craft_aep::parse(input).map_err(|_| Reason::Graph)?;
+        let p = Project::new(&f).ok_or(Reason::Graph)?;
+        let l = p.all_items().into_iter().filter_map(|i| i.comp()).find_map(|c| c.layers().find(|l| !l.effects().is_empty())).ok_or(Reason::Graph)?;
+        let body = l.chunk().child(b"ldta").ok_or(Reason::Graph)?.bytes().ok_or(Reason::Graph)?;
+        Ok::<_, Reason>((active_effects(l), body.as_ptr() as usize - input.as_ptr() as usize))
+    };
+    let (enabled, start) = inspect(&input)?;
+    assert!(enabled);
+    // Disable effects in a memory-only copy of the original T1 layer header.
+    input[start + 39] &= !4;
+    assert!(!inspect(&input)?.0);
     Ok(())
 }
