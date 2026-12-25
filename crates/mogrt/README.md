@@ -91,7 +91,11 @@ the separate import survey confirm these defaults and timing.
 The conversion is opt-in and bounded to 16 MiB of project input, 100000
 chunks, depth 48, 512 controls, 128 compositions, eight nested levels
 and 64 visible layers. Each supported transform accepts up to 512 linear keys.
-Same-clock full-length precompositions support translation and uniform scale.
+Same-clock full-length precompositions support static translation and uniform
+scale. A linear scale curve on a precomposition also moves each child about
+the parent's anchor. The reader emits position and scale keys at the parent
+key times. A varying parent scale combined with child position or scale
+keys falls outside this subset because their products need not be linear.
 Reject repeated references, cycles and ambiguous roots. Scope the panel to the
 root item and prefer CIF3, then CIF2, then CIFO, with no retry after a malformed
 panel. A legacy version flag allows compatible 1.x and 2.0–2.2 layouts through

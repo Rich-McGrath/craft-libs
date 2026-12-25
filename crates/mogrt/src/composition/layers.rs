@@ -85,6 +85,28 @@ fn linear_keys<T>(layer: craft_aep::Layer<'_, '_>, source: ValueSource, name: &s
     (out.len() == list.len()).then_some(out)
 }
 
+pub(super) fn scale_keys(layer: craft_aep::Layer<'_, '_>, source: ValueSource) -> Option<Vec<(i32, f64)>> {
+    linear_keys(layer, source, "ADBE Scale", |v| {
+        let x = *v.first()?;
+        ((0.0..=10.).contains(&x) && x == *v.get(1)?).then_some(x * 100.)
+    })
+}
+
+// An expression or extra animated property would invalidate the flattened curves.
+pub(super) fn animated_count(layer: craft_aep::Layer<'_, '_>) -> Option<usize> {
+    let mut animated = 0;
+    for (_, node) in layer.chunk().descendants() {
+        if node.is_list(b"tdbs") {
+            let p = Property::from_chunk(node)?;
+            if node.child(b"Utf8").is_some() {
+                return None;
+            }
+            animated += usize::from(p.is_animated());
+        }
+    }
+    Some(animated)
+}
+
 pub(super) fn convert(project: &Project<'_, '_>, layer: craft_aep::Layer<'_, '_>, comp: &CompHeader, duration: Rational) -> Option<Layer> {
     let h = layer.header()?;
     let end = h.out_relative;
@@ -120,20 +142,8 @@ pub(super) fn convert(project: &Project<'_, '_>, layer: craft_aep::Layer<'_, '_>
     {
         return None;
     }
-    let mut animated = 0;
-    for (_, node) in layer.chunk().descendants() {
-        if node.is_list(b"tdbs") {
-            let p = Property::from_chunk(node)?;
-            if node.child(b"Utf8").is_some() {
-                return None;
-            }
-            animated += usize::from(p.is_animated());
-        }
-    }
-    let keys = linear_keys(layer, tr.scale_percent.source, "ADBE Scale", |v| {
-        let x = *v.first()?;
-        ((0.0..=10.).contains(&x) && x == *v.get(1)?).then_some(x * 100.)
-    })?;
+    let animated = animated_count(layer)?;
+    let keys = scale_keys(layer, tr.scale_percent.source)?;
     let positions = linear_keys(layer, tr.position.source, "ADBE Position", |v| Some([*v.first()?, *v.get(1)?]))?;
     let rotations = linear_keys(layer, tr.rotation_degrees.source, "ADBE Rotate Z", |v| v.first().copied())?;
     let opacities =

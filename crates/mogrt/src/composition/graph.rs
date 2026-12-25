@@ -81,41 +81,23 @@ fn visit(p: &craft_aep::Project<'_, '_>, comps: &Index<'_, '_>, id: u32, seen: &
                 return None;
             }
             let t = layer.transform(h.width.into(), h.height.into())?;
-            if [t.scale_percent.source, t.position.source, t.opacity_percent.source, t.rotation_degrees.source, t.anchor_fraction.source]
+            if [t.position.source, t.opacity_percent.source, t.rotation_degrees.source, t.anchor_fraction.source]
                 .iter()
                 .any(|v| !matches!(v, ValueSource::Stored | ValueSource::Default))
+                || t.scale_percent.source == ValueSource::Unreadable
                 || t.rotation_degrees.value != 0.
                 || t.scale_percent.value[0] != t.scale_percent.value[1]
                 || t.opacity_percent.value != 100.
             {
                 return None;
             }
-            let scale = t.scale_percent.value[0] / 100.;
-            if !(0.001..=10.).contains(&scale) {
+            let keys = layers::scale_keys(layer, t.scale_percent.source)?;
+            if layers::animated_count(layer)? != usize::from(!keys.is_empty()) {
                 return None;
             }
             let a = t.anchor_px(nh.width.into(), nh.height.into());
-            let project = |pos: &mut [f64; 2]| {
-                for (i, x) in pos.iter_mut().enumerate() {
-                    *x = (*x - a[i]) * scale + t.position.value[i];
-                    if !x.is_finite() || x.abs() > 100_000. {
-                        return None;
-                    }
-                }
-                Some(())
-            };
             for mut l in visit(p, comps, child, seen, depth + 1)? {
-                project(&mut l.position)?;
-                for (_, pt) in &mut l.positions {
-                    project(pt)?
-                }
-                l.scale *= scale;
-                for (_, v) in &mut l.keys {
-                    *v *= scale
-                }
-                if l.scale > 1000. || l.keys.iter().any(|(_, v)| *v > 1000.) {
-                    return None;
-                }
+                project(&mut l, a, t.position.value, t.scale_percent.value[0], &keys)?;
                 out.push(l);
             }
         }
@@ -124,4 +106,100 @@ fn visit(p: &craft_aep::Project<'_, '_>, comps: &Index<'_, '_>, id: u32, seen: &
         }
     }
     Some(out)
+}
+
+/// A static child point follows the parent's scale around its source-space
+/// anchor. Both the resulting position and size are linear on each interval.
+fn project(l: &mut Layer, anchor: [f64; 3], origin: [f64; 3], percent: f64, keys: &[(i32, f64)]) -> Option<()> {
+    let point = |mut pos: [f64; 2], scale: f64| {
+        for (i, x) in pos.iter_mut().enumerate() {
+            *x = (*x - anchor[i]) * (scale / 100.) + origin[i];
+            if !x.is_finite() || x.abs() > 100_000. {
+                return None;
+            }
+        }
+        Some(pos)
+    };
+    let size = |v: f64, scale: f64| {
+        let result = v * (scale / 100.);
+        (0.0..=1000.).contains(&result).then_some(result)
+    };
+    if keys.is_empty() {
+        if !(0.1..=1000.).contains(&percent) {
+            return None;
+        }
+        for (_, pt) in &mut l.positions {
+            *pt = point(*pt, percent)?;
+        }
+        for (_, v) in &mut l.keys {
+            *v = size(*v, percent)?;
+        }
+    } else {
+        // Multiplying two varying curves can yield a quadratic. Never
+        // approximate it with a line between the endpoints.
+        if !l.keys.is_empty() || !l.positions.is_empty() {
+            return None;
+        }
+        for &(time, v) in keys {
+            l.positions.push((time, point(l.position, v)?));
+            l.keys.push((time, size(l.scale, v)?));
+        }
+    }
+    l.position = point(l.position, percent)?;
+    l.scale = size(l.scale, percent)?;
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Layer, project};
+    use crate::composition::Content;
+
+    fn child() -> Layer {
+        Layer {
+            composition: 2,
+            alignment: 1,
+            positions: vec![],
+            rotations: vec![],
+            opacities: vec![],
+            id: 17,
+            position: [1100., 500.],
+            opacity: 100.,
+            rotation: 0.,
+            scale: 80.,
+            keys: vec![],
+            content: Content::Rectangle { size: [100., 80.], fill: [1.; 4], stroke: [1.; 4], width: 2. },
+        }
+    }
+
+    #[test]
+    fn parent_scale_moves_off_axis_children_and_survives_an_outer_transform() {
+        let mut l = child();
+        let keys = [(0, 50.), (40, 100.), (60, 0.)];
+        assert!(project(&mut l, [960., 540., 0.], [400., 300., 0.], 50., &keys).is_some());
+        assert_eq!(l.position, [470., 280.]);
+        assert_eq!(l.scale, 40.);
+        assert_eq!(l.positions, [(0, [470., 280.]), (40, [540., 260.]), (60, [400., 300.])]);
+        assert!(project(&mut l, [400., 300., 0.], [0.; 3], 200., &[]).is_some());
+        assert_eq!(l.positions, [(0, [140., -40.]), (40, [280., -80.]), (60, [0., 0.])]);
+        assert_eq!(l.keys, [(0, 80.), (40, 160.), (60, 0.)]);
+        assert_eq!((l.composition, l.id), (2, 17));
+    }
+
+    #[test]
+    fn parent_scale_rejects_curve_products_and_out_of_bounds_results() {
+        let apply = |child: &mut Layer| project(child, [0.; 3], [0.; 3], 100., &[(0, 100.), (60, 200.)]);
+        let mut l = child();
+        l.keys.push((40, 100.));
+        assert!(apply(&mut l).is_none());
+        l.keys.clear();
+        l.positions.push((50, [400., 200.]));
+        assert!(apply(&mut l).is_none());
+        l.positions.clear();
+        l.scale = 501.;
+        assert!(apply(&mut l).is_none());
+        let mut l = child();
+        l.position = [0., -50001.];
+        assert!(apply(&mut l).is_none());
+    }
 }
