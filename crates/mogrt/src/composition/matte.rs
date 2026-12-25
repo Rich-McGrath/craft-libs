@@ -336,6 +336,7 @@ fn describe<'f, 'a>(
     }
     for (blocked, tag) in [
         (info.parent_id.is_some(), "parent"),
+        (info.is_auto_oriented(), "matte_orientation"),
         (info.is_three_d(), "3d"),
         (info.is_guide() || info.is_adjustment() || info.is_null_object(), "layer_flags"),
         (info.stretch_den == 0 || u32::try_from(info.stretch).ok() != Some(info.stretch_den), "stretch"),
@@ -438,10 +439,21 @@ fn parent_frame<'f, 'a>(p: &Project<'f, 'a>, comp: &Comp<'f, 'a>, h: &CompHeader
         content: Content::Rectangle { size: [1.; 2], fill: [1.; 4], stroke: [0.; 4], width: 0. },
     };
     graph::parent::apply(p, comp, h, duration, id, pid, std::slice::from_mut(&mut frame)).ok()?;
-    if frame.omitted_parent_expression() || frame.omitted_animation() || !frame.omitted_channels().is_empty() {
+    Some(frame)
+}
+fn parent_tags(frame: &Layer) -> Option<Vec<&'static str>> {
+    let mut labels = frame.omitted_channels();
+    if !frame.omitted_parent_expression() && !frame.omitted_animation() && labels.is_empty() {
+        return Some(labels);
+    }
+    if !labels.iter().all(|label| label.starts_with("expr_") || label.starts_with("scale_") || matches!(*label, "scale" | "orientation"))
+        || !(labels.contains(&"scale_text") || labels.contains(&"orientation"))
+        || (frame.keys.iter().all(|k| k.1 == 0.) && frame.scale == 0.)
+    {
         return None;
     }
-    Some(frame)
+    labels.extend(["approximate_matte_bounds", "matte_parent_expression"]);
+    Some(labels)
 }
 fn inherit(frame: &Layer, at: i32, point: XY) -> XY {
     let v = |a: f64, b: f64, f: f64| a + (b - a) * f;
@@ -486,8 +498,7 @@ impl Rectangle {
         };
         let info = l.header()?;
         *stage = "matte_layer";
-        if info.is_auto_oriented()
-            || info.is_three_d()
+        if info.is_three_d()
             || info.is_null_object()
             || info.is_adjustment()
             || info.is_guide()
@@ -521,6 +532,9 @@ impl Rectangle {
         *stage = "matte_expression";
         let mut scan = super::literal::parent(l, h, false).ok()?;
         let mut omitted = Vec::new();
+        if info.is_auto_oriented() {
+            omitted.extend(["matte_orientation", "approximate_matte_bounds"]);
+        }
         let mut additional = Vec::new();
         let mut motions = Vec::new();
         if scan.remap.is_some() {
@@ -598,7 +612,14 @@ impl Rectangle {
             return None;
         }
         *stage = "matte_parent";
-        let parent = if let Some(id) = info.parent_id { Some(Box::new(parent_frame(p, comp, h, duration, info.id, id)?)) } else { None };
+        let parent = if let Some(id) = info.parent_id {
+            let frame = parent_frame(p, comp, h, duration, info.id, id)?;
+            *stage = "matte_parent_channels";
+            omitted.extend(parent_tags(&frame)?);
+            Some(Box::new(frame))
+        } else {
+            None
+        };
         let mut r = Self {
             motions,
             part: 0,
@@ -1023,6 +1044,20 @@ fn single_plate_precomp_uses_child_bounds_and_outer_scale() -> Result<(), Reason
     // Only the eye switch on the in-memory text layer changes.
     input[offset + 39] &= !1;
     let mut plate = read(&input)?.ok_or(Reason::Matte)?;
+    let orientation = {
+        let file = craft_aep::parse(&input).map_err(|_| Reason::Graph)?;
+        let project = Project::new(&file).ok_or(Reason::Graph)?;
+        let comp = project.all_items().into_iter().filter_map(|i| i.comp()).find(|c| c.name() == composition_hint).ok_or(Reason::Graph)?;
+        let layer = comp.layers().next().ok_or(Reason::Graph)?;
+        let body = layer.chunk().child(b"ldta").ok_or(Reason::Graph)?.bytes().ok_or(Reason::Graph)?;
+        body.as_ptr() as usize - input.as_ptr() as usize + 38
+    };
+    input[orientation] |= 0x40;
+    let oriented = read(&input)?.ok_or(Reason::Matte)?;
+    assert!(oriented.omitted.contains(&"matte_orientation"));
+    assert!(oriented.omitted.contains(&"approximate_matte_bounds"));
+    assert!(!plate.omitted.contains(&"matte_orientation"));
+    assert_eq!(oriented.scales, plate.scales);
     for (t, corner) in [(0, [720., 450.]), (149 * 1024, [840., 495.])] {
         let pos = sample(&plate.positions, plate.position, t, pair);
         let points = plate.vertices([0.; 2], pos, [1.; 2], 0., t).ok_or(Reason::Graph)?;
@@ -1156,9 +1191,9 @@ fn multiple_opaque_plates_form_a_union_or_its_complement() -> Result<(), Reason>
 fn rectangle_size_expression_preserves_authored_times_and_flags_unsupported_calls() -> Result<(), Reason> {
     use craft_aep::{Body, Chunk};
     // The same in-memory expression flag variation as the Native27 parent tests.
-    fn expression(children: &mut [Chunk<'static>], body: &[u8]) -> Option<()> {
+    fn expression(children: &mut [Chunk<'static>], name: &[u8], body: &[u8]) -> Option<()> {
         for i in 0..children.len() {
-            if children[i].is(b"tdmn") && children[i].bytes()?.split(|v| *v == 0).next() == Some(b"ADBE Vector Rect Size") {
+            if children[i].is(b"tdmn") && children[i].bytes()?.split(|v| *v == 0).next() == Some(name) {
                 let node = children[i + 1..].iter_mut().find(|n| n.is_list(b"tdbs"))?;
                 let Body::List { children: pieces, .. } = &mut node.body else { return None };
                 let h = pieces.iter_mut().find(|n| n.is(b"tdb4"))?;
@@ -1167,7 +1202,7 @@ fn rectangle_size_expression_preserves_authored_times_and_flags_unsupported_call
                 pieces.push(Chunk::data(*b"Utf8", body.to_vec()));
                 return Some(());
             }
-            if expression(children[i].children_mut(), body).is_some() {
+            if expression(children[i].children_mut(), name, body).is_some() {
                 return Some(());
             }
         }
@@ -1179,7 +1214,7 @@ fn rectangle_size_expression_preserves_authored_times_and_flags_unsupported_call
     let Some(crate::Project::Aep { bytes, .. }) = &report.template.project else { return Err(Reason::Graph) };
     for (expr, motion) in [("linear(time,0,2,[480,180],[120,60])", true), ("unsupportedCall()", false)] {
         let mut f = craft_aep::parse(bytes).map_err(|_| Reason::Graph)?.into_owned();
-        expression(&mut f.chunks, expr.as_bytes()).ok_or(Reason::Graph)?;
+        expression(&mut f.chunks, b"ADBE Vector Rect Size", expr.as_bytes()).ok_or(Reason::Graph)?;
         let p = Project::new(&f).ok_or(Reason::Graph)?;
         let comp = p
             .all_items()
@@ -1202,5 +1237,26 @@ fn rectangle_size_expression_preserves_authored_times_and_flags_unsupported_call
             assert!(plate.omitted.contains(&"approximate_matte_bounds"));
         }
     }
+    let mut f = craft_aep::parse(bytes).map_err(|_| Reason::Graph)?.into_owned();
+    fn attach_to_precomp(c: &mut Chunk<'static>) -> bool {
+        if c.child(b"ldta").and_then(|h| h.bytes()).is_some_and(|b| b.get(131) == Some(&0)) {
+            return expression(c.children_mut(), b"ADBE Scale", b"[thisLayer.sourceRectAtTime().width,100]").is_some();
+        }
+        c.children_mut().iter_mut().any(attach_to_precomp)
+    }
+    assert!(f.chunks.iter_mut().any(attach_to_precomp));
+    let p = Project::new(&f).ok_or(Reason::Graph)?;
+    let comp = p
+        .all_items()
+        .into_iter()
+        .filter_map(|i| i.comp())
+        .find(|c| c.layers().any(|l| l.header().is_some_and(|h| h.layer_type == LayerType::Av)))
+        .ok_or(Reason::Graph)?;
+    let pid = comp.layers().next().and_then(|l| l.header()).ok_or(Reason::Graph)?.id;
+    let parent = parent_frame(&p, &comp, &comp.header().ok_or(Reason::Graph)?, comp.duration_ratio().ok_or(Reason::Graph)?, 0, pid)
+        .ok_or(Reason::ParentProjection)?;
+    let tags = parent_tags(&parent).ok_or(Reason::Matte)?;
+    assert!(tags.contains(&"scale_text") && tags.contains(&"approximate_matte_bounds"), "{tags:?}");
+    assert_eq!(inherit(&parent, 149 * 1024, [720., 450.]), [840., 495.]);
     Ok(())
 }
