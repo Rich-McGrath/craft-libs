@@ -528,6 +528,7 @@ mod tests {
     fn child() -> Layer {
         Layer {
             masks: vec![],
+            matte_loss: vec![],
             literal: Default::default(),
             composition: 2,
             alignment: 1,

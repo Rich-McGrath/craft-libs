@@ -27,14 +27,77 @@ pub(super) fn apply<'f, 'a>(
         previous = Some(candidate);
     }
     let rect = selected.and_then(|v| Rectangle::read(p, v, h, duration, matte.mode, true));
+    let omissions = if rect.is_some() { vec!["projection"] } else { describe(p, selected, h, matte.mode, true) };
     for l in out {
         if let Some(mask) = rect.as_ref().and_then(|r| r.project(l, h, duration)) {
             l.masks.push(mask);
         } else {
             l.literal.skipped_matte = true;
+            for &category in &omissions {
+                if !l.matte_loss.contains(&category) {
+                    l.matte_loss.push(category);
+                }
+            }
         }
     }
     Ok(())
+}
+
+fn describe<'f, 'a>(
+    p: &Project<'f, 'a>,
+    source: Option<craft_aep::Layer<'f, 'a>>,
+    h: &CompHeader,
+    mode: MatteMode,
+    nested: bool,
+) -> Vec<&'static str> {
+    let Some(l) = source else { return vec!["missing_source"] };
+    let Some(info) = l.header() else { return vec!["header"] };
+    let mut reasons = Vec::new();
+    match mode {
+        MatteMode::Alpha | MatteMode::AlphaInverted => (),
+        MatteMode::Luma | MatteMode::LumaInverted => reasons.push("luma"),
+        _ => reasons.push("mode"),
+    }
+    for (blocked, tag) in [
+        (info.parent_id.is_some(), "parent"),
+        (info.is_three_d(), "3d"),
+        (info.is_guide() || info.is_adjustment() || info.is_null_object(), "layer_flags"),
+        (info.stretch_den == 0 || u32::try_from(info.stretch).ok() != Some(info.stretch_den), "stretch"),
+        (!l.effects().is_empty(), "effect"),
+        (l.track_matte().is_some(), "chained_matte"),
+        (!l.mask_atoms().is_empty(), "mask"),
+        (super::literal::scan(l, false, false, false, h).is_none(), "expression_or_property"),
+    ] {
+        if blocked {
+            reasons.push(tag);
+        }
+    }
+    match info.layer_type {
+        LayerType::Shape => reasons.push(if layers::rectangle(&l).is_some() { "rectangle" } else { "shape" }),
+        LayerType::Text => reasons.push("text"),
+        LayerType::Av => {
+            if let Some(comp) = p.layer_source(&l).and_then(|s| s.comp()) {
+                reasons.push("precomp");
+                if nested && let Some(ch) = comp.header() {
+                    let mut active = comp.layers().take(129).filter(|v| v.header().is_some_and(|i| i.is_enabled() && !i.is_guide()));
+                    match (active.next(), active.next()) {
+                        (None, _) => reasons.push("empty_precomp"),
+                        (Some(v), None) => reasons.extend(describe(p, Some(v), &ch, MatteMode::Alpha, false)),
+                        _ => reasons.push("multiple_layers"),
+                    }
+                }
+            } else if p.layer_source(&l).and_then(|s| s.footage()?.solid_argb).is_some() {
+                reasons.push("solid")
+            } else {
+                reasons.push("media")
+            }
+        }
+        _ => reasons.push("source_type"),
+    }
+    if reasons.len() == 1 && matches!(reasons[0], "solid" | "rectangle") {
+        reasons.push("geometry_or_timing");
+    }
+    reasons
 }
 
 type XY = [f64; 2];
@@ -360,6 +423,7 @@ fn trimmed_alpha_matte_preserves_opacity_curve_and_exclusive_out() -> Result<(),
     let d = Rational { num: 1, den: 1 };
     let receiver = Layer {
         masks: vec![],
+        matte_loss: vec![],
         literal: Default::default(),
         composition: 1,
         alignment: 1,
@@ -416,6 +480,10 @@ fn single_plate_precomp_uses_child_bounds_and_outer_scale() -> Result<(), Reason
         let p = Project::new(&f).ok_or(Reason::Graph)?;
         let comp = p.all_items().into_iter().filter_map(|i| i.comp()).find(|c| c.name() == composition_hint).ok_or(Reason::Graph)?;
         let l = comp.layers().find(|l| l.header().is_some_and(|h| h.layer_type == LayerType::Av)).ok_or(Reason::Graph)?;
+        let h = comp.header().ok_or(Reason::Graph)?;
+        assert_eq!(describe(&p, None, &h, MatteMode::Alpha, true), ["missing_source"]);
+        let loss = describe(&p, Some(l), &h, MatteMode::Luma, true);
+        assert!(loss.contains(&"precomp") && loss.contains(&"luma"));
         Ok::<_, Reason>(Rectangle::read(
             &p,
             l,
@@ -462,5 +530,27 @@ fn single_plate_precomp_uses_child_bounds_and_outer_scale() -> Result<(), Reason
     let (_, child) = plate.inner.as_mut().ok_or(Reason::Matte)?;
     child.rotation = 45.;
     assert!(plate.local_corners(60).is_none());
+    Ok(())
+}
+#[test]
+fn missing_source_diagnostic_survives_partial_text_projection() -> Result<(), Reason> {
+    let Some(dir) = craft_testkit::corpus::pinned(Some("CRAFT_MOGRT_NATIVE"), include_str!("../../tests/it/native.tsv")) else { return Ok(()) };
+    let data = std::fs::read(dir.join("Export4/Native27.mogrt")).map_err(|_| Reason::Graph)?;
+    let mut report = crate::read(data.into(), &crate::Options::default()).map_err(|_| Reason::Graph)?;
+    let Some(crate::Project::Aep { bytes, composition_hint, .. }) = &mut report.template.project else { return Err(Reason::Graph) };
+    let offset = {
+        let f = craft_aep::parse(bytes).map_err(|_| Reason::Graph)?;
+        let p = Project::new(&f).ok_or(Reason::Graph)?;
+        let c = p.all_items().into_iter().filter_map(|i| i.comp()).find(|c| c.name() == *composition_hint).ok_or(Reason::Graph)?;
+        let layer = c.layers().next().ok_or(Reason::Graph)?;
+        let body = layer.chunk().child(b"ldta").ok_or(Reason::Graph)?.bytes().ok_or(Reason::Graph)?;
+        body.as_ptr() as usize - bytes.as_ptr() as usize
+    };
+    // Activate alpha on the topmost layer, with no explicit matte ID.
+    std::sync::Arc::make_mut(bytes)[offset + 107] = 1;
+    let c = super::text_tracks(&report).ok_or(Reason::Graph)?;
+    let layer = c.layers.first().ok_or(Reason::Graph)?;
+    assert!(layer.omitted_matte());
+    assert_eq!(layer.matte_omissions(), ["missing_source"]);
     Ok(())
 }

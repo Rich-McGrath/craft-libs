@@ -351,6 +351,7 @@ pub(super) fn convert(
     };
     let mut result = Layer {
         masks,
+        matte_loss: vec![],
         literal,
         composition: 0,
         alignment,

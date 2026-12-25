@@ -61,6 +61,7 @@ impl Composition {
 #[non_exhaustive]
 pub struct Layer {
     pub masks: Vec<masks::Mask>,
+    matte_loss: Vec<&'static str>,
     literal: literal::Inspection,
     pub composition: u32,
     pub alignment: u32,
@@ -77,6 +78,11 @@ pub struct Layer {
     pub content: Content,
 }
 impl Layer {
+    /// Bounded source categories and blocking conditions for omitted track mattes.
+    /// No asset labels, identifiers or expression text are included.
+    pub fn matte_omissions(&self) -> &[&'static str] {
+        &self.matte_loss
+    }
     pub fn omitted_matte(&self) -> bool {
         self.literal.skipped_matte
     }
