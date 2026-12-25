@@ -115,6 +115,17 @@ impl<'a, F: FnMut(Reference<'a>) -> Option<Track>> Formula<'a, '_, F> {
             return self.times.iter().map(|(t, _)| at(&keys, *t)).collect();
         }
         let name = self.name()?;
+        if name == "value" && self.take("[") {
+            let component = match self.name()? {
+                "0" => "value.x",
+                "1" => "value.y",
+                _ => return None,
+            };
+            if !self.take("]") {
+                return None;
+            }
+            return self.inputs.iter().find(|(n, _)| *n == component).map(|(_, v)| v.clone());
+        }
         if self.take("(") {
             let mut args = vec![self.expr(0, d + 1)?];
             while self.take(",") {
@@ -379,7 +390,7 @@ pub(super) fn pair(
                     return None;
                 }
             }
-            '[' | ']' => return None,
+            '[' | ']' => {} // Only value[0] and value[1] are accepted by atom().
             _ => {}
         }
     }
@@ -389,7 +400,7 @@ pub(super) fn pair(
     let i = split?;
     let mut axis = |part: &str, j: usize| {
         let src = format!("{prefix}{part}");
-        let mut track = project(&src, clock, &mut None, None, &[], &mut lookup)?;
+        let mut track = project(&src, clock, &mut None, None, &[("value.x", base[0]), ("value.y", base[1])], &mut lookup)?;
         if add {
             for k in &mut track {
                 k.1 += base[j];
@@ -406,6 +417,8 @@ mod tests {
     fn paired_controls_share_one_clock() {
         let v = pair("var s=effect(1)(1); value + [s,linear(time,0,1,10,20)]", (100, 25, 100), [20., 40.], |_| Some(vec![(0, 5.), (100, 10.)]));
         assert_eq!(v, Some(vec![(0, [25., 50.]), (100, [30., 60.])]));
+        assert_eq!(pair("x=value[0]; [x+time,value[1]*2]", (100, 25, 100), [5., 4.], |_| None), Some(vec![(0, [5., 8.]), (100, [6., 8.])]));
+        assert!(pair("[value[2],value[1]]", (100, 25, 100), [0.; 2], |_| None).is_none());
         assert!(pair("[1,2,3]", (100, 1, 100), [0.; 2], |_| None).is_none());
     }
     #[test]
