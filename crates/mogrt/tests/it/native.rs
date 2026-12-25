@@ -70,6 +70,9 @@ fn detailed_failure_distinguishes_geometry_controls_and_source_bytes() {
     };
     report.template.items[0].id.push('x');
     check(&report, Reason::Panel);
+    report.template.duration.as_mut().unwrap().numerator += 1;
+    check(&report, Reason::Duration);
+    report.template.duration.as_mut().unwrap().numerator -= 1;
     report.template.frame.as_mut().unwrap().width += 1;
     check(&report, Reason::Geometry);
     report.template.project = None;
@@ -86,6 +89,11 @@ fn partial_text_keeps_only_unambiguous_defaults_in_the_right_coordinate_space() 
     let id = c.controls.keys().next().unwrap();
     assert_eq!(c.layers[0].opacity, 62.5);
     assert!(text_styles(&root).contains_key(id));
+    let bound = root.template.items.iter_mut().find(|i| i.id == *id).unwrap();
+    let craft_mogrt::Role::Editable { default: craft_mogrt::Value::Text(text), .. } = &mut bound.role else { panic!("text") };
+    *text = "Alternate default".into();
+    assert!(text_styles(&root).contains_key(id));
+    assert!(text_tracks(&root).unwrap().controls.contains_key(id));
     let mut duplicate = root.template.items.iter().find(|i| i.id == *id).unwrap().clone();
     duplicate.id.push_str("_ambiguous");
     root.template.items.push(duplicate);
@@ -93,6 +101,9 @@ fn partial_text_keeps_only_unambiguous_defaults_in_the_right_coordinate_space() 
     assert!(text_styles(&root).is_empty());
 
     let Some(nested) = original("Export4/Native27.mogrt") else { return };
-    assert!(text_tracks(&nested).is_none());
+    let projected = text_tracks(&nested).unwrap();
+    assert_eq!(projected.layers.len(), 1);
+    assert!(!projected.layers[0].positions.is_empty());
+    assert_eq!(projected.layers[0].positions, decode(&nested).unwrap().layers[0].positions);
     assert!(text_styles(&nested).values().any(|c| matches!(c, Content::Text { value, size:96.,.. } if value=="Orbit")));
 }

@@ -129,7 +129,8 @@ nondecimal notation, expressions on other properties, masks and mattes.
 T1 and Expression28 establish editable root text, including shadow and literal
 opacity. Native27 demonstrates child text whose local position cannot be used
 as a root position. When strict conversion fails, callers can request text
-tracks or typography alone. These are partial results. Only unique nonempty
+tracks or typography alone. A valid text binding takes precedence over matching layer text.
+Native27 also checks projection of the nested text track through its parent scale. These are partial results. Only unique nonempty
 published defaults match, with no layer-name guesses or script execution.
 The reader preserves the strict failure stage and reports the first specific
 reason through `decode_detailed`. A successful partial match does not establish

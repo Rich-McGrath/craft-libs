@@ -33,9 +33,26 @@ fn inputs(report: &ReadReport) -> Option<(&[u8], HashMap<&str, &str>)> {
     Some((bytes, fields.into_iter().filter_map(|(k, id)| Some((k, id?))).collect()))
 }
 
+// Resolve only the published text channels, independent of other effects.
+// T1 supplies both text and unrelated effect controls. Native27 supplies a
+// text binding across a composition boundary.
+fn linked(project: &craft_aep::Project<'_, '_>, source: &crate::Template) -> Option<HashMap<String, Target>> {
+    let (root, _) = graph::index(project, source)?;
+    let item = project.all_items().into_iter().find(|i| i.id() == Some(root) && i.comp().is_some())?;
+    super::bindings::text(item.chunk(), source)
+}
+
+fn matching<'a>(links: Option<&'a HashMap<String, Target>>, fields: &HashMap<&str, &'a str>, comp: u32, layer: u32, text: &str) -> Option<&'a str> {
+    if let Some(bindings) = links {
+        let (id, _) = bindings.iter().find(|(_, t)| t.composition == comp && t.layer == layer)?;
+        return fields.values().any(|v| *v == id).then_some(id.as_str());
+    }
+    fields.get(text).copied()
+}
+
 const LIMITS: craft_aep::Limits = craft_aep::Limits { max_depth: 48, max_chunks: 100_000 };
 
-/// Only recover full-duration root text layers with supported transforms.
+/// Recover root text and fully projected children with supported transforms.
 /// The resulting subset is never an assertion of full visual compatibility.
 pub fn text_tracks(report: &ReadReport) -> Option<Composition> {
     let (bytes, fields) = inputs(report)?;
@@ -57,6 +74,22 @@ pub fn text_tracks(report: &ReadReport) -> Option<Composition> {
     {
         return None;
     }
+    let links = linked(&project, source);
+    if let Some(bindings) = &links
+        && let Ok(all) = graph::flatten(&project, &comps, root)
+    {
+        let mut projected = Vec::new();
+        let mut controls = HashMap::new();
+        for l in all {
+            let Content::Text { value, .. } = &l.content else { continue };
+            let Some(id) = matching(Some(bindings), &fields, l.composition, l.id, value) else { continue };
+            controls.insert(id.to_owned(), *bindings.get(id)?);
+            projected.push(l);
+        }
+        if !projected.is_empty() {
+            return Some(Composition { layers: projected, controls, timescale: h.time_base.timescale });
+        }
+    }
     let mut ids = HashSet::new();
     let mut seen = HashSet::new();
     let mut tracks = vec![];
@@ -70,7 +103,7 @@ pub fn text_tracks(report: &ReadReport) -> Option<Composition> {
             continue;
         }
         let Some(d) = l.text_document() else { continue };
-        let Some(&id) = fields.get(d.text.as_str()) else { continue };
+        let Some(id) = matching(links.as_ref(), &fields, root, info.id, &d.text) else { continue };
         if !seen.insert(id) {
             return None;
         }
@@ -94,7 +127,14 @@ fn styles(report: &ReadReport) -> Option<HashMap<String, Content>> {
     let mut result = HashMap::new();
     let mut seen = HashSet::new();
     let mut count = 0;
-    for c in project.all_items().into_iter().filter_map(|i| i.comp()) {
+    let links = linked(&project, &report.template);
+    let mut comps = HashSet::new();
+    for item in project.all_items() {
+        let Some(c) = item.comp() else { continue };
+        let cid = item.id()?;
+        if !comps.insert(cid) || comps.len() > 128 {
+            return None;
+        }
         for l in c.layers() {
             count += 1;
             if count > 1024 {
@@ -105,7 +145,7 @@ fn styles(report: &ReadReport) -> Option<HashMap<String, Content>> {
                 continue;
             }
             let Some(d) = l.text_document() else { continue };
-            let Some(&id) = fields.get(d.text.as_str()) else { continue };
+            let Some(id) = matching(links.as_ref(), &fields, cid, h.id, &d.text) else { continue };
             if !seen.insert(id) {
                 result.remove(id);
                 continue;

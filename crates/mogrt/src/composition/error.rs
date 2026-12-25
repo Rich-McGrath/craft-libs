@@ -25,6 +25,7 @@ pub enum Reason {
     ProjectLimit,
     Root,
     Geometry,
+    Duration,
     Panel,
     Target,
     Channel,
@@ -64,6 +65,7 @@ impl Reason {
             Self::ProjectLimit => "project_limit",
             Self::Root => "root",
             Self::Geometry => "geometry",
+            Self::Duration => "duration",
             Self::Panel => "panel",
             Self::Target => "target",
             Self::Channel => "channel",
@@ -94,7 +96,7 @@ impl From<Reason> for DecodeError {
         let stage = match reason {
             Author | Diagnostics | Version | Control | Metadata | MissingProject | AmbiguousProject | Payload | Font => Unsupported::Metadata,
             ProjectBytes | ProjectLimit => Unsupported::Project,
-            Root | Geometry => Unsupported::Composition,
+            Root | Geometry | Duration => Unsupported::Composition,
             Panel | Target | Channel => Unsupported::Binding,
             Graph | LayerHeader | LayerLimit | LayerType | Mask | Matte | Timing | Composite | Transform | Animation | Expression | Shape | Text
             | Effect | Source | NestedTransform | Empty => Unsupported::Layer,

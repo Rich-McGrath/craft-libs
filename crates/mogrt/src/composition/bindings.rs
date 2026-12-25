@@ -39,6 +39,14 @@ fn channel(bytes: &[u8]) -> Option<Channel> {
     }
 }
 pub(super) fn read(file: Node<'_, '_>, source: &Template) -> Option<HashMap<String, Target>> {
+    select(file, source, false)
+}
+
+pub(super) fn text(file: Node<'_, '_>, source: &Template) -> Option<HashMap<String, Target>> {
+    select(file, source, true)
+}
+
+fn select(file: Node<'_, '_>, source: &Template, text_only: bool) -> Option<HashMap<String, Target>> {
     if source.items.len() > 512 {
         return None;
     }
@@ -61,6 +69,9 @@ pub(super) fn read(file: Node<'_, '_>, source: &Template) -> Option<HashMap<Stri
     for c in panel.children().filter(|v| v.is_list(b"CCtl")) {
         let id = std::str::from_utf8(c.child(b"Utf8")?.bytes()?).ok()?;
         let item = items.remove(id)?;
+        if text_only && !matches!(item.role, Role::Editable { default: crate::Value::Text(_), .. }) {
+            continue;
+        }
         if item.client_type != i64::from(number(c, b"CTyp")?) || item.hidden {
             return None;
         }
@@ -78,11 +89,15 @@ pub(super) fn read(file: Node<'_, '_>, source: &Template) -> Option<HashMap<Stri
         let layer = number(p, b"CLId")?;
         let mut paths = p.children().filter(|x| x.is(b"Utf8"));
         let channel = channel(paths.next()?.bytes()?)?;
+        if text_only && channel != Channel::Text {
+            return None;
+        }
         let target = Target { composition: number(p, b"CCId")?, layer, channel };
         if paths.next().is_some() || result.values().any(|t| *t == target) {
             return None;
         }
         result.insert(id.into(), target);
     }
-    items.is_empty().then_some(result)
+    (items.is_empty() || (text_only && !items.values().any(|i| matches!(i.role, Role::Editable { default: crate::Value::Text(_), .. }))))
+        .then_some(result)
 }
