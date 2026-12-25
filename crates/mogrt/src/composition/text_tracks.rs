@@ -278,7 +278,7 @@ fn recover(report: &ReadReport, reasons: &mut HashMap<String, &'static str>, cas
         if !ids.insert(info.id) || ids.len() > 128 {
             return None;
         }
-        if info.layer_type != LayerType::Text || !info.is_enabled() || info.is_guide() || info.parent_id.is_some() {
+        if l.track_matte().is_some() || info.layer_type != LayerType::Text || !info.is_enabled() || info.is_guide() || info.parent_id.is_some() {
             continue;
         }
         let Some(d) = l.text_document() else { continue };

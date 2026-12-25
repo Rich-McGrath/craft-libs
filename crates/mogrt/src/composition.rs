@@ -12,6 +12,7 @@ mod graph;
 mod layers;
 mod literal;
 pub mod masks;
+mod matte;
 
 use crate::{IssueCode, Kind, Project, ReadReport, Role, Value};
 use std::collections::HashMap;
@@ -72,6 +73,12 @@ pub struct Layer {
     pub content: Content,
 }
 impl Layer {
+    pub fn omitted_matte(&self) -> bool {
+        self.literal.skipped_matte
+    }
+    pub fn omitted_animation(&self) -> bool {
+        self.literal.skipped_animation
+    }
     /// Independent X scale in percent when the projected axes differ.
     pub fn horizontal_scale(&self) -> Option<f64> {
         self.literal.width
