@@ -26,11 +26,19 @@ pub(super) fn apply<'f, 'a>(
         }
         previous = Some(candidate);
     }
-    let rect = selected.and_then(|v| Rectangle::read(p, comp, v, h, duration, matte.mode, true));
+    let mut rect = selected.and_then(|v| Rectangle::read(p, comp, v, h, duration, matte.mode, true));
     let omissions = if rect.is_some() { vec!["projection"] } else { describe(p, selected, h, matte.mode, true) };
     for l in out {
-        if let Some(mask) = rect.as_ref().and_then(|r| r.project(l, h, duration)) {
-            l.masks.push(mask);
+        if let Some(masks) = rect.as_mut().and_then(|r| r.project_all(l, h, duration)) {
+            l.masks.extend(masks);
+            if let Some(r) = rect.as_ref() {
+                for &reason in &r.omitted {
+                    l.literal.skipped_animation = true;
+                    if !l.matte_loss.contains(&reason) {
+                        l.matte_loss.push(reason);
+                    }
+                }
+            }
         } else {
             l.literal.skipped_matte = true;
             for &category in &omissions {
@@ -49,34 +57,57 @@ fn active_effects(layer: craft_aep::Layer<'_, '_>) -> bool {
 
 // A translated fill-only plate can be expressed as a local rectangle.
 // Reject other authored group transforms rather than omitting their effect.
-fn translated_plate(l: craft_aep::Layer<'_, '_>) -> Option<(XY, XY, f32)> {
+fn plates(l: craft_aep::Layer<'_, '_>, additional: &mut Vec<(XY, XY)>, omitted: &mut Vec<&'static str>) -> Option<(XY, XY, f32)> {
     use craft_aep::PropNode;
     let PropNode::Group(root) = l.properties()?.get("ADBE Root Vectors Group")? else { return None };
     let entries = root.entries();
-    let [group] = entries.as_slice() else { return None };
-    if group.match_name != "ADBE Vector Group" {
+    let groups = l.shape_groups();
+    if !(1..=16).contains(&groups.len()) || entries.len() != groups.len() {
         return None;
     }
-    let PropNode::Group(v) = &group.node else { return None };
-    if let Some(transform) = v.get("ADBE Vector Transform Group") {
-        let PropNode::Group(transform) = transform else { return None };
-        if transform.entries().iter().any(|e| e.match_name != "ADBE Vector Position") {
+    let mut first = None;
+    for (group, g) in entries.iter().zip(&groups) {
+        let mut shape = g.clone();
+        if group.match_name != "ADBE Vector Group" {
             return None;
         }
-    }
-    let PropNode::Group(contents) = v.get("ADBE Vectors Group")? else { return None };
-    for entry in contents.entries() {
-        let PropNode::Group(g) = entry.node else { return None };
-        let allowed: &[&str] = match entry.match_name.as_str() {
-            "ADBE Vector Shape - Rect" => &["ADBE Vector Rect Size", "ADBE Vector Rect Position"],
-            "ADBE Vector Graphic - Fill" => &["ADBE Vector Fill Color"],
-            _ => return None,
-        };
-        if g.entries().iter().any(|e| !allowed.contains(&e.match_name.as_str())) {
+        let PropNode::Group(v) = &group.node else { return None };
+        if let Some(transform) = v.get("ADBE Vector Transform Group") {
+            let PropNode::Group(transform) = transform else { return None };
+            if transform.entries().iter().any(|e| e.match_name != "ADBE Vector Position") {
+                return None;
+            }
+        }
+        let PropNode::Group(contents) = v.get("ADBE Vectors Group")? else { return None };
+        for entry in contents.entries() {
+            let PropNode::Group(g) = entry.node else { return None };
+            let allowed: &[&str] = match entry.match_name.as_str() {
+                "ADBE Vector Shape - Rect" => &["ADBE Vector Rect Size", "ADBE Vector Rect Position"],
+                "ADBE Vector Graphic - Fill" => &["ADBE Vector Fill Color"],
+                "ADBE Vector Graphic - Stroke" => continue,
+                _ => return None,
+            };
+            if g.entries().iter().any(|e| !allowed.contains(&e.match_name.as_str())) {
+                return None;
+            }
+        }
+        if let [craft_aep::ShapeItem::Rect { .. }, craft_aep::ShapeItem::Stroke { .. }, craft_aep::ShapeItem::Fill { .. }] = shape.items.as_slice() {
+            shape.items.remove(1);
+            if !omitted.contains(&"matte_stroke") {
+                omitted.push("matte_stroke");
+            }
+        }
+        let (size, center, alpha) = translated_bounds(std::slice::from_ref(&shape))?;
+        if groups.len() > 1 && alpha != 1. {
             return None;
         }
+        if first.is_some() {
+            additional.push((size, center))
+        } else {
+            first = Some((size, center, alpha));
+        }
     }
-    translated_bounds(&l.shape_groups())
+    first
 }
 fn translated_bounds(groups: &[craft_aep::ShapeGroup]) -> Option<(XY, XY, f32)> {
     use craft_aep::{ShapeDetail, ShapeItem};
@@ -111,6 +142,17 @@ fn shape_features(l: craft_aep::Layer<'_, '_>, reasons: &mut Vec<&'static str>) 
     }
     for g in groups.iter().take(16) {
         for item in g.items.iter().take(16) {
+            if let ShapeItem::Stroke { stroke, .. } = item {
+                if stroke.width.is_none() {
+                    tag("default_width")
+                }
+                if stroke.color.is_none() {
+                    tag("default_stroke")
+                }
+                if stroke.join.value != craft_aep::StrokeJoin::Miter {
+                    tag("non_miter")
+                }
+            }
             tag(match item {
                 ShapeItem::Rect { size: Some(size), .. } if size.source == ValueSource::Keyframed => "animated_rectangle",
                 ShapeItem::Rect { .. } => "rectangle",
@@ -123,6 +165,37 @@ fn shape_features(l: craft_aep::Layer<'_, '_>, reasons: &mut Vec<&'static str>) 
                 ShapeItem::RoundCorners { .. } => "round_corners",
                 _ => "other_shape",
             });
+        }
+    }
+    if let Some(PropNode::Group(root)) = l.properties().and_then(|g| g.get("ADBE Root Vectors Group")) {
+        for group in root.entries().into_iter().take(16) {
+            let PropNode::Group(v) = group.node else { continue };
+            if let Some(PropNode::Group(t)) = v.get("ADBE Vector Transform Group") {
+                for e in t.entries() {
+                    if e.match_name != "ADBE Vector Position" {
+                        tag("group_transform")
+                    }
+                    if matches!(e.node,PropNode::Property(p) if p.expression_enabled()==Some(true)) {
+                        tag("group_expression")
+                    }
+                }
+            }
+            if let Some(PropNode::Group(contents)) = v.get("ADBE Vectors Group") {
+                for item in contents.entries().into_iter().take(16) {
+                    let PropNode::Group(g) = item.node else { continue };
+                    for e in g.entries() {
+                        let PropNode::Property(prop) = e.node else { continue };
+                        if prop.expression_enabled() == Some(true) {
+                            tag(match e.match_name.as_str() {
+                                "ADBE Vector Rect Size" => "size_expression",
+                                "ADBE Vector Rect Position" => "rect_position_expression",
+                                "ADBE Vector Fill Color" => "fill_expression",
+                                _ => "other_vector_expression",
+                            });
+                        }
+                    }
+                }
+            }
         }
     }
     for (name, label) in [("ADBE Transform Group", "matte_transform_expression"), ("ADBE Root Vectors Group", "vector_expression")] {
@@ -199,6 +272,8 @@ fn describe<'f, 'a>(
 
 type XY = [f64; 2];
 struct Rectangle {
+    additional: Vec<(XY, XY)>,
+    omitted: Vec<&'static str>,
     parent: Option<Box<Layer>>,
     inner: Option<(i32, Box<Rectangle>)>,
     visible: Option<(i32, i32)>,
@@ -265,6 +340,23 @@ fn inherit(frame: &Layer, at: i32, point: XY) -> XY {
     let d = turn([point[0] * sx, point[1] * sy], sample(&frame.rotations, frame.rotation, at, v));
     [offset[0] + d[0], offset[1] + d[1]]
 }
+fn scalar_keys(mut keys: Vec<(i32, f64)>, start: f64, rate: f64, h: &CompHeader, range: std::ops::RangeInclusive<f64>) -> Option<Vec<(i32, f64)>> {
+    if !range.contains(&start) || keys.iter().any(|k| !range.contains(&k.1)) {
+        return None;
+    }
+    if rate != 0. {
+        if !keys.is_empty() || !super::formula::zero_clock(h) || h.time_base.timescale == 0 || h.duration_units == 0 {
+            return None;
+        }
+        let end = i32::try_from(h.duration_units).ok()?;
+        let last = start + rate * f64::from(end) / f64::from(h.time_base.timescale);
+        if !range.contains(&last) {
+            return None;
+        }
+        keys.extend([(0, start), (end, last)]);
+    }
+    Some(keys)
+}
 impl Rectangle {
     fn read<'f, 'a>(
         p: &Project<'f, 'a>,
@@ -310,7 +402,25 @@ impl Rectangle {
         let mut opacities =
             layers::linear_keys(l, tr.opacity_percent.source, "ADBE Opacity", |v| v.first().copied().filter(|x| (0.0..=1.).contains(x)))?;
         let mut positions = layers::linear_keys(l, tr.position.source, "ADBE Position", |v| Some([*v.first()?, *v.get(1)?]))?;
-        let scan = super::literal::scan(l, false, false, false, h)?;
+        let mut scan = super::literal::parent(l, h, false).ok()?;
+        let mut omitted = Vec::new();
+        let mut additional = Vec::new();
+        if scan.remap.is_some() {
+            return None;
+        }
+        if scan.skipped_animation {
+            if info.layer_type != LayerType::Shape {
+                return None;
+            }
+            let mut tags = vec![];
+            shape_features(l, &mut tags);
+            if !tags.contains(&"vector_expression") {
+                return None;
+            }
+            omitted.push("approximate_matte_bounds");
+            omitted.extend(tags.into_iter().filter(|s| s.ends_with("_expression")));
+        }
+        super::controllers::apply(p, l, h, &mut scan, false);
         if scan.animated != [positions.len(), scales.len(), rotations.len(), opacities.len()].iter().filter(|n| **n > 0).count() {
             return None;
         }
@@ -320,11 +430,7 @@ impl Rectangle {
         }
         let mut inner = None;
         let (size, center, alpha) = match info.layer_type {
-            LayerType::Shape if tr.anchor_fraction.source == ValueSource::Default => match layers::rectangle(&l) {
-                Some(Content::Rectangle { size, fill, width: 0., .. }) => (size, [0., 0.], fill[3]),
-                None => translated_plate(l)?,
-                _ => return None,
-            },
+            LayerType::Shape if tr.anchor_fraction.source == ValueSource::Default => plates(l, &mut additional, &mut omitted)?,
             LayerType::Av => {
                 let (w, height) = p.layer_source_size(&l)?;
                 let size = [f64::from(w), f64::from(height)];
@@ -337,6 +443,10 @@ impl Rectangle {
                         return None;
                     }
                     let child = Self::single_child(p, &comp, h, window.source)?;
+                    if !child.additional.is_empty() {
+                        return None;
+                    }
+                    omitted.extend_from_slice(&child.omitted);
                     inner = Some((window.delay, Box::new(child)));
                     1.
                 } else {
@@ -358,7 +468,9 @@ impl Rectangle {
             return None;
         }
         let parent = if let Some(id) = info.parent_id { Some(Box::new(parent_frame(p, comp, h, duration, info.id, id)?)) } else { None };
-        Some(Self {
+        let mut r = Self {
+            additional,
+            omitted,
             parent,
             inner,
             visible: window.visible,
@@ -373,7 +485,47 @@ impl Rectangle {
             opacities,
             opacity,
             inverted,
-        })
+        };
+        r.expressions(scan, f64::from(alpha), h)?;
+        Some(r)
+    }
+    fn expressions(&mut self, scan: super::literal::Inspection, alpha: f64, h: &CompHeader) -> Option<()> {
+        // Only retain an unhandled expression over an existing authored
+        // motion channel. An unresolved static mask could hide all text.
+        if scan.skipped_parent_expression {
+            let labels = scan.omitted_channels();
+            for &label in &labels {
+                let unresolved = match label {
+                    "position" => self.positions.is_empty() && scan.position.is_empty(),
+                    "scale" => self.scales.is_empty() && scan.scale.is_empty(),
+                    "opacity" => self.opacities.is_empty() && scan.opacity.is_none(),
+                    "rotation" => self.rotations.is_empty() && scan.rotation.is_none(),
+                    "anchor" | "orientation" | "unknown" | "timing" => true,
+                    _ => false,
+                };
+                if unresolved {
+                    return None;
+                }
+            }
+            self.omitted.push("matte_transform_expression");
+            self.omitted.extend(labels);
+        }
+        if !scan.position.is_empty() {
+            self.positions = scan.position;
+        }
+        if !scan.scale.is_empty() {
+            self.scales = scan.scale.into_iter().map(|(t, [x, y])| (t, [x / 100., y / 100.])).collect();
+        }
+        if let Some(x) = scan.opacity {
+            self.opacity = x * alpha / 100.;
+            self.opacities =
+                scalar_keys(scan.opacity_keys, x, scan.opacity_rate, h, 0.0..=100.)?.into_iter().map(|(t, v)| (t, v * alpha / 100.)).collect();
+        }
+        if let Some(x) = scan.rotation {
+            self.rotation = x;
+            self.rotations = scalar_keys(scan.rotation_keys, x, scan.rotation_rate, h, -100_000.0..=100_000.)?;
+        }
+        Some(())
     }
     // A precomposition is a raster viewport. Admit a single visible child
     // and never recurse into a second precomposition, even for cyclic input.
@@ -441,6 +593,36 @@ impl Rectangle {
             child.times(*d, out)?;
         }
         Some(())
+    }
+    fn project_all(&mut self, l: &Layer, h: &CompHeader, duration: Rational) -> Option<Vec<Mask>> {
+        if self.additional.is_empty() {
+            return Some(vec![self.project(l, h, duration)?]);
+        }
+        // Alpha plates union through add. Inverse alpha multiplies the
+        // complement of each plate. A pre-existing receiver mask would
+        // need a separate group pass for non-inverted union.
+        if self.additional.len() + l.masks.len() >= 16
+            || (!l.masks.is_empty() && !self.inverted)
+            || self.opacity != 1.
+            || self.opacities.iter().any(|k| k.1 != 1.)
+        {
+            return None;
+        }
+        let saved = (self.size, self.center);
+        let mut masks = vec![];
+        let mut budget = 8192usize;
+        for plate in std::iter::once(saved).chain(self.additional.iter().copied()) {
+            (self.size, self.center) = plate;
+            let projected = self.project(l, h, duration);
+            (self.size, self.center) = saved;
+            let mut mask = projected?;
+            budget = budget.checked_sub(mask.keys.len() * 4)?;
+            if !self.inverted {
+                mask.mode = "add";
+            }
+            masks.push(mask);
+        }
+        Some(masks)
     }
     fn project(&self, l: &Layer, h: &CompHeader, duration: Rational) -> Option<Mask> {
         if l.masks.len() >= 16 {
@@ -542,6 +724,8 @@ impl Rectangle {
 #[test]
 fn matte_corners_follow_relative_position_and_scale() {
     let rect = Rectangle {
+        additional: vec![],
+        omitted: vec![],
         parent: None,
         inner: None,
         visible: None,
@@ -587,6 +771,8 @@ fn trimmed_alpha_matte_preserves_opacity_curve_and_exclusive_out() -> Result<(),
         content: Content::Rectangle { size: [100., 80.], fill: [1.; 4], stroke: [0.; 4], width: 0. },
     };
     let mut rect = Rectangle {
+        additional: vec![],
+        omitted: vec![],
         parent: None,
         inner: None,
         visible: Some((20, 81)),
@@ -666,7 +852,7 @@ fn single_plate_precomp_uses_child_bounds_and_outer_scale() -> Result<(), Reason
             .filter_map(|i| i.comp())
             .find_map(|c| c.layers().find(|l| l.header().is_some_and(|h| h.layer_type == LayerType::Shape)))
             .ok_or(Reason::Graph)?;
-        assert_eq!(translated_plate(shape), Some(([480., 180.], [0., 0.], 1.)));
+        assert_eq!(plates(shape, &mut Vec::new(), &mut Vec::new()), Some(([480., 180.], [0., 0.], 1.)));
         let mut groups = shape.shape_groups();
         let g = groups.first_mut().ok_or(Reason::Graph)?;
         g.position = craft_aep::Tracked { value: [110., -5.], source: ValueSource::Stored };
@@ -744,5 +930,54 @@ fn disabled_shadow_does_not_block_plate_geometry() -> Result<(), Reason> {
     // Disable effects in a memory-only copy of the original T1 layer header.
     input[start + 39] &= !4;
     assert!(!inspect(&input)?.0);
+    Ok(())
+}
+
+#[test]
+fn multiple_opaque_plates_form_a_union_or_its_complement() -> Result<(), Reason> {
+    use craft_aep::{Body, Chunk};
+    fn duplicate(c: &mut Chunk<'static>) -> bool {
+        let Body::List { children, .. } = &mut c.body else { return false };
+        let i = children.windows(2).position(|w| {
+            w[0].is(b"tdmn") && w[0].bytes().is_some_and(|b| b.split(|&v| v == 0).next() == Some(&b"ADBE Vector Group"[..])) && w[1].is_list(b"tdgp")
+        });
+        if let Some(i) = i {
+            children.extend_from_within(i..i + 2);
+            true
+        } else {
+            children.iter_mut().any(duplicate)
+        }
+    }
+    let Some(dir) = craft_testkit::corpus::pinned(Some("CRAFT_MOGRT_NATIVE"), include_str!("../../tests/it/native.tsv")) else { return Ok(()) };
+    let data = std::fs::read(dir.join("Export4/Native27.mogrt")).map_err(|_| Reason::Graph)?;
+    let report = crate::read(data.into(), &crate::Options::default()).map_err(|_| Reason::Graph)?;
+    let Some(crate::Project::Aep { bytes, .. }) = &report.template.project else { return Err(Reason::Graph) };
+    let mut f = craft_aep::parse(bytes).map_err(|_| Reason::Graph)?.into_owned();
+    assert!(f.chunks.iter_mut().any(duplicate));
+    let p = Project::new(&f).ok_or(Reason::Graph)?;
+    let comp = p
+        .all_items()
+        .into_iter()
+        .filter_map(|i| i.comp())
+        .find(|c| c.layers().any(|l| l.header().is_some_and(|h| h.layer_type == LayerType::Shape)))
+        .ok_or(Reason::Graph)?;
+    let plate = comp.layers().find(|l| l.header().is_some_and(|h| h.layer_type == LayerType::Shape)).ok_or(Reason::Graph)?;
+    let h = comp.header().ok_or(Reason::Graph)?;
+    let duration = comp.duration_ratio().ok_or(Reason::Graph)?;
+    let mut m = Rectangle::read(&p, &comp, plate, &h, duration, MatteMode::Alpha, true).ok_or(Reason::Matte)?;
+    assert_eq!(m.additional.len(), 1);
+    m.additional[0].1[0] += 100.;
+    let mut tracks = super::text_tracks(&report).ok_or(Reason::Graph)?;
+    let l = tracks.layers.first_mut().ok_or(Reason::Graph)?;
+    let parts = m.project_all(l, &h, duration).ok_or(Reason::Matte)?;
+    assert_eq!(parts.len(), 2);
+    assert!(parts.iter().all(|mask| mask.mode == "add"));
+    assert_ne!(parts[0].keys[0].1, parts[1].keys[0].1);
+    l.masks = parts;
+    assert!(m.project_all(l, &h, duration).is_none());
+    m.inverted = true;
+    assert!(m.project_all(l, &h, duration).ok_or(Reason::Matte)?.iter().all(|mask| mask.mode == "subtract"));
+    m.opacity = 0.5;
+    assert!(m.project_all(l, &h, duration).is_none());
     Ok(())
 }
