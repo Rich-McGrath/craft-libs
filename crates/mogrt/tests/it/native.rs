@@ -60,6 +60,7 @@ fn unsupported_sibling_shape_preserves_bound_child_animation_only_in_partial_mod
     let index = bytes.windows(size.len()).position(|b| b == size).unwrap();
     std::sync::Arc::make_mut(bytes)[index..index + 8].copy_from_slice(&20000_f64.to_be_bytes());
     assert_eq!(decode_detailed(&report).unwrap_err().reason, Reason::Shape);
+    assert_eq!(craft_mogrt::composition::graphic_tracks(&report).unwrap().layers.len(), 1);
     let partial = text_tracks(&report).unwrap();
     assert_eq!(partial.layers.len(), 1);
     assert_eq!(partial.controls, baseline.controls);
@@ -406,4 +407,16 @@ fn original_text_position_ramp_retains_exact_composition_clock() {
     let partial = craft_mogrt::composition::text_tracks(&report).unwrap();
     assert!(partial.layers[0].positions.is_empty());
     assert!(partial.layers[0].omitted_animation());
+}
+
+#[test]
+fn graphic_projection_keeps_verified_plates_in_source_order() {
+    use craft_mogrt::composition::{graphic_tracks, text_tracks};
+    let Some(r) = original("Export4/Native27.mogrt") else { return };
+    let c = graphic_tracks(&r).unwrap();
+    let all = decode(&r).unwrap();
+    assert_eq!(text_tracks(&r).unwrap().layers.len(), 1);
+    assert!(c.layers.iter().any(|l| matches!(l.content, Content::Rectangle { .. })));
+    let ids = |x: &craft_mogrt::composition::Composition| x.layers.iter().map(|l| (l.composition, l.id)).collect::<Vec<_>>();
+    assert_eq!(ids(&c), ids(&all));
 }

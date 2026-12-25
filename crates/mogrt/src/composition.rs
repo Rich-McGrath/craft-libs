@@ -6,7 +6,9 @@ mod dependent;
 mod error;
 mod text_tracks;
 pub use error::{DecodeError, Reason};
-pub use text_tracks::{panel_summary, text_projection_details, text_projection_summary, text_styles, text_tracks, verified_text_targets};
+pub use text_tracks::{
+    graphic_tracks, panel_summary, text_projection_details, text_projection_summary, text_styles, text_tracks, verified_text_targets,
+};
 mod formula;
 mod graph;
 mod layers;

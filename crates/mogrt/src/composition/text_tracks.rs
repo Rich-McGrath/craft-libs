@@ -4,6 +4,8 @@
 use super::{Channel, Composition, Content, Target, graph, layers};
 use crate::{Kind, Project, ReadReport, Role, Value};
 use craft_aep::LayerType;
+#[path = "support.rs"]
+mod support;
 use std::collections::{HashMap, HashSet};
 
 fn inputs(report: &ReadReport) -> Option<(&[u8], HashMap<&str, &str>)> {
@@ -127,7 +129,13 @@ fn verified(project: &craft_aep::Project<'_, '_>, mut links: HashMap<String, Tar
 /// Recover root text and fully projected children with supported transforms.
 /// The resulting subset is never an assertion of full visual compatibility.
 pub fn text_tracks(report: &ReadReport) -> Option<Composition> {
-    recover(report, &mut HashMap::new(), &mut HashMap::new())
+    recover(report, &mut HashMap::new(), &mut HashMap::new(), false)
+}
+
+/// Partial text recovery plus independently verified shape siblings.
+/// The text-only API deliberately keeps its original contract.
+pub fn graphic_tracks(report: &ReadReport) -> Option<Composition> {
+    recover(report, &mut HashMap::new(), &mut HashMap::new(), true)
 }
 
 /// Per published, verified text target, report projection or its first blocker.
@@ -141,11 +149,16 @@ pub fn text_projection_summary(report: &ReadReport) -> HashMap<String, &'static 
 pub fn text_projection_details(report: &ReadReport) -> (HashMap<String, &'static str>, HashMap<String, &'static str>) {
     let mut reasons = verified_text_targets(report).into_keys().map(|id| (id, "unmatched_default")).collect();
     let mut cases = HashMap::new();
-    recover(report, &mut reasons, &mut cases);
+    recover(report, &mut reasons, &mut cases, false);
     (reasons, cases)
 }
 
-fn recover(report: &ReadReport, reasons: &mut HashMap<String, &'static str>, cases: &mut HashMap<String, &'static str>) -> Option<Composition> {
+fn recover(
+    report: &ReadReport,
+    reasons: &mut HashMap<String, &'static str>,
+    cases: &mut HashMap<String, &'static str>,
+    shapes: bool,
+) -> Option<Composition> {
     let (bytes, fields) = inputs(report)?;
     let file = craft_aep::parse_with_limits(bytes, LIMITS).ok()?;
     let project = craft_aep::Project::new(&file)?;
@@ -264,6 +277,9 @@ fn recover(report: &ReadReport, reasons: &mut HashMap<String, &'static str>, cas
             if let Some(slot) = reasons.get_mut(id) {
                 *slot = reason;
             }
+        }
+        if shapes && !projected.is_empty() {
+            support::append(&project, &comps, root, duration, &mut projected);
         }
         projected.sort_by(|a, b| a.0.cmp(&b.0));
         let layers = projected.into_iter().map(|(_, l)| l).collect::<Vec<_>>();
