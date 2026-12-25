@@ -11,6 +11,62 @@ pub(super) fn body(raw: &[u8]) -> Option<&str> {
     Some(text.strip_suffix(';').unwrap_or(text).trim_ascii_end())
 }
 
+/// Resolve only standalone clock identifiers. No member lookup is
+/// performed beyond the exact entries below, and the bounded grammar must
+/// still consume the entire result.
+pub(super) fn clock_symbols(s: &str, layer: &craft_aep::LayerHeader, comp: &CompHeader) -> Option<String> {
+    if !zero_clock(comp) || comp.time_base.timescale == 0 {
+        return None;
+    }
+    let seconds = |v: craft_aep::Rational| (v.den > 0).then(|| v.num as f64 / v.den as f64);
+    let rate = f64::from(comp.time_base.timescale);
+    substitute_clock(
+        s,
+        [
+            seconds(layer.in_point()?)?,
+            seconds(layer.out_point()?)?,
+            seconds(layer.start)?,
+            f64::from(comp.duration_units) / rate,
+            f64::from(comp.time_base.frame_duration) / rate,
+        ],
+    )
+}
+
+fn substitute_clock(mut s: &str, values: [f64; 5]) -> Option<String> {
+    if !s.is_ascii() || s.len() > 512 {
+        return None;
+    }
+    let mut out = String::new();
+    while !s.is_empty() {
+        let n = s.bytes().take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$')).count();
+        if n == 0 {
+            out.push(s.as_bytes()[0] as char);
+            s = &s[1..];
+            continue;
+        }
+        let (word, rest) = s.split_at(n);
+        s = rest;
+        let index = match word {
+            "inPoint" | "thisLayer.inPoint" => 0,
+            "outPoint" | "thisLayer.outPoint" => 1,
+            "startTime" | "thisLayer.startTime" => 2,
+            "thisComp.duration" => 3,
+            "thisComp.frameDuration" => 4,
+            _ => {
+                out.push_str(word);
+                continue;
+            }
+        };
+        let value = values[index];
+        if !value.is_finite() || value.abs() > 100_000. {
+            return None;
+        }
+        let v = format!("{value:.15}");
+        out.push_str(v.trim_end_matches('0').trim_end_matches('.'));
+    }
+    (out.len() <= 512).then_some(out)
+}
+
 fn number(s: &str, base: f64) -> Option<f64> {
     match s.trim_ascii() {
         "value" => Some(base),
@@ -37,8 +93,15 @@ fn ramp(s: &str, scale: u32) -> Option<(i32, i32, &str)> {
     if args.next()? != "time" {
         return None;
     }
-    let a = unit(decimal(args.next()?.as_bytes())?, scale)?;
-    let b = unit(decimal(args.next()?.as_bytes())?, scale)?;
+    let boundary = |v: &str| {
+        if v.contains("time") {
+            return None;
+        }
+        let (seconds, _) = affine(v.as_bytes())?;
+        unit(seconds, scale)
+    };
+    let a = boundary(args.next()?)?;
+    let b = boundary(args.next()?)?;
     (b > a).then_some((a, b, args.next()?))
 }
 
@@ -196,6 +259,17 @@ pub(super) fn zero_clock(comp: &CompHeader) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clock_symbols_only_replace_complete_atoms() {
+        let bind = |s| substitute_clock(s, [0.25, 3., 0.1, 6., 0.04]);
+        assert_eq!(bind("time - thisLayer.inPoint").as_deref(), Some("time - 0.25"));
+        assert_eq!(bind("thisComp.duration-thisComp.frameDuration").as_deref(), Some("6-0.04"));
+        assert_eq!(bind("inPoint2+other.outPoint+foo.startTime").as_deref(), Some("inPoint2+other.outPoint+foo.startTime"));
+        let ramp = bind("linear(time,inPoint,outPoint,0,100)").and_then(|s| scalar(&s, 0., 100));
+        assert_eq!(ramp, Some(vec![(25, 0.), (300, 100.)]));
+        assert_eq!(bind("linear(time,inPoint,inPoint + 0.5,0,60)").and_then(|s| scalar(&s, 0., 100)), Some(vec![(25, 0.), (75, 60.)]));
+        assert!(bind("time-inPoint;run()").and_then(|v| affine(v.as_bytes())).is_none());
+    }
     #[test]
     fn linear_vector_is_bounded_and_uses_the_composition_clock() {
         assert_eq!(linear_vector("value + [time * 50, -2*time]", [10., 20.], 30, 60), Some(vec![(0, [10., 20.]), (60, [110., 16.])]));

@@ -396,6 +396,14 @@ fn inspect(
         // authored curves. Corrupt records and unsupported leaves still fail.
         let mut parse = || {
             let expr = formula::body(raw)?;
+            let normalized;
+            let expr =
+                if partial && ["inPoint", "outPoint", "startTime", "thisComp.duration", "thisComp.frameDuration"].iter().any(|k| expr.contains(k)) {
+                    normalized = formula::clock_symbols(expr, &layer.header()?, comp)?;
+                    normalized.as_str()
+                } else {
+                    expr
+                };
             if partial && expr == "value" {
                 return Some(());
             }
