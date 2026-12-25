@@ -377,7 +377,10 @@ mod position_tests {
     fn separated_axes_preserve_both_knots_and_hold_their_endpoints() {
         let x = [(20, 20.), (40, 80.)];
         let y = [(10, 0.), (30, 40.), (50, 20.)];
-        assert_eq!(super::join_positions(&x, &y).unwrap(), [(10, [20., 0.]), (20, [20., 20.]), (30, [50., 40.]), (40, [80., 30.]), (50, [80., 20.])]);
+        assert_eq!(
+            super::join_positions(&x, &y),
+            Some(vec![(10, [20., 0.]), (20, [20., 20.]), (30, [50., 40.]), (40, [80., 30.]), (50, [80., 20.])])
+        );
         assert!(super::join_positions(&x, &[]).is_none());
         let huge = (0..513).map(|i| (i, 1.)).collect::<Vec<_>>();
         assert!(super::join_positions(&x, &huge).is_none());

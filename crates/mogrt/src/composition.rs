@@ -28,6 +28,8 @@ pub enum Channel {
     Only,
     Rotation,
     LayerOpacity,
+    ShadowDistance,
+    ShadowSoftness,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -206,6 +208,7 @@ pub fn decode_detailed(report: &ReadReport) -> Result<Composition, DecodeError> 
         match (target.channel, default) {
             (Channel::Text, Value::Text(_)) => {}
             (Channel::Color, Value::Rgba(_))
+            | (Channel::ShadowDistance | Channel::ShadowSoftness, Value::Slider { .. })
             | (Channel::Only, Value::Checkbox(_))
             | (Channel::Opacity, Value::Slider { min: Some(0.), max: Some(100.), .. })
                 if shadow.is_some() => {}
@@ -213,4 +216,11 @@ pub fn decode_detailed(report: &ReadReport) -> Result<Composition, DecodeError> 
         }
     }
     Ok(Composition { layers, controls, timescale: h.time_base.timescale, key_time })
+}
+
+impl Layer {
+    /// Omitted animation categories, without any source data.
+    pub fn omitted_channels(&self) -> Vec<&'static str> {
+        self.literal.omitted_channels()
+    }
 }

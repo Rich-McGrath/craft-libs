@@ -59,7 +59,9 @@ fn add_controls(result: &mut HashMap<String, Target>, links: &HashMap<String, Ta
             Channel::Text => true,
             Channel::Rotation => l.rotations.is_empty() && l.literal.rotation.is_none(),
             Channel::LayerOpacity => l.opacities.is_empty() && l.literal.opacity.is_none(),
-            Channel::Color | Channel::Only | Channel::Opacity => matches!(l.content, Content::Text { shadow: Some(_), .. }),
+            Channel::Color | Channel::Only | Channel::Opacity | Channel::ShadowDistance | Channel::ShadowSoftness => {
+                matches!(l.content, Content::Text { shadow: Some(_), .. })
+            }
         };
         if valid {
             result.insert(id.clone(), *t);

@@ -32,6 +32,8 @@ fn channel(bytes: &[u8]) -> Option<Channel> {
         (3, ("ADBE Effect Parade", GROUP), ("ADBE Drop Shadow", 0)) => match part("2")? {
             ("ADBE Drop Shadow-0001", 1) => Some(Channel::Color),
             ("ADBE Drop Shadow-0002", 2) => Some(Channel::Opacity),
+            ("ADBE Drop Shadow-0004", 4) => Some(Channel::ShadowDistance),
+            ("ADBE Drop Shadow-0005", 5) => Some(Channel::ShadowSoftness),
             ("ADBE Drop Shadow-0006", 6) => Some(Channel::Only),
             _ => None,
         },
@@ -57,6 +59,9 @@ fn target(c: Node<'_, '_>) -> Result<Target, R> {
 
 fn compatible(role: &Role, channel: Channel) -> bool {
     let Role::Editable { default, .. } = role else { return false };
+    if matches!(channel, Channel::ShadowDistance | Channel::ShadowSoftness) {
+        return matches!(default, Value::Slider{value,min:Some(min),max:Some(max)} if *min>=0. && min<=value && value<=max && *max<=1000.);
+    }
     matches!(
         (channel, default),
         (Channel::Text, Value::Text(_))
@@ -152,4 +157,17 @@ pub(super) fn read(file: Node<'_, '_>, source: &Template, partial: bool) -> Resu
         return Err(R::PanelId);
     }
     Ok(Panel { links: result, allow_style_match })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shadow_controls_require_exact_effect_and_parameter_indices() {
+        let path=br#"{"0":{"matchName":"ADBE Effect Parade","index":4294967295},"1":{"matchName":"ADBE Drop Shadow","index":0},"2":{"matchName":"ADBE Drop Shadow-0004","index":4}}"#;
+        assert_eq!(channel(path), Some(Channel::ShadowDistance));
+        let text = String::from_utf8_lossy(path);
+        assert_eq!(channel(text.replace("0004", "0005").as_bytes()), None);
+        assert_eq!(channel(text.replace("0004", "0005").replace(":4}", ":5}").as_bytes()), Some(Channel::ShadowSoftness));
+    }
 }
