@@ -1,7 +1,7 @@
 //! T1 and T3: CIF3 contains CCtl entries with a source identifier and a
 //! CPrp target. T4's comment and T1 groups intentionally have no target.
-use super::{Channel, Target};
-use crate::{Role, Template};
+use super::{Channel, Reason as R, Target};
+use crate::{Role, Template, Value};
 use craft_aep::Node;
 use std::collections::HashMap;
 
@@ -38,66 +38,118 @@ fn channel(bytes: &[u8]) -> Option<Channel> {
         _ => None,
     }
 }
-pub(super) fn read(file: Node<'_, '_>, source: &Template) -> Option<HashMap<String, Target>> {
-    select(file, source, false)
-}
 
-pub(super) fn text(file: Node<'_, '_>, source: &Template) -> Option<HashMap<String, Target>> {
-    select(file, source, true)
-}
+type Links = HashMap<String, Target>;
 
-fn select(file: Node<'_, '_>, source: &Template, text_only: bool) -> Option<HashMap<String, Target>> {
-    if source.items.len() > 512 {
-        return None;
+fn target(c: Node<'_, '_>) -> Result<Target, R> {
+    let mut props = c.children().filter(|x| x.is_list(b"CPrp"));
+    let p = props.next().ok_or(R::PanelTarget)?;
+    if props.next().is_some() || number(c, b"CprC") != Some(1) {
+        return Err(R::PanelTarget);
     }
-    // T1-T4 contain multiple generations of the same panel. Never combine
-    // generations or fall through from a malformed newer panel.
+    let mut paths = p.children().filter(|x| x.is(b"Utf8"));
+    let channel = paths.next().and_then(|n| n.bytes()).and_then(channel).ok_or(R::PanelPath)?;
+    if paths.next().is_some() {
+        return Err(R::PanelPath);
+    }
+    Ok(Target { composition: number(p, b"CCId").ok_or(R::PanelTarget)?, layer: number(p, b"CLId").ok_or(R::PanelTarget)?, channel })
+}
+
+fn compatible(role: &Role, channel: Channel) -> bool {
+    let Role::Editable { default, .. } = role else { return false };
+    matches!(
+        (channel, default),
+        (Channel::Text, Value::Text(_))
+            | (Channel::LayerOpacity | Channel::Rotation, Value::Slider { .. })
+            | (Channel::Color, Value::Rgba(_))
+            | (Channel::Only, Value::Checkbox(_))
+            | (Channel::Opacity, Value::Slider { min: Some(0.), max: Some(100.), .. })
+    )
+}
+
+pub(super) struct Panel {
+    pub links: Links,
+    pub allow_style_match: bool,
+}
+
+pub(super) fn read(file: Node<'_, '_>, source: &Template, partial: bool) -> Result<Panel, R> {
+    if source.items.len() > 512 {
+        return Err(R::Panel);
+    }
+    // A malformed recent generation never authorizes using a stale panel.
     let mut chosen = None;
     for tag in [b"CIF3", b"CIF2", b"CIFO"] {
-        let mut panels = file.children().filter(|c| c.is_list(tag));
-        if let Some(panel) = panels.next() {
+        let mut panels = file.children().filter(|n| n.is_list(tag));
+        if let Some(p) = panels.next() {
             if panels.next().is_some() {
-                return None;
+                return Err(R::PanelConflict);
             }
-            chosen = Some(panel);
+            chosen = Some((p, tag != b"CIF3"));
             break;
         }
     }
-    let panel = chosen?;
-    let mut items = source.items.iter().map(|v| (v.id.as_str(), v)).collect::<HashMap<_, _>>();
-    let mut result = HashMap::new();
-    for c in panel.children().filter(|v| v.is_list(b"CCtl")) {
-        let id = std::str::from_utf8(c.child(b"Utf8")?.bytes()?).ok()?;
-        let item = items.remove(id)?;
-        if text_only && !matches!(item.role, Role::Editable { default: crate::Value::Text(_), .. }) {
-            continue;
-        }
-        if item.client_type != i64::from(number(c, b"CTyp")?) || item.hidden {
-            return None;
-        }
-        let mut props = c.children().filter(|x| x.is_list(b"CPrp"));
-        if matches!(item.role, Role::Group { .. } | Role::Comment(_)) {
-            if props.next().is_some() {
-                return None;
-            }
-            continue;
-        }
-        let p = props.next()?;
-        if props.next().is_some() || number(c, b"CprC")? != 1 {
-            return None;
-        }
-        let layer = number(p, b"CLId")?;
-        let mut paths = p.children().filter(|x| x.is(b"Utf8"));
-        let channel = channel(paths.next()?.bytes()?)?;
-        if text_only && channel != Channel::Text {
-            return None;
-        }
-        let target = Target { composition: number(p, b"CCId")?, layer, channel };
-        if paths.next().is_some() || result.values().any(|t| *t == target) {
-            return None;
-        }
-        result.insert(id.into(), target);
+    let (panel, legacy) = chosen.ok_or(R::PanelMissing)?;
+    let items = source.items.iter().map(|i| (i.id.as_str(), i)).collect::<HashMap<_, _>>();
+    if items.len() != source.items.len() {
+        return Err(R::PanelConflict);
     }
-    (items.is_empty() || (text_only && !items.values().any(|i| matches!(i.role, Role::Editable { default: crate::Value::Text(_), .. }))))
-        .then_some(result)
+    let mut rows = Vec::new();
+    let mut ids = HashMap::new();
+    let mut targets = HashMap::new();
+    for c in panel.children().filter(|v| v.is_list(b"CCtl")) {
+        if rows.len() >= 512 {
+            return Err(R::Panel);
+        }
+        let id = c.child(b"Utf8").and_then(|n| n.bytes()).filter(|s| !s.is_empty() && s.len() <= 1024).and_then(|s| std::str::from_utf8(s).ok());
+        if let Some(id) = id {
+            *ids.entry(id).or_insert(0usize) += 1;
+        }
+        let dest = target(c);
+        if let Ok(t) = dest {
+            *targets.entry(t).or_insert(0usize) += 1;
+        }
+        rows.push((c, id, dest));
+    }
+    let mut result = Links::new();
+    let mut allow_style_match = legacy || crate::definition::legacy(&source.api_version);
+    for (c, id, dest) in rows {
+        let checked = || {
+            let id = id.ok_or(R::PanelId)?;
+            let item = items.get(id).ok_or(R::PanelId)?;
+            if ids.get(id) != Some(&1) {
+                return Err(R::PanelConflict);
+            }
+            if number(c, b"CTyp").map(i64::from) != Some(item.client_type) || item.hidden {
+                return Err(R::PanelType);
+            }
+            if matches!(item.role, Role::Group { .. } | Role::Comment(_)) {
+                if c.child_list(b"CPrp").is_some() {
+                    return Err(R::PanelTarget);
+                }
+                return Ok(None);
+            }
+            let t = dest?;
+            if targets.get(&t) != Some(&1) {
+                return Err(R::PanelConflict);
+            }
+            if !compatible(&item.role, t.channel) {
+                return Err(R::PanelType);
+            }
+            Ok(Some((id, t)))
+        };
+        match checked() {
+            Ok(Some((id, t))) => {
+                allow_style_match &= t.channel != Channel::Text;
+                result.insert(id.to_owned(), t);
+            }
+            Ok(None) => {}
+            Err(_) if partial => allow_style_match = false,
+            Err(reason) => return Err(reason),
+        }
+    }
+    // T1's older panels retain every editable ID, but omit its group rows.
+    if !partial && source.items.iter().any(|i| !ids.contains_key(i.id.as_str()) && !(legacy && matches!(i.role, Role::Group { .. }))) {
+        return Err(R::PanelId);
+    }
+    Ok(Panel { links: result, allow_style_match })
 }

@@ -129,7 +129,8 @@ This case is covered by synthetic timing variations of the original export.
 
 Reject repeated references, cycles and ambiguous roots. Scope the panel to the
 root item and prefer CIF3, then CIF2, then CIFO, with no retry after a malformed
-panel. A legacy version flag allows compatible 1.x and 2.0–2.2 layouts through
+panel. T1's CIF2 and CIFO contain all four editable IDs without the two
+group rows. These generations may omit groups. A legacy version flag allows compatible 1.x and 2.0–2.2 layouts through
 the structural checks. Older versions are exercised using variations on the
 approved corpus. Native27 covers two layers in the child composition.
 Reject ambiguous or missing
@@ -157,3 +158,12 @@ published defaults match, with no layer-name guesses or script execution.
 The reader preserves the strict failure stage and reports the first specific
 reason through `decode_detailed`. A successful partial match does not establish
 the presence of a valid binding for another control.
+
+`composition::panel_summary` counts unique typed text and other paths before
+projection. It makes no claim about destination visibility or render support.
+Partial recovery discards conflicting IDs and targets and can keep unrelated
+controls. For projected text, only validated shadow controls and unanimated,
+unoverridden rotation and layer opacity are included alongside text.
+If a legacy panel omits all text entries without conflicting records, unique
+defaults may still recover typography alone. Unknown properties never
+acquire a target by their display name or the shape of their default value.

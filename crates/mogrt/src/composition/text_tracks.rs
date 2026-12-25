@@ -33,18 +33,56 @@ fn inputs(report: &ReadReport) -> Option<(&[u8], HashMap<&str, &str>)> {
     Some((bytes, fields.into_iter().filter_map(|(k, id)| Some((k, id?))).collect()))
 }
 
-// Resolve only the published text channels, independent of other effects.
+/// Count unambiguous panel paths (text, other), before scene projection.
+/// This does not establish support for a destination's effects or geometry.
+pub fn panel_summary(report: &ReadReport) -> Option<(usize, usize)> {
+    let t = &report.template;
+    let Project::Aep { bytes, .. } = t.project.as_ref()? else { return None };
+    if t.kind != Kind::AfterEffects || bytes.len() > 16 << 20 {
+        return None;
+    }
+    let file = craft_aep::parse_with_limits(bytes, LIMITS).ok()?;
+    let project = craft_aep::Project::new(&file)?;
+    let links = linked(&project, t, false)?;
+    let text = links.values().filter(|t| t.channel == Channel::Text).count();
+    Some((text, links.len() - text))
+}
+
+fn add_controls(result: &mut HashMap<String, Target>, links: &HashMap<String, Target>, l: &super::Layer) {
+    for (id, t) in links {
+        if (t.composition, t.layer) != (l.composition, l.id) {
+            continue;
+        }
+        let valid = match t.channel {
+            Channel::Text => true,
+            Channel::Rotation => l.rotations.is_empty() && l.literal.rotation.is_none(),
+            Channel::LayerOpacity => l.opacities.is_empty() && l.literal.opacity.is_none(),
+            Channel::Color | Channel::Only | Channel::Opacity => matches!(l.content, Content::Text { shadow: Some(_), .. }),
+        };
+        if valid {
+            result.insert(id.clone(), *t);
+        }
+    }
+}
+
+// Resolve published channels independently of unrelated effects.
 // T1 supplies both text and unrelated effect controls. Native27 supplies a
 // text binding across a composition boundary.
-fn linked(project: &craft_aep::Project<'_, '_>, source: &crate::Template) -> Option<HashMap<String, Target>> {
+fn linked(project: &craft_aep::Project<'_, '_>, source: &crate::Template, style_only: bool) -> Option<HashMap<String, Target>> {
     let (root, _) = graph::index(project, source)?;
     let item = project.all_items().into_iter().find(|i| i.id() == Some(root) && i.comp().is_some())?;
-    super::bindings::text(item.chunk(), source)
+    match super::bindings::read(item.chunk(), source, true) {
+        Ok(panel) if style_only && panel.allow_style_match => None,
+        Ok(panel) => Some(panel.links),
+        Err(super::Reason::PanelMissing) => None,
+        // A conflicting panel cannot authorize a match by string.
+        Err(_) => Some(HashMap::new()),
+    }
 }
 
 fn matching<'a>(links: Option<&'a HashMap<String, Target>>, fields: &HashMap<&str, &'a str>, comp: u32, layer: u32, text: &str) -> Option<&'a str> {
     if let Some(bindings) = links {
-        let (id, _) = bindings.iter().find(|(_, t)| t.composition == comp && t.layer == layer)?;
+        let (id, _) = bindings.iter().find(|(_, t)| t.channel == Channel::Text && t.composition == comp && t.layer == layer)?;
         return fields.values().any(|v| *v == id).then_some(id.as_str());
     }
     fields.get(text).copied()
@@ -72,7 +110,7 @@ pub fn text_tracks(report: &ReadReport) -> Option<Composition> {
     {
         return None;
     }
-    let links = linked(&project, source);
+    let links = linked(&project, source, false);
     if let Some(bindings) = &links
         && let Ok(all) = graph::flatten(&project, &comps, root, graph::Scope { duration, text_only: true })
     {
@@ -80,8 +118,8 @@ pub fn text_tracks(report: &ReadReport) -> Option<Composition> {
         let mut controls = HashMap::new();
         for l in all {
             let Content::Text { value, .. } = &l.content else { continue };
-            let Some(id) = matching(Some(bindings), &fields, l.composition, l.id, value) else { continue };
-            controls.insert(id.to_owned(), *bindings.get(id)?);
+            let Some(_) = matching(Some(bindings), &fields, l.composition, l.id, value) else { continue };
+            add_controls(&mut controls, bindings, &l);
             projected.push(l);
         }
         if !projected.is_empty() {
@@ -108,6 +146,9 @@ pub fn text_tracks(report: &ReadReport) -> Option<Composition> {
         let Ok(mut layer) = layers::convert(&project, l, &h, duration) else { continue };
         layer.composition = root;
         controls.insert(id.to_owned(), Target { composition: root, layer: info.id, channel: Channel::Text });
+        if let Some(links) = &links {
+            add_controls(&mut controls, links, &layer);
+        }
         tracks.push(layer);
     }
     (!tracks.is_empty()).then_some(Composition { layers: tracks, controls, timescale: h.time_base.timescale, key_time })
@@ -125,7 +166,7 @@ fn styles(report: &ReadReport) -> Option<HashMap<String, Content>> {
     let mut result = HashMap::new();
     let mut seen = HashSet::new();
     let mut count = 0;
-    let links = linked(&project, &report.template);
+    let links = linked(&project, &report.template, true);
     let mut comps = HashSet::new();
     for item in project.all_items() {
         let Some(c) = item.comp() else { continue };

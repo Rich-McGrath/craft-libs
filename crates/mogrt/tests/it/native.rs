@@ -125,7 +125,7 @@ fn detailed_failure_distinguishes_geometry_controls_and_source_bytes() {
         assert_eq!(e.reason, reason);
     };
     report.template.items[0].id.push('x');
-    check(&report, Reason::Panel);
+    check(&report, Reason::PanelId);
     report.template.duration.as_mut().unwrap().numerator += 1;
     check(&report, Reason::DurationFrames);
     report.template.duration.as_mut().unwrap().numerator -= 1;

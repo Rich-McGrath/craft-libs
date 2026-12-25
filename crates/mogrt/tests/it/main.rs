@@ -279,6 +279,79 @@ fn composition_targets_do_not_depend_on_labels_or_original_ids() {
 }
 
 #[test]
+fn earlier_panels_preserve_ids_without_group_rows() {
+    use craft_mogrt::composition::{Reason, decode_detailed, panel_summary, text_tracks};
+    let Some(bytes) = fixture("01-lower-third.mogrt") else { return };
+    let mut r = read(bytes, &Options::default()).unwrap();
+    let baseline = decode_detailed(&r).unwrap().controls;
+    assert_eq!(panel_summary(&r), Some((1, 3)));
+    assert_eq!(text_tracks(&r).unwrap().controls, baseline);
+    for tag in [b"CIF3", b"CIF2", b"CIFO"] {
+        let Some(Project::Aep { bytes, .. }) = &mut r.template.project else { panic!("expected AEP") };
+        let bytes = Arc::make_mut(bytes);
+        let pos = bytes.windows(4).position(|s| s == tag).unwrap();
+        bytes[pos..pos + 4].copy_from_slice(b"none");
+        if tag != b"CIFO" {
+            assert_eq!(decode_detailed(&r).unwrap().controls, baseline);
+            assert_eq!(panel_summary(&r), Some((1, 3)));
+        }
+    }
+    assert_eq!(decode_detailed(&r).unwrap_err().reason, Reason::PanelMissing);
+    assert_eq!(panel_summary(&r), None);
+}
+
+#[test]
+fn legacy_panel_without_text_rows_can_recover_style_but_not_a_track() {
+    use craft_mogrt::composition::{panel_summary, text_styles, text_tracks};
+    let Some(input) = fixture("03-font-test.mogrt") else { return };
+    let mut report = read(input, &Options::default()).unwrap();
+    let Some(Project::Aep { bytes, .. }) = &mut report.template.project else { panic!("expected AEP") };
+    let bytes = Arc::make_mut(bytes);
+    for tag in [b"CIF3", b"CIF2", b"CCtl"] {
+        while let Some(pos) = bytes.windows(4).position(|s| s == tag) {
+            bytes[pos..pos + 4].copy_from_slice(b"none");
+        }
+    }
+    assert_eq!(panel_summary(&report), Some((0, 0)));
+    assert!(text_tracks(&report).is_none());
+    assert_eq!(text_styles(&report).len(), 1);
+}
+
+#[test]
+fn unrelated_panel_failures_do_not_remove_valid_text_or_resurrect_old_paths() {
+    use craft_mogrt::composition::{Reason, decode_detailed, panel_summary, text_tracks};
+    let Some(input) = fixture("01-lower-third.mogrt") else { return };
+    let mut report = read(input, &Options::default()).unwrap();
+    let id = report.template.items[3].id.clone();
+    report.template.items[3].id.push('!');
+    assert_eq!(decode_detailed(&report).unwrap_err().reason, Reason::PanelId);
+    assert_eq!(panel_summary(&report), Some((1, 2)));
+    let recovered = text_tracks(&report).unwrap();
+    assert_eq!(recovered.controls.len(), 3);
+    assert!(!recovered.controls.contains_key(&id));
+    report.template.items[3].id = id;
+    for (path, expected) in [("ADBE Drop Shadow-0001", (1, 2)), ("ADBE Text Document", (0, 2))] {
+        let Some(Project::Aep { bytes, .. }) = &mut report.template.project else { panic!("expected AEP") };
+        let range = {
+            let file = craft_aep::parse(bytes).unwrap();
+            let p = craft_aep::Project::new(&file).unwrap();
+            let comp = p.all_items().into_iter().find(|i| i.comp().is_some()).unwrap();
+            let panel = comp.chunk().child_list(b"CIF3").unwrap();
+            let body = panel
+                .children()
+                .filter_map(|c| c.child_list(b"CPrp")?.child(b"Utf8")?.bytes())
+                .find(|b| b.windows(path.len()).any(|w| w == path.as_bytes()))
+                .unwrap();
+            body.as_ptr() as usize - bytes.as_ptr() as usize + body.windows(path.len()).position(|w| w == path.as_bytes()).unwrap()
+        };
+        Arc::make_mut(bytes)[range] = b'X';
+        assert_eq!(decode_detailed(&report).unwrap_err().reason, Reason::PanelPath);
+        assert_eq!(panel_summary(&report), Some(expected));
+        assert_eq!(text_tracks(&report).is_some(), expected.0 == 1);
+    }
+}
+
+#[test]
 fn older_versions_still_require_valid_bindings() {
     let Some(seed) = fixture("03-font-test.mogrt") else { return };
     for version in ["1.0", "1.5.1", "2.2", "1.invalid", "2.4"] {
