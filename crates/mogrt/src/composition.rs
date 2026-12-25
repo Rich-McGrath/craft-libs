@@ -4,7 +4,7 @@ mod bindings;
 mod error;
 mod text_tracks;
 pub use error::{DecodeError, Reason};
-pub use text_tracks::{panel_summary, text_styles, text_tracks};
+pub use text_tracks::{panel_summary, text_styles, text_tracks, verified_text_targets};
 mod graph;
 mod layers;
 mod literal;

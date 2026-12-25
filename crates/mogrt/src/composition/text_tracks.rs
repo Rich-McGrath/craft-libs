@@ -90,6 +90,40 @@ fn matching<'a>(links: Option<&'a HashMap<String, Target>>, fields: &HashMap<&st
 
 const LIMITS: craft_aep::Limits = craft_aep::Limits { max_depth: 48, max_chunks: 100_000 };
 
+/// Published source-text paths with a unique text-layer destination. The
+/// layer can be a hidden controller. No source values or render guarantee.
+pub fn verified_text_targets(report: &ReadReport) -> HashMap<String, Target> {
+    let source = &report.template;
+    let Some(Project::Aep { bytes, .. }) = &source.project else { return HashMap::new() };
+    if source.kind != Kind::AfterEffects || bytes.len() > 16 << 20 {
+        return HashMap::new();
+    }
+    let Ok(file) = craft_aep::parse_with_limits(bytes, LIMITS) else { return HashMap::new() };
+    let Some(project) = craft_aep::Project::new(&file) else { return HashMap::new() };
+    linked(&project, source, false).and_then(|links| verified(&project, links)).unwrap_or_default()
+}
+
+fn verified(project: &craft_aep::Project<'_, '_>, mut links: HashMap<String, Target>) -> Option<HashMap<String, Target>> {
+    // linked() already requires an unambiguous root and unique composition
+    // IDs. Account for non-text layers too when checking duplicate layer IDs.
+    let mut destinations = HashMap::new();
+    let mut count = 0;
+    for item in project.all_items() {
+        let Some(c) = item.comp() else { continue };
+        let cid = item.id()?;
+        for l in c.layers() {
+            count += 1;
+            if count > 1024 {
+                return None;
+            }
+            let h = l.header()?;
+            destinations.entry((cid, h.id)).and_modify(|valid| *valid = false).or_insert(h.layer_type == LayerType::Text);
+        }
+    }
+    links.retain(|_, t| t.channel == Channel::Text && destinations.get(&(t.composition, t.layer)) == Some(&true));
+    Some(links)
+}
+
 /// Recover root text and fully projected children with supported transforms.
 /// The resulting subset is never an assertion of full visual compatibility.
 pub fn text_tracks(report: &ReadReport) -> Option<Composition> {
@@ -166,7 +200,10 @@ fn styles(report: &ReadReport) -> Option<HashMap<String, Content>> {
     let mut result = HashMap::new();
     let mut seen = HashSet::new();
     let mut count = 0;
-    let links = linked(&project, &report.template, true);
+    let links = match linked(&project, &report.template, true) {
+        Some(links) => Some(verified(&project, links)?),
+        None => None,
+    };
     let mut comps = HashSet::new();
     for item in project.all_items() {
         let Some(c) = item.comp() else { continue };
@@ -180,7 +217,8 @@ fn styles(report: &ReadReport) -> Option<HashMap<String, Content>> {
                 return None;
             }
             let Some(h) = l.header() else { continue };
-            if h.layer_type != LayerType::Text || h.is_guide() || !h.is_enabled() {
+            let hidden = h.is_guide() || !h.is_enabled();
+            if h.layer_type != LayerType::Text || (hidden && links.is_none()) {
                 continue;
             }
             let Some(d) = l.text_document() else { continue };
@@ -199,8 +237,8 @@ fn styles(report: &ReadReport) -> Option<HashMap<String, Content>> {
             {
                 continue;
             }
-            result
-                .insert(id.to_owned(), Content::Text { value: d.text, face, size: d.font_size, fill: [r, g, b, a].map(|x| x as f32), shadow: None });
+            let value = if hidden { String::new() } else { d.text };
+            result.insert(id.to_owned(), Content::Text { value, face, size: d.font_size, fill: [r, g, b, a].map(|x| x as f32), shadow: None });
         }
     }
     Some(result)

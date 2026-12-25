@@ -189,6 +189,42 @@ fn ntsc_equivalence_requires_exact_integral_frame_counts() {
 }
 
 #[test]
+fn explicit_hidden_controller_has_identity_and_style_but_no_visible_track() {
+    use craft_mogrt::composition::{panel_summary, text_styles, text_tracks, verified_text_targets};
+    let Some(mut report) = original("Export4/Native27.mogrt") else { return };
+    let baseline = decode(&report).unwrap();
+    let text = baseline.layers[0].id;
+    let plate = baseline.layers[1].id;
+    assert_eq!(verified_text_targets(&report), baseline.controls);
+    let Some(craft_mogrt::Project::Aep { bytes, .. }) = &report.template.project else { panic!("expected AEP") };
+    let layer_offset = |id| {
+        let file = craft_aep::parse(bytes).unwrap();
+        let project = craft_aep::Project::new(&file).unwrap();
+        let layer = project.all_items().into_iter().filter_map(|i| i.comp()).find_map(|c| c.layers().find(|l| l.header().unwrap().id == id)).unwrap();
+        let body = layer.chunk().child(b"ldta").unwrap().bytes().unwrap();
+        body.as_ptr() as usize - bytes.as_ptr() as usize
+    };
+    let text_offset = layer_offset(text);
+    let plate_offset = layer_offset(plate);
+    // The existing craft-aep header reader identifies byte 39 as the eye
+    // switch, offset 0 as the ID and offset 128 as the layer type.
+    let Some(craft_mogrt::Project::Aep { bytes, .. }) = &mut report.template.project else { panic!("expected AEP") };
+    std::sync::Arc::make_mut(bytes)[text_offset + 39] &= !1;
+    assert_eq!(verified_text_targets(&report), baseline.controls);
+    assert!(text_tracks(&report).is_none());
+    let styles = text_styles(&report);
+    assert!(matches!(styles.values().next(),Some(Content::Text{value,size:96.,..}) if value.is_empty()));
+    for (at, value) in [(plate_offset, text), (text_offset + 128, 4)] {
+        let mut invalid = report.clone();
+        let Some(craft_mogrt::Project::Aep { bytes, .. }) = &mut invalid.template.project else { panic!("expected AEP") };
+        std::sync::Arc::make_mut(bytes)[at..at + 4].copy_from_slice(&value.to_be_bytes());
+        assert_eq!(panel_summary(&invalid), Some((1, 0)));
+        assert!(verified_text_targets(&invalid).is_empty());
+        assert!(text_styles(&invalid).is_empty());
+    }
+}
+
+#[test]
 fn identical_frame_counts_preserve_the_exact_key_clock() {
     use craft_mogrt::composition::{Reason, decode_detailed, text_tracks};
     let Some(mut report) = original("Export4/Native27.mogrt") else { return };

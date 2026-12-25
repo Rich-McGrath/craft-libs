@@ -167,3 +167,8 @@ unoverridden rotation and layer opacity are included alongside text.
 If a legacy panel omits all text entries without conflicting records, unique
 defaults may still recover typography alone. Unknown properties never
 acquire a target by their display name or the shape of their default value.
+
+`composition::verified_text_targets` checks panel text paths against unique
+composition and text-layer IDs. It returns IDs and channels only. The source
+layer may be hidden or unsupported for rendering. Hidden layers can provide
+typography through those explicit targets only, with the source string omitted.
