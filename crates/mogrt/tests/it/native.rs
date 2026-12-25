@@ -268,6 +268,9 @@ fn partial_instances_and_controller_links_follow_only_proven_layer_ids() {
             let Body::List { children: fields, .. } = &mut prop.body else { panic!() };
             fields.push(Chunk::data(*b"Utf8", b"thisComp.layer(1).text.sourceText".to_vec()));
         }
+        if !text && count == 2 {
+            bytes(&mut copy, b"ldta")[132..136].copy_from_slice(&999_u32.to_be_bytes());
+        }
         for k in 0..count {
             bytes(&mut copy, b"ldta")[..4].copy_from_slice(&(200 + k as u32).to_be_bytes());
             children.insert(i + 1 + k, copy.clone());
@@ -281,6 +284,7 @@ fn partial_instances_and_controller_links_follow_only_proven_layer_ids() {
         (true, 2, "projected_dependents"),
         (true, 17, "dependent_limit"),
         (false, 1, "projected_instances"),
+        (false, 2, "partial_instances"),
         (false, 16, "repeated_source"),
     ] {
         let mut report = original.clone();
@@ -291,7 +295,11 @@ fn partial_instances_and_controller_links_follow_only_proven_layer_ids() {
         assert!(decode(&report).is_err());
         assert_eq!(verified_text_targets(&report), controller);
         assert_eq!(text_projection_summary(&report).values().next(), Some(&expected));
-        if text && count == 2 {
+        if !text && count == 2 {
+            let c = text_tracks(&report).unwrap();
+            assert_eq!(c.layers.len(), 1);
+            assert_eq!(c.layers[0].keys.len(), 2);
+        } else if text && count == 2 {
             let c = text_tracks(&report).unwrap();
             assert_eq!(c.layers.len(), 2);
             let id = controller.values().next().unwrap().layer;
@@ -342,6 +350,7 @@ fn original_opacity_projects_clamped_segments_and_preserves_strict_rejection() {
     }
     let Some(source) = original("Export5/Expression28.mogrt") else { return };
     for (formula, expected) in [
+        ("time < 1 ? 0 : 80", vec![(30719, 0.), (30720, 80.)]),
         ("linear(time, 1, 3, 0, 90);", vec![(30720, 0.), (92160, 90.)]),
         ("clamp(time*50, 10, 90)", vec![(6144, 10.), (55296, 90.)]),
         ("linear(time,1,3,0,120)", vec![]),

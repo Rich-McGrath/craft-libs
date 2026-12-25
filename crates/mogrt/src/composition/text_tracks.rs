@@ -192,14 +192,20 @@ fn recover(report: &ReadReport, reasons: &mut HashMap<String, &'static str>, cas
                 let shared = destinations.len() > 1;
                 let identity = if shared { *target } else { destinations.first().ok_or("unreachable_source")?.0 };
                 let mut instances = Vec::new();
+                let mut failure = None;
                 for (dest, paths) in destinations {
                     if instances.len() + paths.len() > 16 {
                         return Err("dependent_limit");
                     }
                     let dependent = dest != *target;
                     for (path, order) in paths {
-                        let mut selected =
-                            graph::flatten(&project, &comps, root, graph::Scope { duration, path: Some(&path), dependent }).map_err(|e| e.code())?;
+                        let mut selected = match graph::flatten(&project, &comps, root, graph::Scope { duration, path: Some(&path), dependent }) {
+                            Ok(layers) => layers,
+                            Err(e) => {
+                                failure.get_or_insert(e.code());
+                                continue;
+                            }
+                        };
                         let mut l = selected.pop().ok_or("unreachable_source")?;
                         let Content::Text { value, .. } = &mut l.content else { return Err("target") };
                         if !selected.is_empty() || (l.composition, l.id) != (dest.composition, dest.layer) {
@@ -217,11 +223,14 @@ fn recover(report: &ReadReport, reasons: &mut HashMap<String, &'static str>, cas
                         instances.push((order, l));
                     }
                 }
-                Ok((identity, instances, shared))
+                if instances.is_empty() {
+                    return Err(failure.unwrap_or("unreachable_source"));
+                }
+                Ok((identity, instances, shared, failure.is_some()))
             };
             let reason = match one() {
-                Ok((_, instances, _)) if projected.len() + instances.len() > 64 => return None,
-                Ok((dest, instances, shared)) => {
+                Ok((_, instances, _, _)) if projected.len() + instances.len() > 64 => return None,
+                Ok((dest, instances, shared, incomplete)) => {
                     let omitted = instances.iter().any(|(_, l)| l.omitted_parent_expression());
                     let multiple = instances.len() > 1;
                     for (_, l) in &instances {
@@ -231,7 +240,11 @@ fn recover(report: &ReadReport, reasons: &mut HashMap<String, &'static str>, cas
                     }
                     controls.insert(id.clone(), dest);
                     projected.extend(instances);
-                    if omitted {
+                    if incomplete && omitted {
+                        "partial_instances_without_parent_expression"
+                    } else if incomplete {
+                        "partial_instances"
+                    } else if omitted {
                         "projected_without_parent_expression"
                     } else if shared {
                         "projected_dependents"
@@ -265,7 +278,7 @@ fn recover(report: &ReadReport, reasons: &mut HashMap<String, &'static str>, cas
         if !ids.insert(info.id) || ids.len() > 128 {
             return None;
         }
-        if info.layer_type != LayerType::Text || !info.is_enabled() || info.is_guide() {
+        if info.layer_type != LayerType::Text || !info.is_enabled() || info.is_guide() || info.parent_id.is_some() {
             continue;
         }
         let Some(d) = l.text_document() else { continue };

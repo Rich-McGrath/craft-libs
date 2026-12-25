@@ -42,7 +42,27 @@ fn ramp(s: &str, scale: u32) -> Option<(i32, i32, &str)> {
     (b > a).then_some((a, b, args.next()?))
 }
 
+// Only a literal clock comparison and two scalar or vector literals.
+// Use adjacent source ticks to encode a step in a linear track.
+fn conditional<T>(s: &str, clock: u32, parse: impl Fn(&str) -> Option<T>) -> Option<Vec<(i32, T)>> {
+    let (predicate, choices) = s.split_once('?')?;
+    let predicate = predicate.trim_ascii();
+    let predicate = if predicate.starts_with('(') { predicate.strip_prefix('(')?.strip_suffix(')')?.trim_ascii() } else { predicate };
+    let comparison = predicate.strip_prefix("time")?.trim_ascii_start();
+    let (a, b) = choices.split_once(':')?;
+    let (a, b, threshold) = if let Some(limit) = comparison.strip_prefix('<') { (a, b, limit) } else { (b, a, comparison.strip_prefix(">=")?) };
+    let tick = unit(decimal(threshold.trim_ascii().as_bytes())?, clock)?;
+    let (a, b) = (parse(a)?, parse(b)?);
+    if tick == 0 {
+        return Some(vec![(0, b)]);
+    }
+    Some(vec![(tick - 1, a), (tick, b)])
+}
+
 pub(super) fn scalar(s: &str, base: f64, scale: u32) -> Option<Vec<(i32, f64)>> {
+    if s.contains('?') {
+        return conditional(s, scale, |v| number(v, base));
+    }
     if let Some(args) = s.strip_prefix("clamp(").and_then(|v| v.strip_suffix(')')) {
         let mut parts = args.split(',').map(str::trim_ascii);
         let (y, m) = affine(parts.next()?.as_bytes())?;
@@ -85,6 +105,12 @@ pub(super) fn scalar(s: &str, base: f64, scale: u32) -> Option<Vec<(i32, f64)>> 
 
 pub(super) type Motion = Vec<(i32, [f64; 2])>;
 pub(super) fn position(s: &str, base: [f64; 2], comp: &CompHeader) -> Option<Motion> {
+    if s.contains('?') {
+        if !zero_clock(comp) {
+            return None;
+        }
+        return conditional(s, comp.time_base.timescale, |v| pair(v, base));
+    }
     if s.starts_with("linear(") {
         if !zero_clock(comp) {
             return None;
@@ -110,6 +136,13 @@ pub(super) fn zero_clock(comp: &CompHeader) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn conditional_clock_does_not_fade_between_branches() {
+        assert_eq!(scalar("time < 0.5 ? 0 : value", 70., 100), Some(vec![(49, 0.), (50, 70.)]));
+        assert_eq!(scalar("(time >= 1) ? 20 : 80", 0., 100), Some(vec![(99, 80.), (100, 20.)]));
+        assert!(scalar("time < 1 ? 0 : run()", 0., 100).is_none());
+        assert!(scalar("time < 1 ? 0 : 1 : 2", 0., 100).is_none());
+    }
     #[test]
     fn only_exact_breakpoints_and_bounded_inputs() {
         assert_eq!(scalar("linear(time, 0.5, 2, value, 75)", 25., 100), Some(vec![(50, 25.), (200, 75.)]));
