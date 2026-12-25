@@ -11,7 +11,9 @@ const RANGE: u16 = 64;
 const MEMBER: u16 = 128;
 const INVALID: u16 = 256;
 const RESOLVED: u16 = 512;
-const NAMES: [&str; 10] = [
+const UNMATCHED: u16 = 1024;
+const LAYER_ALIAS: u16 = 2048;
+const NAMES: [&str; 12] = [
     "marker_empty",
     "marker_record",
     "marker_alias",
@@ -22,6 +24,8 @@ const NAMES: [&str; 10] = [
     "marker_member",
     "marker_syntax",
     "marker_resolved",
+    "marker_unmatched",
+    "marker_layer_alias",
 ];
 pub(super) fn codes(bits: u16) -> impl Iterator<Item = &'static str> {
     NAMES.into_iter().enumerate().filter_map(move |(i, name)| (bits & (1 << i) != 0).then_some(name))
@@ -59,7 +63,11 @@ pub(super) fn bind(s: &str, layer: Layer<'_, '_>, flags: &mut u16) -> Option<Str
     };
     match replace(s, &keys, flags) {
         Some(out) => {
-            *flags |= RESOLVED;
+            if *flags & (COUNT | ACCESS) == 0 {
+                *flags |= UNMATCHED;
+            } else {
+                *flags |= RESOLVED;
+            }
             Some(out)
         }
         None => {
@@ -79,6 +87,72 @@ fn assignment(s: &str) -> Option<(&str, &str)> {
     name(lhs).then_some((lhs, rhs.trim_ascii()))
 }
 
+fn declaration<'a>(out: &mut String, tail: &'a str) -> Option<(String, &'a str)> {
+    let tail = tail.trim_start_matches([' ', '\t']);
+    let tail = if let Some(next) = tail.strip_prefix(';') {
+        next
+    } else if tail.starts_with(['\r', '\n']) && !tail.trim_ascii_start().starts_with(['.', '(', '[', '+', '-', '*', '/']) {
+        tail.trim_start_matches(['\r', '\n'])
+    } else {
+        return None;
+    };
+    let pos = out.rfind([';', '\r', '\n']).map_or(0, |i| i + 1);
+    let (id, value) = assignment(&out[pos..])?;
+    if !value.is_empty() || out[..pos].contains(['{', '}']) || matches!(id, "thisLayer" | "thisComp" | "marker" | "time" | "value" | "thisProperty") {
+        return None;
+    }
+    let id = id.to_owned();
+    out.truncate(pos);
+    Some((id, tail))
+}
+
+// Resolve a single, unconditional layer alias. Any assignment to it
+// after its declaration invalidates the whole lookup.
+fn layer_alias(mut s: &str, flags: &mut u16) -> Option<String> {
+    if !s.is_ascii() || s.len() > 4096 {
+        return None;
+    }
+    let mut out = String::new();
+    let mut alias: Option<String> = None;
+    while !s.is_empty() {
+        let n = s.bytes().take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'$')).count();
+        if n == 0 {
+            let n = super::opaque_prefix(s)?.max(1);
+            out.push_str(&s[..n]);
+            s = &s[n..];
+            continue;
+        }
+        let (word, tail) = s.split_at(n);
+        if word == "thisLayer" && out.trim_ascii_end().ends_with('=') {
+            *flags |= LAYER_ALIAS;
+            if alias.is_some() {
+                return None;
+            }
+            let (id, rest) = declaration(&mut out, tail)?;
+            alias = Some(id);
+            s = rest;
+            continue;
+        }
+        if let Some(id) = alias.as_deref()
+            && let Some(attr) = word.strip_prefix(id)
+            && (attr.is_empty() || attr.starts_with('.'))
+        {
+            if attr.is_empty() || out.trim_ascii_end().ends_with('.') {
+                return None;
+            }
+            out.push_str("thisLayer");
+            out.push_str(attr);
+        } else {
+            out.push_str(word);
+        }
+        if out.len() > 4096 {
+            return None;
+        }
+        s = tail;
+    }
+    Some(out)
+}
+
 fn selector(arg: &str, out: &str, alias: Option<&str>, n: usize, flags: &mut u16) -> Option<usize> {
     let count = arg.split_once(".numKeys").filter(|(v, _)| matches!(*v, "marker" | "thisLayer.marker") || Some(*v) == alias);
     let index = if let Some((_, tail)) = count {
@@ -89,11 +163,17 @@ fn selector(arg: &str, out: &str, alias: Option<&str>, n: usize, flags: &mut u16
         // Only a single preceding constant assignment is a valid alias.
         // The property's bare numKeys is distinct from marker.numKeys.
         let (id, subtract) = arg.split_once('-').map_or((arg, None), |(id, v)| (id.trim_ascii(), Some(v.trim_ascii())));
-        if !name(id) || out.contains(['{', '}']) {
+        if !name(id) {
             *flags |= DYNAMIC;
             return None;
         }
-        let mut values = out.split([';', '\n', '\r']).filter_map(assignment).filter_map(|(k, v)| (k == id).then_some(v));
+        let prefix = out.split(['{', '}']).next()?;
+        let remainder = &out[prefix.len()..];
+        if remainder.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|w| w == id) && remainder.contains('=') {
+            *flags |= DYNAMIC;
+            return None;
+        }
+        let mut values = prefix.split([';', '\n', '\r']).filter_map(assignment).filter_map(|(k, v)| (k == id).then_some(v));
         let Some(v) = values.next() else {
             *flags |= DYNAMIC;
             return None;
@@ -119,7 +199,9 @@ fn selector(arg: &str, out: &str, alias: Option<&str>, n: usize, flags: &mut u16
     }
     index
 }
-fn replace(mut s: &str, keys: &[Entry], flags: &mut u16) -> Option<String> {
+fn replace(input: &str, keys: &[Entry], flags: &mut u16) -> Option<String> {
+    let canonical = layer_alias(input, flags)?;
+    let mut s = canonical.as_str();
     if !s.is_ascii() || s.len() > 4096 {
         return None;
     }
@@ -154,17 +236,12 @@ fn replace(mut s: &str, keys: &[Entry], flags: &mut u16) -> Option<String> {
         match member {
             "" => {
                 *flags |= ALIAS;
-                if alias.is_some() || !tail.trim_ascii_start().starts_with(';') {
+                if alias.is_some() {
                     return None;
                 }
-                let pos = out.rfind([';', '\r', '\n']).map_or(0, |i| i + 1);
-                let (id, value) = assignment(&out[pos..])?;
-                if !value.is_empty() || out[..pos].contains(['{', '}']) {
-                    return None;
-                }
-                alias = Some(id.to_owned());
-                out.truncate(pos);
-                s = tail.trim_ascii_start().strip_prefix(';')?;
+                let (id, rest) = declaration(&mut out, tail)?;
+                alias = Some(id);
+                s = rest;
                 continue;
             }
             ".numKeys" => {
@@ -213,6 +290,9 @@ mod tests {
         let bind = |s| replace(s, &keys, &mut 0);
         assert_eq!(bind("thisLayer.marker.numKeys + marker.key(1).time").as_deref(), Some("3 + 0.25"));
         assert_eq!(bind("var m = thisLayer.marker; t=m.key(m.numKeys).time;").as_deref(), Some(" t=1.75;"));
+        assert_eq!(bind("var L = thisLayer;var m=L.marker; if(m.numKeys>0){m.key(1).time;}").as_deref(), Some(" if(3>0){0.25;}"));
+        assert_eq!(bind("L=thisLayer\nm=L.marker\nn=m.numKeys;if(n>0){m.key(n).time;}").as_deref(), Some("n=3;if(n>0){1.75;}"));
+        assert_eq!(bind("L=thisLayer;L.marker.key(L.marker.numKeys).time+L.inPoint").as_deref(), Some("1.75+thisLayer.inPoint"));
         assert_eq!(bind("m=marker;n=m.numKeys;m.key(n-1).time").as_deref(), Some("n=3;1"));
         assert_eq!(bind("m=marker;n=m.numKeys;m.key(n).duration").as_deref(), Some("n=3;0.25"));
         assert_eq!(bind("marker.key(marker.numKeys - 1).index").as_deref(), Some("2"));
