@@ -47,6 +47,9 @@ struct Rectangle {
     inverted: bool,
     position: XY,
     positions: Vec<(i32, XY)>,
+    rotations: Vec<(i32, f64)>,
+    opacities: Vec<(i32, f64)>,
+    scales: Vec<(i32, XY)>,
 }
 
 fn turn([x, y]: XY, degrees: f64) -> XY {
@@ -90,16 +93,21 @@ impl Rectangle {
             return None;
         }
         let tr = l.transform(h.width.into(), h.height.into())?;
-        if [tr.rotation_degrees.source, tr.scale_percent.source, tr.anchor_fraction.source, tr.opacity_percent.source]
-            .iter()
-            .any(|s| !matches!(s, ValueSource::Default | ValueSource::Stored))
-            || tr.position.source == ValueSource::Unreadable
+        if !matches!(tr.anchor_fraction.source, ValueSource::Default | ValueSource::Stored)
+            || [tr.position.source, tr.rotation_degrees.source, tr.scale_percent.source, tr.opacity_percent.source].contains(&ValueSource::Unreadable)
         {
             return None;
         }
+        let scales = layers::linear_keys(l, tr.scale_percent.source, "ADBE Scale", |v| {
+            let xy = [*v.first()?, *v.get(1)?];
+            xy.iter().all(|x| x.abs() <= 10.).then_some(xy)
+        })?;
+        let rotations = layers::linear_keys(l, tr.rotation_degrees.source, "ADBE Rotate Z", |v| v.first().copied())?;
+        let mut opacities =
+            layers::linear_keys(l, tr.opacity_percent.source, "ADBE Opacity", |v| v.first().copied().filter(|x| (0.0..=1.).contains(x)))?;
         let positions = layers::linear_keys(l, tr.position.source, "ADBE Position", |v| Some([*v.first()?, *v.get(1)?]))?;
         let scan = super::literal::scan(l, false, false, false, h)?;
-        if scan.animated != usize::from(!positions.is_empty()) {
+        if scan.animated != [positions.len(), scales.len(), rotations.len(), opacities.len()].iter().filter(|n| **n > 0).count() {
             return None;
         }
         let (size, center, alpha) = match info.layer_type {
@@ -118,6 +126,12 @@ impl Rectangle {
             }
             _ => return None,
         };
+        if !(0.0..=1.).contains(&alpha) {
+            return None;
+        }
+        for (_, v) in &mut opacities {
+            *v *= f64::from(alpha);
+        }
         let opacity = f64::from(alpha) * tr.opacity_percent.value / 100.;
         if !(0.0..=1.).contains(&opacity) {
             return None;
@@ -129,6 +143,9 @@ impl Rectangle {
             rotation: tr.rotation_degrees.value,
             position: [tr.position.value[0], tr.position.value[1]],
             positions,
+            scales,
+            rotations,
+            opacities,
             opacity,
             inverted,
         })
@@ -138,7 +155,7 @@ impl Rectangle {
             return None;
         }
         let mut times = vec![0];
-        if !l.rotations.is_empty() || !l.keys.is_empty() || !l.horizontal_keys().is_empty() {
+        if !self.rotations.is_empty() || !l.rotations.is_empty() || !l.keys.is_empty() || !l.horizontal_keys().is_empty() {
             let step = usize::try_from(h.time_base.frame_duration).ok()?;
             let end = i32::try_from((i128::from(duration.num) * i128::from(h.time_base.timescale)).checked_div(i128::from(duration.den))?).ok()?;
             if step == 0 || end <= 0 || end as usize / step >= 512 {
@@ -147,10 +164,10 @@ impl Rectangle {
             times.extend((0..end).step_by(step));
             times.push(end);
         }
-        for curve in [&l.rotations[..], &l.keys[..], l.horizontal_keys()] {
+        for curve in [&self.rotations[..], &self.opacities[..], &l.rotations[..], &l.keys[..], l.horizontal_keys()] {
             times.extend(curve.iter().map(|v| v.0));
         }
-        for curve in [&self.positions, &l.positions] {
+        for curve in [&self.scales, &self.positions, &l.positions] {
             times.extend(curve.iter().map(|v| v.0));
         }
         times.sort_unstable();
@@ -159,6 +176,7 @@ impl Rectangle {
             return None;
         }
         let mut keys = vec![];
+        let mut edges = vec![];
         for t in times {
             let v = |a: f64, b: f64, f| a + (b - a) * f;
             let sy = sample(&l.keys, l.scale, t, v) / 100.;
@@ -166,10 +184,15 @@ impl Rectangle {
             let angle = sample(&l.rotations, l.rotation, t, v);
             let origin = sample(&l.positions, l.position, t, pair);
             let pos = sample(&self.positions, self.position, t, pair);
-            let vertices = self.vertices(origin, pos, [sx, sy], angle)?;
+            let vertices = self.vertices(origin, pos, [sx, sy], angle, t)?;
+            if !self.opacities.is_empty() {
+                let alpha = sample(&self.opacities, self.opacity, t, v);
+                edges.push((t, [alpha, 0., 0.]));
+            }
             keys.push((t, vertices));
         }
         Some(Mask {
+            edges,
             keys,
             opacity: self.opacity,
             inverted: false,
@@ -178,10 +201,12 @@ impl Rectangle {
             expansion: 0.,
         })
     }
-    fn vertices(&self, origin: XY, pos: XY, [sx, sy]: XY, angle: f64) -> Option<Vec<[f64; 6]>> {
+    fn vertices(&self, origin: XY, pos: XY, [sx, sy]: XY, angle: f64, t: i32) -> Option<Vec<[f64; 6]>> {
+        let scale = sample(&self.scales, self.scale, t, pair);
+        let rotation = sample(&self.rotations, self.rotation, t, |a, b, f| a + (b - a) * f);
         let mut points = vec![];
         for (u, v) in [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)] {
-            let a = turn([(self.center[0] + self.size[0] * u) * self.scale[0], (self.center[1] + self.size[1] * v) * self.scale[1]], self.rotation);
+            let a = turn([(self.center[0] + self.size[0] * u) * scale[0], (self.center[1] + self.size[1] * v) * scale[1]], rotation);
             let b = turn([a[0] + pos[0] - origin[0], a[1] + pos[1] - origin[1]], -angle);
             let (x, y) = (b[0] / sx, b[1] / sy);
             if !(x.abs() <= 100_000. && y.abs() <= 100_000.) {
@@ -203,8 +228,14 @@ fn matte_corners_follow_relative_position_and_scale() {
         inverted: false,
         position: [0., 0.],
         positions: vec![],
+        rotations: vec![],
+        scales: vec![],
+        opacities: vec![],
     };
-    let pts = rect.vertices([50., 20.], [100., 50.], [2., 3.], 0.);
+    let pts = rect.vertices([50., 20.], [100., 50.], [2., 3.], 0., 0);
     assert!(pts.is_some_and(|p| p[0][..2] == [0., 0.] && p[2][..2] == [50., 20.]));
-    assert!(rect.vertices([0.; 2], [0.; 2], [0., 1.], 0.).is_none());
+    assert!(rect.vertices([0.; 2], [0.; 2], [0., 1.], 0., 0).is_none());
+    let moving = Rectangle { scales: vec![(0, [1., 1.]), (100, [3., -3.])], rotations: vec![(0, 0.), (100, 180.)], ..rect };
+    let pts = moving.vertices([0.; 2], [0.; 2], [1.; 2], 0., 50);
+    assert!(pts.is_some_and(|v| (v[0][0] + 30.).abs() < 1e-6 && (v[0][1] + 100.).abs() < 1e-6));
 }

@@ -142,7 +142,7 @@ pub(super) fn convert(
     dependent: bool,
 ) -> Result<Layer, R> {
     let window = check(layer, duration, comp.time_base.timescale, partial)?;
-    let (masks, mask_curves) = super::masks::read(layer, comp)?;
+    let (masks, mask_curves) = super::masks::read(layer, comp, window.delay)?;
     let h = layer.header().ok_or(R::LayerHeader)?;
     let tr = layer.transform(comp.width.into(), comp.height.into()).ok_or(R::Transform)?;
     let [x, y, _] = tr.position.value;
@@ -179,9 +179,6 @@ pub(super) fn convert(
         R::Expression
     })?;
     let animated = literal.animated;
-    if window.delay != 0 && mask_curves > 0 {
-        return Err(R::Timing);
-    }
     literal.visible_time_range = window.visible;
     let rotation = literal.rotation.unwrap_or(rotation);
     let opacity = literal.opacity.unwrap_or(opacity);

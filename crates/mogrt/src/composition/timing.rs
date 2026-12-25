@@ -102,7 +102,7 @@ impl Window {
                 .chain(&mut l.rotations)
                 .map(|k| &mut k.0)
                 .chain(l.positions.iter_mut().map(|k| &mut k.0))
-                .chain(l.masks.iter_mut().flat_map(|m| m.keys.iter_mut().map(|k| &mut k.0)))
+                .chain(l.masks.iter_mut().flat_map(|m| m.keys.iter_mut().map(|k| &mut k.0).chain(m.edges.iter_mut().map(|k| &mut k.0))))
             {
                 *t = self.map(*t)?;
             }
@@ -116,14 +116,7 @@ impl Window {
         clip(&mut l.opacities, blend)?;
         clip(&mut l.positions, point)?;
         for mask in &mut l.masks {
-            if let Some((t, _)) = mask.keys.first_mut()
-                && *t < 0
-            {
-                *t = 0;
-                if mask.keys.len() > 1 {
-                    return Err(R::TimingRemap);
-                }
-            }
+            mask.trim()?;
         }
         if let Some(k) = l.keys.first() {
             l.scale = k.1;
@@ -313,6 +306,7 @@ impl Warp {
                 |a, b, f| a.iter().zip(b).map(|(u, v)| std::array::from_fn(|i| blend(u[i], v[i], f))).collect(),
                 256.min(budget / n),
             )?;
+            self.retime(&mut mask.edges, |u, v, f| std::array::from_fn(|i| blend(u[i], v[i], f)), 256.min(budget / n))?;
             budget = budget.checked_sub(mask.keys.len() * n).ok_or(R::Mask)?;
         }
         Ok(())
