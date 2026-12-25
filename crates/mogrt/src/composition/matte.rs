@@ -26,8 +26,17 @@ pub(super) fn apply<'f, 'a>(
         }
         previous = Some(candidate);
     }
-    let mut rect = selected.and_then(|v| Rectangle::read(p, comp, v, h, duration, matte.mode, true));
-    let omissions = if rect.is_some() { vec!["projection"] } else { describe(p, selected, h, matte.mode, true) };
+    let mut stage = "missing_source";
+    let mut rect = selected.and_then(|v| Rectangle::read(p, comp, v, h, duration, matte.mode, (true, &mut stage)));
+    let omissions = if rect.is_some() {
+        vec!["projection"]
+    } else {
+        let mut tags = describe(p, selected, h, matte.mode, true);
+        if !tags.contains(&stage) {
+            tags.push(stage);
+        }
+        tags
+    };
     for l in out {
         if let Some(masks) = rect.as_mut().and_then(|r| r.project_all(l, h, duration)) {
             l.masks.extend(masks);
@@ -467,14 +476,16 @@ impl Rectangle {
         h: &CompHeader,
         duration: Rational,
         mode: MatteMode,
-        allow_nested: bool,
+        (allow_nested, stage): (bool, &mut &'static str),
     ) -> Option<Self> {
+        *stage = "matte_mode";
         let inverted = match mode {
             MatteMode::Alpha => false,
             MatteMode::AlphaInverted => true,
             _ => return None,
         };
         let info = l.header()?;
+        *stage = "matte_layer";
         if info.is_auto_oriented()
             || info.is_three_d()
             || info.is_null_object()
@@ -489,13 +500,16 @@ impl Rectangle {
             return None;
         }
         let clock = h.time_base.timescale;
+        *stage = "matte_window";
         let window = graph::timing::Window::new(&info, duration, clock, true).ok()?;
+        *stage = "matte_transform";
         let tr = l.transform(h.width.into(), h.height.into())?;
         if !matches!(tr.anchor_fraction.source, ValueSource::Default | ValueSource::Stored)
             || [tr.position.source, tr.rotation_degrees.source, tr.scale_percent.source, tr.opacity_percent.source].contains(&ValueSource::Unreadable)
         {
             return None;
         }
+        *stage = "matte_keys";
         let mut scales = layers::linear_keys(l, tr.scale_percent.source, "ADBE Scale", |v| {
             let xy = [*v.first()?, *v.get(1)?];
             xy.iter().all(|x| x.abs() <= 10.).then_some(xy)
@@ -504,6 +518,7 @@ impl Rectangle {
         let mut opacities =
             layers::linear_keys(l, tr.opacity_percent.source, "ADBE Opacity", |v| v.first().copied().filter(|x| (0.0..=1.).contains(x)))?;
         let mut positions = layers::linear_keys(l, tr.position.source, "ADBE Position", |v| Some([*v.first()?, *v.get(1)?]))?;
+        *stage = "matte_expression";
         let mut scan = super::literal::parent(l, h, false).ok()?;
         let mut omitted = Vec::new();
         let mut additional = Vec::new();
@@ -520,6 +535,7 @@ impl Rectangle {
             omitted.extend(tags.into_iter().filter(|s| matches!(*s, "other_vector_expression" | "fill_expression")));
         }
         super::controllers::apply(p, l, h, &mut scan, false);
+        *stage = "matte_channels";
         if scan.animated != [positions.len(), scales.len(), rotations.len(), opacities.len()].iter().filter(|n| **n > 0).count() {
             return None;
         }
@@ -528,11 +544,24 @@ impl Rectangle {
             graph::timing::shift(l, clock, window.delay, &mut [], &mut scales).ok()?;
         }
         let mut inner = None;
+        *stage = "matte_anchor";
         let (size, center, alpha) = match info.layer_type {
-            LayerType::Shape if tr.anchor_fraction.source == ValueSource::Default => {
-                plates(l, h, window.delay, &mut motions, &mut additional, &mut omitted)?
+            LayerType::Shape => {
+                *stage = "matte_plates";
+                let (size, mut center, alpha) = plates(l, h, window.delay, &mut motions, &mut additional, &mut omitted)?;
+                // As in graph::parent, non-AV layer anchors use layer pixels.
+                let [x, y, _] = tr.text_anchor_px();
+                for c in std::iter::once(&mut center).chain(additional.iter_mut().map(|a| &mut a.1)) {
+                    c[0] -= x;
+                    c[1] -= y;
+                    if !c.iter().all(|n| n.abs() <= 100_000.) {
+                        return None;
+                    }
+                }
+                (size, center, alpha)
             }
             LayerType::Av => {
+                *stage = "matte_source";
                 let (w, height) = p.layer_source_size(&l)?;
                 let size = [f64::from(w), f64::from(height)];
                 if w == 0 || height == 0 {
@@ -568,6 +597,7 @@ impl Rectangle {
         if !(0.0..=1.).contains(&opacity) {
             return None;
         }
+        *stage = "matte_parent";
         let parent = if let Some(id) = info.parent_id { Some(Box::new(parent_frame(p, comp, h, duration, info.id, id)?)) } else { None };
         let mut r = Self {
             motions,
@@ -589,6 +619,7 @@ impl Rectangle {
             opacity,
             inverted,
         };
+        *stage = "matte_formula";
         r.expressions(scan, f64::from(alpha), h)?;
         Some(r)
     }
@@ -654,7 +685,7 @@ impl Rectangle {
                 child = Some(l);
             }
         }
-        Self::read(p, comp, child?, &h, duration, MatteMode::Alpha, false)
+        Self::read(p, comp, child?, &h, duration, MatteMode::Alpha, (false, &mut ""))
     }
     fn alpha(&self, t: i32) -> Option<f64> {
         if self.visible.is_some_and(|(a, b)| t < a || t >= b) {
@@ -956,7 +987,7 @@ fn single_plate_precomp_uses_child_bounds_and_outer_scale() -> Result<(), Reason
             &comp.header().ok_or(Reason::Graph)?,
             comp.duration_ratio().ok_or(Reason::Graph)?,
             MatteMode::Alpha,
-            true,
+            (true, &mut ""),
         ))
     };
     // The unmodified precomp contains both text and a filled rectangle.
@@ -1102,7 +1133,7 @@ fn multiple_opaque_plates_form_a_union_or_its_complement() -> Result<(), Reason>
     let plate = comp.layers().find(|l| l.header().is_some_and(|h| h.layer_type == LayerType::Shape)).ok_or(Reason::Graph)?;
     let h = comp.header().ok_or(Reason::Graph)?;
     let duration = comp.duration_ratio().ok_or(Reason::Graph)?;
-    let mut m = Rectangle::read(&p, &comp, plate, &h, duration, MatteMode::Alpha, true).ok_or(Reason::Matte)?;
+    let mut m = Rectangle::read(&p, &comp, plate, &h, duration, MatteMode::Alpha, (true, &mut "")).ok_or(Reason::Matte)?;
     assert_eq!(m.additional.len(), 1);
     assert_eq!(m.omitted, ["approximate_matte_bounds", "group_transform"]);
     m.additional[0].1[0] += 100.;
@@ -1158,8 +1189,8 @@ fn rectangle_size_expression_preserves_authored_times_and_flags_unsupported_call
             .ok_or(Reason::Graph)?;
         let layer = comp.layers().find(|l| l.header().is_some_and(|h| h.layer_type == LayerType::Shape)).ok_or(Reason::Graph)?;
         let h = comp.header().ok_or(Reason::Graph)?;
-        let plate =
-            Rectangle::read(&p, &comp, layer, &h, comp.duration_ratio().ok_or(Reason::Graph)?, MatteMode::Alpha, true).ok_or(Reason::Matte)?;
+        let plate = Rectangle::read(&p, &comp, layer, &h, comp.duration_ratio().ok_or(Reason::Graph)?, MatteMode::Alpha, (true, &mut ""))
+            .ok_or(Reason::Matte)?;
         assert_eq!(plate.local_corners(0).ok_or(Reason::Graph)?[0], [-240., -90.]);
         let pt = plate.local_corners(30720).ok_or(Reason::Graph)?[0];
         if motion {
