@@ -74,6 +74,10 @@ fn unsupported_parent_expression_preserves_authored_keys_and_distinct_visibility
         assert_eq!(second.omitted_parent_expression(), skip);
         if skip {
             assert!(second.omitted_channels().contains(&"scale"));
+            if expr == "wiggle(2,5)" {
+                assert!(second.omitted_channels().contains(&"scale_noise"));
+                assert!(!second.omitted_channels().contains(&"timing_noise"));
+            }
             assert_eq!(text_projection_summary(&report).values().next(), Some(&"projected_without_parent_expression"));
         }
     }

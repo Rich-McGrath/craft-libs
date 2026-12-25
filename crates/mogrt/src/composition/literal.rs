@@ -100,6 +100,28 @@ const CHANNELS: [&str; 24] = [
     "expr_other",
 ];
 const EFFECT: u32 = 1 << 6;
+macro_rules! hints {
+    ($channel:literal) => {
+        [
+            concat!($channel, "_controller"),
+            concat!($channel, "_layer"),
+            concat!($channel, "_key"),
+            concat!($channel, "_ease"),
+            concat!($channel, "_loop"),
+            concat!($channel, "_sample"),
+            concat!($channel, "_noise"),
+            concat!($channel, "_conditional"),
+            concat!($channel, "_math"),
+            concat!($channel, "_text"),
+            concat!($channel, "_clock"),
+            concat!($channel, "_space"),
+            concat!($channel, "_path"),
+            concat!($channel, "_blocks"),
+            concat!($channel, "_other"),
+        ]
+    };
+}
+const HINTS: [[&str; 15]; 4] = [hints!("scale"), hints!("opacity"), hints!("position"), hints!("timing")];
 
 // Lexical hints only. Never retain tokens or report source strings, even on
 // malformed input. Ignore quoted names and comments.
@@ -168,7 +190,11 @@ impl Inspection {
         if self.skipped_animation && bits == 0 {
             bits |= 1 << 8;
         }
-        CHANNELS.into_iter().enumerate().filter_map(|(i, v)| (bits & (1 << i) != 0).then_some(v)).collect()
+        let mut codes = CHANNELS.into_iter().enumerate().filter_map(|(i, v)| (bits & (1 << i) != 0).then_some(v)).collect::<Vec<_>>();
+        for (mask, names) in self.by_channel.iter().zip(HINTS) {
+            codes.extend(names.into_iter().enumerate().filter_map(|(i, name)| (mask & (1 << (9 + i)) != 0).then_some(name)));
+        }
+        codes
     }
 }
 
@@ -231,6 +257,7 @@ pub(super) struct Inspection {
     pub skipped_animation: bool,
     pub skipped_parent_expression: bool,
     omissions: u32,
+    by_channel: [u32; 4],
     pub remap: Option<Remap>,
     pub visible_time_range: Option<(i32, i32)>,
     pub animated: usize,
@@ -250,6 +277,9 @@ impl Inspection {
         self.skipped_parent_expression |= parent.skipped_parent_expression;
         self.skipped_animation |= parent.skipped_animation || parent.skipped_effects || extra || oriented || effects;
         self.omissions |= parent.omissions;
+        for (bits, inherited) in self.by_channel.iter_mut().zip(parent.by_channel) {
+            *bits |= inherited;
+        }
         if parent.skipped_effects || effects {
             self.omissions |= EFFECT;
         }
@@ -488,7 +518,15 @@ fn inspect(
                 return None;
             }
             *reason = R::ParentExpression;
-            result.omissions |= families(std::str::from_utf8(raw).ok()?);
+            let hints = families(std::str::from_utf8(raw).ok()?);
+            result.omissions |= hints;
+            let channel = ["ADBE Scale", "ADBE Opacity", "ADBE Position"]
+                .iter()
+                .position(|name| is_target(name).is_some())
+                .or_else(|| remap.is_some_and(|c| node.as_chunk().is_some_and(|n| std::ptr::eq(c, n))).then_some(3));
+            if let Some(index) = channel {
+                result.by_channel[index] |= hints;
+            }
             // Unrelated animators and expression-driven geometry can still
             // retain their authored tracks in a partial projection. Never
             // accept an invalid literal as an opacity or rotation value.
