@@ -7,6 +7,8 @@ use std::collections::{HashMap, HashSet};
 
 #[path = "parent.rs"]
 mod parent;
+#[path = "sampled.rs"]
+mod sampled;
 #[path = "timing.rs"]
 pub(super) mod timing;
 
@@ -248,21 +250,22 @@ fn visit(
                 return Err(R::Effect);
             }
             let t = layer.transform(h.width.into(), h.height.into()).ok_or(R::NestedTransform)?;
-            if [t.rotation_degrees.source, t.anchor_fraction.source].iter().any(|v| !matches!(v, ValueSource::Stored | ValueSource::Default))
-                || t.opacity_percent.source == ValueSource::Unreadable
-                || (!partial && t.opacity_percent.source == ValueSource::Keyframed)
-                || t.position.source == ValueSource::Unreadable
-                || t.scale_percent.source == ValueSource::Unreadable
-                || t.rotation_degrees.value != 0.
-                || t.scale_percent.value[0] != t.scale_percent.value[1]
-                || !(0.0..=100.).contains(&t.opacity_percent.value)
-                || (scope.path.is_none() && t.opacity_percent.value != 100.)
-            {
-                return Err(R::NestedTransform);
+            let extra = sampled::Extra::read(layer, &t, [nh.width.into(), nh.height.into()], h.time_base.timescale, window.delay)?;
+            if !partial && !extra.anchors.is_empty() {
+                return Err(R::TransformAnchor);
             }
-            let mut keys = layers::scale_keys(layer, t.scale_percent.source).ok_or(R::Animation)?;
+            if !partial && (!extra.angles.is_empty() || t.rotation_degrees.value != 0.) {
+                return Err(R::TransformRotation);
+            }
+            if t.opacity_percent.source == ValueSource::Unreadable
+                || !(0.0..=100.).contains(&t.opacity_percent.value)
+                || (!partial && (t.opacity_percent.source == ValueSource::Keyframed || t.opacity_percent.value != 100.))
+            {
+                return Err(R::TransformOpacity);
+            }
+            let mut keys = layers::scale_keys(layer, t.scale_percent.source).ok_or(R::TransformScale)?;
             let mut positions =
-                layers::linear_keys(layer, t.position.source, "ADBE Position", |v| Some([*v.first()?, *v.get(1)?])).ok_or(R::Animation)?;
+                layers::linear_keys(layer, t.position.source, "ADBE Position", |v| Some([*v.first()?, *v.get(1)?])).ok_or(R::TransformPosition)?;
             let scan = super::literal::scan(layer, false, scope.path.is_some(), false, &h).ok_or(if scope.path.is_some() {
                 R::ParentExpression
             } else {
@@ -271,15 +274,16 @@ fn visit(
             let mut authored_fades = layers::linear_keys(layer, t.opacity_percent.source, "ADBE Opacity", |v| {
                 v.first().filter(|x| (0.0..=1.).contains(*x)).map(|x| x * 100.)
             })
-            .ok_or(R::Animation)?;
+            .ok_or(R::TransformOpacity)?;
             timing::shift(layer, h.time_base.timescale, window.delay, &mut [&mut keys, &mut authored_fades], &mut positions)?;
             if scan.animated
                 != usize::from(!keys.is_empty())
                     + usize::from(!positions.is_empty())
                     + usize::from(!authored_fades.is_empty())
                     + usize::from(window.remap)
+                    + extra.animated()
             {
-                return Err(R::Animation);
+                return Err(R::TransformChannels);
             }
             let inherited = scan.opacity.or_else(|| authored_fades.first().map(|k| k.1)).unwrap_or(t.opacity_percent.value);
             let mut fades = if authored_fades.is_empty() { scan.opacity_keys } else { authored_fades };
@@ -312,14 +316,33 @@ fn visit(
             for mut l in visit(p, comps, child, seen, depth + 1, child_scope)? {
                 window.apply(&mut l)?;
                 l.literal.skipped_parent_expression |= scan.skipped_parent_expression;
-                inherit_opacity(&mut l, inherited, &fades).ok_or(R::NestedTransform)?;
-                project(&mut l, a, origin, keys.first().map_or(t.scale_percent.value[0], |k| k.1), &keys).ok_or(R::NestedTransform)?;
-                translate(&mut l, origin, &positions).ok_or(R::NestedTransform)?;
+                let m = sampled::Motion {
+                    anchor: a,
+                    anchors: &extra.anchors,
+                    origin,
+                    positions: &positions,
+                    scale: keys.first().map_or(t.scale_percent.value[0], |k| k.1),
+                    scales: &keys,
+                    rotation: t.rotation_degrees.value,
+                    rotations: &extra.angles,
+                    opacity: inherited,
+                    fades: &fades,
+                };
+                if partial && m.needs_samples(&l) {
+                    m.apply(&mut l, h.time_base, duration)?;
+                } else {
+                    inherit_opacity(&mut l, inherited, &fades).ok_or(R::TransformOpacity)?;
+                    project(&mut l, a, origin, m.scale, &keys).ok_or(R::TransformScale)?;
+                    if m.rotation != 0. {
+                        parent::rotate(&mut l, origin, m.rotation).ok_or(R::TransformRotation)?;
+                    }
+                    translate(&mut l, origin, &positions).ok_or(R::TransformPosition)?;
+                }
                 out.push(l);
             }
         }
         if let Some(pid) = info.parent_id {
-            parent::apply(p, comp, &h, info.id, pid, &mut out[first..])?;
+            parent::apply(p, comp, &h, duration, info.id, pid, &mut out[first..])?;
         }
         if out.len() > 64 {
             return Err(R::LayerLimit);
@@ -478,6 +501,49 @@ mod tests {
             keys: vec![],
             content: Content::Rectangle { size: [100., 80.], fill: [1.; 4], stroke: [1.; 4], width: 2. },
         }
+    }
+
+    #[test]
+    fn simultaneous_motion_samples_frame_grid_and_authored_boundaries() {
+        use craft_aep::{Rational, TimeBase};
+        let mut l = child();
+        l.positions = vec![(0, l.position), (10, [1140., 500.])];
+        l.keys = vec![(0, 80.), (10, 40.)];
+        l.rotations = vec![(0, 0.), (10, 40.)];
+        l.opacities = vec![(0, 100.), (10, 60.)];
+        let motion = super::sampled::Motion {
+            origin: [100., 200., 0.],
+            positions: &[(0, [100., 200.]), (3, [100., 200.])],
+            anchor: [960., 540., 0.],
+            anchors: &[(0, [960., 540.]), (10, [1000., 540.])],
+            scale: 100.,
+            scales: &[(0, 100.), (10, 50.)],
+            rotation: 0.,
+            rotations: &[(0, 0.), (10, 180.)],
+            opacity: 100.,
+            fades: &[(0, 100.), (10, 20.)],
+        };
+        let clock = TimeBase { timescale: 10, frame_duration: 5 };
+        assert!(motion.needs_samples(&l));
+        assert_eq!(motion.apply(&mut l, clock, Rational { num: 999, den: 1 }), Err(super::R::TransformSamples));
+        assert_eq!(motion.apply(&mut l, clock, Rational { num: 1, den: 1 }), Ok(()));
+        assert_eq!(l.positions.iter().map(|k| k.0).collect::<Vec<_>>(), [0, 3, 5, 10]);
+        let [x, y] = l.positions[2].1;
+        assert!((x - 130.).abs() < 1e-8 && (y - 305.).abs() < 1e-8);
+        assert_eq!(l.keys[2], (5, 45.));
+        assert_eq!(l.rotations[2], (5, 110.));
+        assert_eq!(l.opacities[2], (5, 48.));
+    }
+
+    #[test]
+    fn static_parent_rotation_turns_the_translated_child_about_parent_origin() {
+        let mut l = child();
+        l.positions = vec![(0, l.position), (20, [1000., 540.])];
+        assert!(super::parent::rotate(&mut l, [960., 540., 0.], 90.).is_some());
+        assert_eq!(l.position, [1000., 680.]);
+        assert_eq!(l.positions[1].1, [960., 580.]);
+        assert_eq!(l.rotation, 90.);
+        assert_eq!(l.literal.rotation, Some(90.));
     }
 
     #[test]

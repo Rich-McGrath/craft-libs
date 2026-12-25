@@ -63,6 +63,13 @@ pub enum Reason {
     ParentAnchor,
     ParentLink,
     Transform,
+    TransformScale,
+    TransformAnchor,
+    TransformPosition,
+    TransformRotation,
+    TransformOpacity,
+    TransformSamples,
+    TransformChannels,
     Animation,
     Expression,
     ParentExpression,
@@ -131,6 +138,13 @@ impl Reason {
             Self::ParentAnchor => "parent_anchor",
             Self::ParentLink => "parent_link",
             Self::Transform => "transform",
+            Self::TransformScale => "transform_scale",
+            Self::TransformAnchor => "transform_anchor",
+            Self::TransformPosition => "transform_position",
+            Self::TransformRotation => "transform_rotation",
+            Self::TransformOpacity => "transform_opacity",
+            Self::TransformSamples => "transform_samples",
+            Self::TransformChannels => "transform_channels",
             Self::Animation => "animation",
             Self::Expression => "expression",
             Self::ParentExpression => "parent_expression",
@@ -156,7 +170,8 @@ impl From<Reason> for DecodeError {
             Panel | PanelMissing | PanelId | PanelConflict | PanelPath | PanelTarget | PanelType | Target | Channel => Unsupported::Binding,
             Graph | LayerHeader | LayerLimit | LayerType | Mask | Matte | Timing | TimingClock | TimingStretch | TimingWindow | TimingRemap
             | TimingSource | Composite | Layer3D | LayerBlend | Adjustment | NullLayer | ParentMissing | ParentCycle | ParentTransform | Parent3D
-            | ParentDepth | ParentAnchor | ParentLink | Transform | Animation | Expression | ParentExpression | SourceTextExpression
+            | ParentDepth | ParentAnchor | ParentLink | Transform | TransformScale | TransformAnchor | TransformPosition | TransformRotation
+            | TransformOpacity | TransformSamples | TransformChannels | Animation | Expression | ParentExpression | SourceTextExpression
             | PositionExpression | Shape | Text | Effect | Source | NestedTransform | Empty => Unsupported::Layer,
         };
         Self { stage, reason }

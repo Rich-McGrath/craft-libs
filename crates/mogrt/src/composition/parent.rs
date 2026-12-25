@@ -9,6 +9,7 @@ pub(super) fn apply<'f, 'a>(
     p: &Project<'f, 'a>,
     comp: &Comp<'f, 'a>,
     h: &CompHeader,
+    duration: craft_aep::Rational,
     child: u32,
     mut id: u32,
     output: &mut [Layer],
@@ -39,39 +40,30 @@ pub(super) fn apply<'f, 'a>(
             return Err(R::ParentTransform);
         }
         let t = l.transform(h.width.into(), h.height.into()).ok_or(R::ParentTransform)?;
-        if !matches!(t.anchor_fraction.source, ValueSource::Stored | ValueSource::Default) {
-            return Err(R::ParentAnchor);
-        }
-        if !matches!(t.rotation_degrees.source, ValueSource::Stored | ValueSource::Default)
-            || t.rotation_degrees.value.abs() > 100_000.
-            || !t.rotation_degrees.value.is_finite()
-            || t.scale_percent.source == ValueSource::Unreadable
-            || t.position.source == ValueSource::Unreadable
-            || t.scale_percent.value[0] != t.scale_percent.value[1]
-        {
-            return Err(R::ParentTransform);
-        }
-        let anchor = match info.layer_type {
-            LayerType::Av if t.anchor_fraction.value[..2] == [0., 0.] => [0.; 3],
+        let units = match info.layer_type {
+            LayerType::Av if t.anchor_fraction.source != ValueSource::Keyframed && t.anchor_fraction.value[..2] == [0., 0.] => [1., 1.],
             LayerType::Av => {
-                let (w, height) = p.layer_source_size(&l).filter(|&(x, y)| x > 0 && y > 0).ok_or(R::ParentAnchor)?;
-                t.anchor_px(w.into(), height.into())
+                let (width, height) = p.layer_source_size(&l).filter(|&(x, y)| x > 0 && y > 0).ok_or(R::ParentAnchor)?;
+                [f64::from(width), f64::from(height)]
             }
-            LayerType::Text => t.text_anchor_px(),
-            LayerType::Shape if t.anchor_fraction.source == ValueSource::Default => [0.; 3],
+            LayerType::Text | LayerType::Shape => [1., 1.],
             _ => return Err(R::ParentAnchor),
         };
+        let anchor = if info.layer_type == LayerType::Av { t.anchor_px(units[0], units[1]) } else { t.text_anchor_px() };
+        let clock = h.time_base.timescale;
+        let delay = super::timing::ticks(info.start, clock)?;
+        let extra = super::sampled::Extra::read(l, &t, units, clock, delay)?;
         let scan = super::super::literal::parent(l, h).ok_or(R::ParentExpression)?;
-        let mut keys = layers::scale_keys(l, t.scale_percent.source).ok_or(R::Animation)?;
-        let mut pos = layers::linear_keys(l, t.position.source, "ADBE Position", |v| Some([*v.first()?, *v.get(1)?])).ok_or(R::Animation)?;
-        if scan.animated != usize::from(!keys.is_empty()) + usize::from(!pos.is_empty()) {
+        let mut keys = layers::scale_keys(l, t.scale_percent.source).ok_or(R::TransformScale)?;
+        let mut pos = layers::linear_keys(l, t.position.source, "ADBE Position", |v| Some([*v.first()?, *v.get(1)?])).ok_or(R::TransformPosition)?;
+        if scan.animated != usize::from(!keys.is_empty()) + usize::from(!pos.is_empty()) + extra.animated() {
             return Err(R::ParentTransform);
         }
         if scan.animated > 0 && (info.stretch_den == 0 || u32::try_from(info.stretch).ok() != Some(info.stretch_den)) {
             return Err(R::Timing);
         }
-        let clock = h.time_base.timescale;
-        super::timing::shift(l, clock, super::timing::ticks(info.start, clock)?, &mut [&mut keys], &mut pos)?;
+
+        super::timing::shift(l, clock, delay, &mut [&mut keys], &mut pos)?;
         let mut origin = t.position.value;
         if let Some(k) = pos.first() {
             origin = [k.1[0], k.1[1], 0.];
@@ -82,6 +74,22 @@ pub(super) fn apply<'f, 'a>(
         }
         for layer in output.iter_mut() {
             layer.literal.skipped_parent_expression |= scan.skipped_parent_expression;
+            let m = super::sampled::Motion {
+                anchor,
+                anchors: &extra.anchors,
+                origin,
+                positions: &pos,
+                scale: t.scale_percent.value[0],
+                scales: &keys,
+                rotation: t.rotation_degrees.value,
+                rotations: &extra.angles,
+                opacity: 100.,
+                fades: &[],
+            };
+            if m.needs_samples(layer) {
+                m.apply(layer, h.time_base, duration)?;
+                continue;
+            }
             project(layer, anchor, origin, keys.first().map_or(t.scale_percent.value[0], |k| k.1), &keys).ok_or(R::ParentTransform)?;
             if t.rotation_degrees.value != 0. {
                 rotate(layer, origin, t.rotation_degrees.value).ok_or(R::ParentTransform)?;
@@ -93,7 +101,7 @@ pub(super) fn apply<'f, 'a>(
     }
 }
 
-fn rotate(layer: &mut Layer, origin: [f64; 3], degrees: f64) -> Option<()> {
+pub(super) fn rotate(layer: &mut Layer, origin: [f64; 3], degrees: f64) -> Option<()> {
     let (sin, cos) = degrees.to_radians().sin_cos();
     for point in std::iter::once(&mut layer.position).chain(layer.positions.iter_mut().map(|k| &mut k.1)) {
         let (x, y) = (point[0] - origin[0], point[1] - origin[1]);
