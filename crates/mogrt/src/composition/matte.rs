@@ -39,6 +39,7 @@ pub(super) fn apply<'f, 'a>(
 
 type XY = [f64; 2];
 struct Rectangle {
+    visible: Option<(i32, i32)>,
     center: XY,
     size: XY,
     scale: XY,
@@ -81,9 +82,6 @@ impl Rectangle {
             || info.is_null_object()
             || info.is_adjustment()
             || info.is_guide()
-            || info.start.num != 0
-            || info.in_relative.num != 0
-            || !graph::covers(info.out_relative, duration)
             || info.stretch_den == 0
             || u32::try_from(info.stretch).ok() != Some(info.stretch_den)
             || !l.effects().is_empty()
@@ -92,23 +90,29 @@ impl Rectangle {
         {
             return None;
         }
+        let clock = h.time_base.timescale;
+        let window = graph::timing::Window::new(&info, duration, clock, true).ok()?;
         let tr = l.transform(h.width.into(), h.height.into())?;
         if !matches!(tr.anchor_fraction.source, ValueSource::Default | ValueSource::Stored)
             || [tr.position.source, tr.rotation_degrees.source, tr.scale_percent.source, tr.opacity_percent.source].contains(&ValueSource::Unreadable)
         {
             return None;
         }
-        let scales = layers::linear_keys(l, tr.scale_percent.source, "ADBE Scale", |v| {
+        let mut scales = layers::linear_keys(l, tr.scale_percent.source, "ADBE Scale", |v| {
             let xy = [*v.first()?, *v.get(1)?];
             xy.iter().all(|x| x.abs() <= 10.).then_some(xy)
         })?;
-        let rotations = layers::linear_keys(l, tr.rotation_degrees.source, "ADBE Rotate Z", |v| v.first().copied())?;
+        let mut rotations = layers::linear_keys(l, tr.rotation_degrees.source, "ADBE Rotate Z", |v| v.first().copied())?;
         let mut opacities =
             layers::linear_keys(l, tr.opacity_percent.source, "ADBE Opacity", |v| v.first().copied().filter(|x| (0.0..=1.).contains(x)))?;
-        let positions = layers::linear_keys(l, tr.position.source, "ADBE Position", |v| Some([*v.first()?, *v.get(1)?]))?;
+        let mut positions = layers::linear_keys(l, tr.position.source, "ADBE Position", |v| Some([*v.first()?, *v.get(1)?]))?;
         let scan = super::literal::scan(l, false, false, false, h)?;
         if scan.animated != [positions.len(), scales.len(), rotations.len(), opacities.len()].iter().filter(|n| **n > 0).count() {
             return None;
+        }
+        graph::timing::shift(l, clock, window.delay, &mut [&mut rotations, &mut opacities], &mut positions).ok()?;
+        if !scales.is_empty() {
+            graph::timing::shift(l, clock, window.delay, &mut [], &mut scales).ok()?;
         }
         let (size, center, alpha) = match info.layer_type {
             LayerType::Shape if tr.anchor_fraction.source == ValueSource::Default => {
@@ -137,6 +141,7 @@ impl Rectangle {
             return None;
         }
         Some(Self {
+            visible: window.visible,
             center,
             size,
             scale: [tr.scale_percent.value[0] / 100., tr.scale_percent.value[1] / 100.],
@@ -155,6 +160,14 @@ impl Rectangle {
             return None;
         }
         let mut times = vec![0];
+        // The matte is transparent outside its half-open layer interval.
+        // Keep the last visible sample and the first hidden sample adjacent.
+        if let Some((a, b)) = self.visible {
+            if a > 0 {
+                times.extend([a - 1, a]);
+            }
+            times.extend([b - 1, b]);
+        }
         if !self.rotations.is_empty() || !l.rotations.is_empty() || !l.keys.is_empty() || !l.horizontal_keys().is_empty() {
             let step = usize::try_from(h.time_base.frame_duration).ok()?;
             let end = i32::try_from((i128::from(duration.num) * i128::from(h.time_base.timescale)).checked_div(i128::from(duration.den))?).ok()?;
@@ -185,8 +198,9 @@ impl Rectangle {
             let origin = sample(&l.positions, l.position, t, pair);
             let pos = sample(&self.positions, self.position, t, pair);
             let vertices = self.vertices(origin, pos, [sx, sy], angle, t)?;
-            if !self.opacities.is_empty() {
-                let alpha = sample(&self.opacities, self.opacity, t, v);
+            if self.visible.is_some() || !self.opacities.is_empty() {
+                let alpha =
+                    if self.visible.is_some_and(|(start, end)| t < start || t >= end) { 0. } else { sample(&self.opacities, self.opacity, t, v) };
                 edges.push((t, [alpha, 0., 0.]));
             }
             keys.push((t, vertices));
@@ -220,6 +234,7 @@ impl Rectangle {
 #[test]
 fn matte_corners_follow_relative_position_and_scale() {
     let rect = Rectangle {
+        visible: None,
         center: [0., 0.],
         size: [100., 60.],
         scale: [1., 1.],
@@ -238,4 +253,54 @@ fn matte_corners_follow_relative_position_and_scale() {
     let moving = Rectangle { scales: vec![(0, [1., 1.]), (100, [3., -3.])], rotations: vec![(0, 0.), (100, 180.)], ..rect };
     let pts = moving.vertices([0.; 2], [0.; 2], [1.; 2], 0., 50);
     assert!(pts.is_some_and(|v| (v[0][0] + 30.).abs() < 1e-6 && (v[0][1] + 100.).abs() < 1e-6));
+}
+#[test]
+fn trimmed_alpha_matte_preserves_opacity_curve_and_exclusive_out() -> Result<(), Reason> {
+    let mut h = CompHeader::parse(&[0; 184]).ok_or(Reason::Graph)?;
+    h.time_base = craft_aep::TimeBase { timescale: 100, frame_duration: 4 };
+    let d = Rational { num: 1, den: 1 };
+    let receiver = Layer {
+        masks: vec![],
+        literal: Default::default(),
+        composition: 1,
+        alignment: 1,
+        positions: vec![],
+        rotations: vec![],
+        opacities: vec![],
+        id: 2,
+        position: [0.; 2],
+        opacity: 100.,
+        rotation: 0.,
+        scale: 100.,
+        keys: vec![],
+        content: Content::Rectangle { size: [100., 80.], fill: [1.; 4], stroke: [0.; 4], width: 0. },
+    };
+    let mut rect = Rectangle {
+        visible: Some((20, 81)),
+        center: [0., 0.],
+        size: [100., 60.],
+        scale: [1., 1.],
+        rotation: 0.,
+        opacity: 1.,
+        inverted: false,
+        position: [0.; 2],
+        positions: vec![(0, [0.; 2]), (100, [100., 0.])],
+        rotations: vec![],
+        scales: vec![],
+        opacities: vec![(0, 0.), (100, 1.)],
+    };
+    let m = rect.project(&receiver, &h, d).ok_or(Reason::Matte)?;
+    assert_eq!(m.mode, "intersect");
+    for (time, alpha) in [(0, 0.), (19, 0.), (20, 0.2), (50, 0.5), (80, 0.8), (81, 0.), (99, 0.)] {
+        assert!((m.sample_edges(time).0 - alpha).abs() < 1e-9);
+    }
+    assert!(m.keys.iter().any(|(t, p)| *t == 20 && p[0][0] == -30.));
+    rect.inverted = true;
+    rect.visible = Some((0, 1));
+    rect.opacities.clear();
+    let m = rect.project(&receiver, &h, d).ok_or(Reason::Matte)?;
+    assert_eq!(m.mode, "subtract");
+    assert_eq!(m.sample_edges(0).0, 1.);
+    assert_eq!(m.sample_edges(1).0, 0.);
+    Ok(())
 }
