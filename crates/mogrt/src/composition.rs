@@ -2,6 +2,7 @@
 //! T3 (text), T4 (rectangle with uniform scale). See README for limitations.
 mod bindings;
 mod dependent;
+mod curves;
 mod error;
 mod text_tracks;
 pub use error::{DecodeError, Reason};

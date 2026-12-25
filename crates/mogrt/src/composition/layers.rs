@@ -1,6 +1,6 @@
 use super::{Content, Layer, Reason as R, Shadow};
 use craft_aep::{
-    BlendMode, CompHeader, Interpolation, Justification, LayerType, ParamValue as V, Project, PropNode, Rational, ShapeItem, ValueSource,
+    BlendMode, CompHeader, Justification, LayerType, ParamValue as V, Project, PropNode, Rational, ShapeItem, ValueSource,
 };
 
 fn rgba([a, r, g, b]: [f64; 4]) -> Option<[f32; 4]> {
@@ -75,26 +75,7 @@ pub(super) fn linear_keys<T>(
         return Some(vec![]);
     }
     let PropNode::Property(p) = layer.properties()?.find(&["ADBE Transform Group", name])? else { return None };
-    let list = p.keys()?;
-    if list.len() > 512 || list.is_empty() {
-        return None;
-    }
-    let mut out = Vec::new();
-    let mut last = -1;
-    for k in list.keyframes() {
-        let t = k.time_units()?;
-        let values = k.value()?;
-        if t <= last
-            || values.iter().any(|v| !v.is_finite() || v.abs() > 100_000.)
-            || k.interpolation_in()? != Interpolation::Linear
-            || k.interpolation_out()? != Interpolation::Linear
-        {
-            return None;
-        }
-        out.push((t, convert(&values)?));
-        last = t;
-    }
-    (out.len() == list.len()).then_some(out)
+    super::curves::keys(p, convert)
 }
 
 pub(super) fn scale_keys(layer: craft_aep::Layer<'_, '_>, source: ValueSource) -> Option<Vec<(i32, f64)>> {
