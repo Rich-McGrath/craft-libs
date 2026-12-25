@@ -1,6 +1,7 @@
 //! Decode the native subset of an embedded AEP. Local evidence: T1 (shadow),
 //! T3 (text), T4 (rectangle with uniform scale). See README for limitations.
 mod bindings;
+mod dependent;
 mod error;
 mod text_tracks;
 pub use error::{DecodeError, Reason};
@@ -155,7 +156,7 @@ pub fn decode_detailed(report: &ReadReport) -> Result<Composition, DecodeError> 
     let (duration, key_time) = graph::playback(&h, ratio, duration, frame.fps.as_ref())?;
     let root = project.all_items().into_iter().find(|i| i.id() == Some(id) && i.comp().is_some()).ok_or(R::Root)?;
     let controls = bindings::read(root.chunk(), source, false)?.links;
-    let layers = graph::flatten(&project, &comps, id, graph::Scope { duration, path: None })?;
+    let layers = graph::flatten(&project, &comps, id, graph::Scope { duration, path: None, dependent: false })?;
     if layers.is_empty() {
         return Err(R::Empty.into());
     }

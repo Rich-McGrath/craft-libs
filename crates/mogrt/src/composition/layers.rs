@@ -133,6 +133,7 @@ pub(super) fn convert(
     comp: &CompHeader,
     duration: Rational,
     partial: bool,
+    dependent: bool,
 ) -> Result<Layer, R> {
     check(layer, duration)?;
     let (masks, mask_curves) = super::masks::read(layer, comp)?;
@@ -152,7 +153,7 @@ pub(super) fn convert(
     {
         return Err(R::Transform);
     }
-    let literal = super::literal::scan(layer, true, partial).ok_or(R::Expression)?;
+    let literal = super::literal::scan(layer, true, partial, dependent).ok_or(R::Expression)?;
     let animated = literal.animated;
     let rotation = literal.rotation.unwrap_or(rotation);
     let opacity = literal.opacity.unwrap_or(opacity);

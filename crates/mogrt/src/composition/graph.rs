@@ -117,11 +117,13 @@ pub(super) fn covers(span: Rational, duration: Rational) -> bool {
 pub(super) struct Scope<'s> {
     pub duration: Rational,
     pub path: Option<&'s [u32]>,
+    pub dependent: bool,
 }
 
-/// Only inspect headers off the requested path. Multiple visible instances
-/// remain ambiguous even if one instance has unsupported transforms.
-pub(super) fn route(comps: &Index<'_, '_>, root: u32, target: &super::Target) -> Result<(Vec<u32>, Vec<usize>), &'static str> {
+type Route = (Vec<u32>, Vec<usize>);
+/// Enumerate each visible path. A repeated source is usable only if every
+/// projected instance is supported, within the depth and fan-out bounds.
+pub(super) fn routes(comps: &Index<'_, '_>, root: u32, target: &super::Target) -> Result<Vec<Route>, &'static str> {
     let mut pending = vec![root];
     let mut visited = HashSet::new();
     let mut parents = HashMap::new();
@@ -147,15 +149,14 @@ pub(super) fn route(comps: &Index<'_, '_>, root: u32, target: &super::Target) ->
                 && let Some(child) = info.source_id
                 && comps.contains_key(&child)
             {
-                parents.entry(child).and_modify(|v| *v = None).or_insert(Some((cid, info.id)));
+                parents.entry(child).or_insert_with(Vec::new).push((cid, info.id));
                 pending.push(child);
             }
         }
     }
-    let mut path = Vec::new();
-    let mut stack = Vec::new();
-    let mut node = (target.composition, target.layer);
-    loop {
+    let mut paths = vec![];
+    let mut todo = vec![((target.composition, target.layer), Vec::new(), Vec::new())];
+    while let Some((node, mut path, mut stack)) = todo.pop() {
         if path.len() > 8 {
             return Err("graph");
         }
@@ -169,13 +170,19 @@ pub(super) fn route(comps: &Index<'_, '_>, root: u32, target: &super::Target) ->
             if parents.contains_key(&root) {
                 return Err("graph");
             }
-            break;
+            path.reverse();
+            stack.reverse();
+            paths.push((path, stack));
+        } else {
+            for &parent in parents.get(&node.0).ok_or("unreachable_source")? {
+                if todo.len() + paths.len() >= 16 {
+                    return Err("repeated_source");
+                }
+                todo.push((parent, path.clone(), stack.clone()));
+            }
         }
-        node = parents.get(&node.0).ok_or("unreachable_source")?.ok_or("repeated_source")?;
     }
-    path.reverse();
-    stack.reverse();
-    Ok((path, stack))
+    Ok(paths)
 }
 
 pub(super) fn flatten(p: &craft_aep::Project<'_, '_>, comps: &Index<'_, '_>, root: u32, scope: Scope) -> Result<Vec<Layer>, R> {
@@ -210,7 +217,7 @@ fn visit(
             continue;
         }
         if info.layer_type != LayerType::Av {
-            let mut value = layers::convert(p, layer, &h, duration, scope.path.is_some())?;
+            let mut value = layers::convert(p, layer, &h, duration, scope.path.is_some(), scope.dependent)?;
             value.composition = id;
             out.push(value);
         } else {
@@ -248,7 +255,7 @@ fn visit(
             let keys = layers::scale_keys(layer, t.scale_percent.source).ok_or(R::Animation)?;
             let positions =
                 layers::linear_keys(layer, t.position.source, "ADBE Position", |v| Some([*v.first()?, *v.get(1)?])).ok_or(R::Animation)?;
-            if super::literal::scan(layer, false, scope.path.is_some()).ok_or(R::Expression)?.animated
+            if super::literal::scan(layer, false, scope.path.is_some(), false).ok_or(R::Expression)?.animated
                 != usize::from(!keys.is_empty()) + usize::from(!positions.is_empty())
             {
                 return Err(R::Animation);

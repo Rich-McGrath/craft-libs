@@ -81,7 +81,7 @@ pub(super) struct Inspection {
     pub rotation_rate: f64,
 }
 
-pub(super) fn scan(layer: Layer<'_, '_>, leaf: bool, partial: bool) -> Option<Inspection> {
+pub(super) fn scan(layer: Layer<'_, '_>, leaf: bool, partial: bool, dependent: bool) -> Option<Inspection> {
     let mut result = Inspection::default();
     // In partial mode isolate animation on the effect stack. Never ignore
     // an expression on a transform, mask, source text or time mapping.
@@ -119,6 +119,11 @@ pub(super) fn scan(layer: Layer<'_, '_>, leaf: bool, partial: bool) -> Option<In
             }
             continue;
         };
+        // The route resolver validated this exact property as a static
+        // reference. Never exempt another expression on the same layer.
+        if dependent && partial && leaf && std::ptr::eq(node.as_chunk()?, layer.source_text_property()?.chunk().as_chunk()?) {
+            continue;
+        }
         if !leaf
             || sources.next().is_some()
             || p.is_animated()

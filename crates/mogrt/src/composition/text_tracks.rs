@@ -167,19 +167,50 @@ fn recover(report: &ReadReport, reasons: &mut HashMap<String, &'static str>) -> 
                 continue;
             }
             let one = || {
-                let (path, order) = graph::route(&comps, root, target)?;
-                let mut selected = graph::flatten(&project, &comps, root, graph::Scope { duration, path: Some(&path) }).map_err(|e| e.code())?;
-                let l = selected.pop().ok_or("unreachable_source")?;
-                if !selected.is_empty() || !matches!(l.content, Content::Text { .. }) || (l.composition, l.id) != (target.composition, target.layer) {
-                    return Err("target");
+                let (dest, paths) = match graph::routes(&comps, root, target) {
+                    Ok(paths) => (*target, paths),
+                    Err("hidden_source") => {
+                        let dest = super::dependent::resolve(&comps, root, *target)?;
+                        if bindings.values().any(|v| *v == dest) {
+                            return Err("dependent_conflict");
+                        }
+                        (dest, graph::routes(&comps, root, &dest)?)
+                    }
+                    Err(reason) => return Err(reason),
+                };
+                let dependent = dest != *target;
+                let mut instances = Vec::new();
+                for (path, order) in paths {
+                    let mut selected =
+                        graph::flatten(&project, &comps, root, graph::Scope { duration, path: Some(&path), dependent }).map_err(|e| e.code())?;
+                    let mut l = selected.pop().ok_or("unreachable_source")?;
+                    let Content::Text { value, .. } = &mut l.content else { return Err("target") };
+                    if !selected.is_empty() || (l.composition, l.id) != (dest.composition, dest.layer) {
+                        return Err("target");
+                    }
+                    if dependent {
+                        *value = fields.iter().find(|(_, v)| **v == id).map(|(s, _)| s.to_string()).ok_or("unmatched_default")?;
+                    }
+                    instances.push((order, l));
                 }
-                Ok((order, l))
+                Ok((dest, instances))
             };
             let reason = match one() {
-                Ok((order, l)) => {
-                    add_controls(&mut controls, bindings, &l);
-                    projected.push((order, l));
-                    "projected"
+                Ok((_, instances)) if projected.len() + instances.len() > 64 => return None,
+                Ok((dest, instances)) => {
+                    let multiple = instances.len() > 1;
+                    for (_, l) in &instances {
+                        add_controls(&mut controls, bindings, l);
+                    }
+                    controls.insert(id.clone(), dest);
+                    projected.extend(instances);
+                    if dest != *target {
+                        "projected_dependent"
+                    } else if multiple {
+                        "projected_instances"
+                    } else {
+                        "projected"
+                    }
                 }
                 Err(code) => code,
             };
@@ -208,7 +239,7 @@ fn recover(report: &ReadReport, reasons: &mut HashMap<String, &'static str>) -> 
         if !seen.insert(id) {
             return None;
         }
-        let Ok(mut layer) = layers::convert(&project, l, &h, duration, true) else { continue };
+        let Ok(mut layer) = layers::convert(&project, l, &h, duration, true, false) else { continue };
         layer.composition = root;
         controls.insert(id.to_owned(), Target { composition: root, layer: info.id, channel: Channel::Text });
         tracks.push(layer);

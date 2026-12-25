@@ -176,9 +176,10 @@ layer may be hidden or unsupported for rendering. Hidden layers can provide
 typography through those explicit targets only, with the source string omitted.
 
 `composition::text_projection_summary` maps verified IDs to stable status
-codes such as `hidden_source`, `unreachable_source`, `repeated_source`,
-`unmatched_default`, `nested_transform` or `projected`. Projection follows
-a single visible route to the target and preserves layer order. Unrelated
+codes such as `hidden_without_link`, `unreachable_source`, `repeated_source`,
+`unmatched_default`, `nested_transform` or `projected`. Partial projection
+follows up to 16 visible instances in layer order. Each shares the source
+ID and all routes for that ID must succeed. Unrelated
 branches and unsupported effects can be omitted in this partial mode.
 Omitted effects do not expose shadow controls. A projected track alone
 cannot certify the complete scene.
@@ -189,3 +190,13 @@ or quotient with a constant divisor. A single `time` term can yield linear
 keys at the endpoints of a zero-origin interval. No calls, arbitrary names,
 code execution, clipping or sampling of nonlinear functions are involved.
 In-memory Expression28 variations test these paths.
+
+For a hidden, static controller in a reachable composition, a single visible
+dependent may supply geometry when its enabled Source Text expression is
+exactly a direct `thisComp.layer(...).text.sourceText` or
+`comp("name").layer(...).text.sourceText` reference. Only unambiguous
+explicit names and positive one-based layer indices qualify. Multiple
+dependents, conflicting panel targets, dynamic selectors and extra statements
+are rejected. The projected control keeps its published ID and points at
+the visible layer. `verified_text_targets` retains the hidden source ID.
+These paths have been tested on in-memory variations of Native27.

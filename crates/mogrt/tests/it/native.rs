@@ -224,7 +224,7 @@ fn explicit_hidden_controller_has_identity_and_style_but_no_visible_track() {
     std::sync::Arc::make_mut(bytes)[text_offset + 39] &= !1;
     assert_eq!(verified_text_targets(&report), baseline.controls);
     assert!(text_tracks(&report).is_none());
-    assert_eq!(craft_mogrt::composition::text_projection_summary(&report).values().next(), Some(&"hidden_source"));
+    assert_eq!(craft_mogrt::composition::text_projection_summary(&report).values().next(), Some(&"hidden_without_link"));
     let styles = text_styles(&report);
     assert!(matches!(styles.values().next(),Some(Content::Text{value,size:96.,..}) if value.is_empty()));
     for (at, value) in [(plate_offset, text), (text_offset + 128, 4)] {
@@ -234,6 +234,68 @@ fn explicit_hidden_controller_has_identity_and_style_but_no_visible_track() {
         assert_eq!(panel_summary(&invalid), Some((1, 0)));
         assert!(verified_text_targets(&invalid).is_empty());
         assert!(text_styles(&invalid).is_empty());
+    }
+}
+
+#[test]
+fn partial_instances_and_controller_links_follow_only_proven_layer_ids() {
+    use craft_aep::{Body, Chunk};
+    use craft_mogrt::composition::{text_projection_summary, text_tracks, verified_text_targets};
+    fn bytes<'a>(c: &'a mut Chunk<'_>, tag: &[u8; 4]) -> &'a mut [u8] {
+        let n = c.children_mut().iter_mut().find(|n| n.is(tag)).unwrap();
+        let Body::Data(data) = &mut n.body else { panic!("expected data") };
+        data.to_mut()
+    }
+    fn list<'a>(c: &'a mut Chunk<'static>, tag: &[u8; 4]) -> Option<&'a mut Chunk<'static>> {
+        if c.is_list(tag) {
+            return Some(c);
+        }
+        c.children_mut().iter_mut().find_map(|n| list(n, tag))
+    }
+    fn copy_layer(c: &mut Chunk<'static>, text: bool, count: usize) -> bool {
+        let Body::List { children, .. } = &mut c.body else { return false };
+        let i = children.iter().position(|n| n.child(b"ldta").and_then(|h| h.bytes()).is_some_and(|b| b[131] == if text { 3 } else { 0 }));
+        let Some(i) = i else { return children.iter_mut().any(|n| copy_layer(n, text, count)) };
+        let mut copy = children[i].clone();
+        if text {
+            bytes(&mut children[i], b"ldta")[39] &= !1;
+            let prop = list(list(&mut copy, b"btds").unwrap(), b"tdbs").unwrap();
+            bytes(prop, b"tdb4")[120] = 1;
+            let Body::List { children: fields, .. } = &mut prop.body else { panic!() };
+            fields.push(Chunk::data(*b"Utf8", b"thisComp.layer(1).text.sourceText".to_vec()));
+        }
+        for k in 0..count {
+            bytes(&mut copy, b"ldta")[..4].copy_from_slice(&(200 + k as u32).to_be_bytes());
+            children.insert(i + 1 + k, copy.clone());
+        }
+        true
+    }
+    let Some(original) = original("Export4/Native27.mogrt") else { return };
+    let controller = verified_text_targets(&original);
+    for (text, count, expected) in
+        [(true, 1, "projected_dependent"), (true, 2, "repeated_dependents"), (false, 1, "projected_instances"), (false, 16, "repeated_source")]
+    {
+        let mut report = original.clone();
+        let Some(craft_mogrt::Project::Aep { bytes, .. }) = &mut report.template.project else { panic!() };
+        let mut f = craft_aep::parse(bytes).unwrap().into_owned();
+        assert!(f.chunks.iter_mut().any(|n| copy_layer(n, text, count)));
+        *bytes = craft_aep::write(&f).unwrap().into();
+        assert!(decode(&report).is_err());
+        assert_eq!(verified_text_targets(&report), controller);
+        assert_eq!(text_projection_summary(&report).values().next(), Some(&expected));
+        if count == 1 {
+            let c = text_tracks(&report).unwrap();
+            assert_eq!(c.layers.len(), if text { 1 } else { 2 });
+            for l in c.layers {
+                assert_eq!(l.id, c.controls.values().next().unwrap().layer);
+                assert_eq!(l.keys.len(), 2);
+                if text {
+                    assert_eq!(l.id, 200);
+                }
+            }
+        } else {
+            assert!(text_tracks(&report).is_none());
+        }
     }
 }
 
