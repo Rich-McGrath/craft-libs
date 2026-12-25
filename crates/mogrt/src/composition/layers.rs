@@ -1,6 +1,6 @@
 use super::{Content, Layer, Shadow};
 use craft_aep::{
-    BlendMode, CompHeader, Interpolation, Justification, LayerType, ParamValue as V, Project, PropNode, Property, Rational, ShapeItem, ValueSource,
+    BlendMode, CompHeader, Interpolation, Justification, LayerType, ParamValue as V, Project, PropNode, Rational, ShapeItem, ValueSource,
 };
 
 fn rgba([a, r, g, b]: [f64; 4]) -> Option<[f32; 4]> {
@@ -36,8 +36,9 @@ fn shadow(project: &Project<'_, '_>, fx: &craft_aep::Effect<'_, '_>) -> Option<S
 fn rectangle(layer: &craft_aep::Layer<'_, '_>) -> Option<Content> {
     let groups = layer.shape_groups();
     let [group] = groups.as_slice() else { return None };
-    let [ShapeItem::Rect { size: Some(size), .. }, ShapeItem::Stroke { stroke, .. }, ShapeItem::Fill { color, .. }] = group.items.as_slice() else {
-        return None;
+    let (size, paint) = match group.items.as_slice() {
+        [ShapeItem::Rect { size: Some(size), .. }, paint @ ..] => (size, paint),
+        _ => return None,
     };
     if group.position.value != [0., 0.] || !size.value.iter().all(|v| (0.01..=16384.).contains(v)) {
         return None;
@@ -47,11 +48,17 @@ fn rectangle(layer: &craft_aep::Layer<'_, '_>) -> Option<Content> {
             return None;
         }
     }
-    // T4 omits default paint values. Both the source notes and the independent
-    // import confirm opaque red, white and a two-pixel stroke.
-    let fill = rgba(color.as_ref().map_or([1., 1., 0., 0.], |c| c.value))?;
-    let width = stroke.width.as_ref().map_or(2., |w| w.value);
-    let stroke = rgba(stroke.color.as_ref().map_or([1.; 4], |c| c.value))?;
+    let (fill, stroke, width) = match paint {
+        // T4 has a stroke item but omits default paint values.
+        [ShapeItem::Stroke { stroke, .. }, ShapeItem::Fill { color, .. }] => (
+            rgba(color.as_ref().map_or([1., 1., 0., 0.], |c| c.value))?,
+            rgba(stroke.color.as_ref().map_or([1.; 4], |c| c.value))?,
+            stroke.width.as_ref().map_or(2., |w| w.value),
+        ),
+        // Native27 has an explicit fill and no stroke item.
+        [ShapeItem::Fill { color: Some(color), .. }] if color.source == ValueSource::Stored => (rgba(color.value)?, [0.; 4], 0.),
+        _ => return None,
+    };
     if !(0.0..=1000.).contains(&width) {
         return None;
     }
@@ -92,21 +99,6 @@ pub(super) fn scale_keys(layer: craft_aep::Layer<'_, '_>, source: ValueSource) -
     })
 }
 
-// An expression or extra animated property would invalidate the flattened curves.
-pub(super) fn animated_count(layer: craft_aep::Layer<'_, '_>) -> Option<usize> {
-    let mut animated = 0;
-    for (_, node) in layer.chunk().descendants() {
-        if node.is_list(b"tdbs") {
-            let p = Property::from_chunk(node)?;
-            if node.child(b"Utf8").is_some() {
-                return None;
-            }
-            animated += usize::from(p.is_animated());
-        }
-    }
-    Some(animated)
-}
-
 pub(super) fn convert(project: &Project<'_, '_>, layer: craft_aep::Layer<'_, '_>, comp: &CompHeader, duration: Rational) -> Option<Layer> {
     let h = layer.header()?;
     let end = h.out_relative;
@@ -142,7 +134,10 @@ pub(super) fn convert(project: &Project<'_, '_>, layer: craft_aep::Layer<'_, '_>
     {
         return None;
     }
-    let animated = animated_count(layer)?;
+    let literal = super::literal::inspect(layer, true)?;
+    let animated = literal.animated;
+    let rotation = literal.rotation.unwrap_or(rotation);
+    let opacity = literal.opacity.unwrap_or(opacity);
     let keys = scale_keys(layer, tr.scale_percent.source)?;
     let positions = linear_keys(layer, tr.position.source, "ADBE Position", |v| Some([*v.first()?, *v.get(1)?]))?;
     let rotations = linear_keys(layer, tr.rotation_degrees.source, "ADBE Rotate Z", |v| v.first().copied())?;
@@ -181,5 +176,19 @@ pub(super) fn convert(project: &Project<'_, '_>, layer: craft_aep::Layer<'_, '_>
         LayerType::Shape if fx.is_empty() => rectangle(&layer)?,
         _ => return None,
     };
-    Some(Layer { composition: 0, alignment, positions, rotations, opacities, id: h.id, position: [x, y], opacity, rotation, scale, keys, content })
+    Some(Layer {
+        literal,
+        composition: 0,
+        alignment,
+        positions,
+        rotations,
+        opacities,
+        id: h.id,
+        position: [x, y],
+        opacity,
+        rotation,
+        scale,
+        keys,
+        content,
+    })
 }

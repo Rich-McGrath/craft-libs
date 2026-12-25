@@ -92,7 +92,7 @@ fn visit(p: &craft_aep::Project<'_, '_>, comps: &Index<'_, '_>, id: u32, seen: &
                 return None;
             }
             let keys = layers::scale_keys(layer, t.scale_percent.source)?;
-            if layers::animated_count(layer)? != usize::from(!keys.is_empty()) {
+            if super::literal::inspect(layer, false)?.animated != usize::from(!keys.is_empty()) {
                 return None;
             }
             let a = t.anchor_px(nh.width.into(), nh.height.into());
@@ -157,6 +157,7 @@ mod tests {
 
     fn child() -> Layer {
         Layer {
+            literal: Default::default(),
             composition: 2,
             alignment: 1,
             positions: vec![],

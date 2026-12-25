@@ -3,6 +3,7 @@
 mod bindings;
 mod graph;
 mod layers;
+mod literal;
 
 use crate::{IssueCode, Kind, Project, ReadReport, Role, Value};
 use std::collections::HashMap;
@@ -37,6 +38,7 @@ pub struct Composition {
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct Layer {
+    literal: literal::Inspection,
     pub composition: u32,
     pub alignment: u32,
     pub positions: Vec<(i32, [f64; 2])>,
@@ -138,8 +140,8 @@ pub fn decode(report: &ReadReport) -> Result<Composition, Unsupported> {
         let layer = layers.iter().find(|l| l.id == target.layer && l.composition == target.composition).ok_or(U::Binding)?;
         if matches!(default, Value::Slider { .. })
             && match target.channel {
-                Channel::Rotation => layer.rotations.is_empty(),
-                Channel::LayerOpacity => layer.opacities.is_empty(),
+                Channel::Rotation => layer.rotations.is_empty() && layer.literal.rotation.is_none(),
+                Channel::LayerOpacity => layer.opacities.is_empty() && layer.literal.opacity.is_none(),
                 _ => false,
             }
         {

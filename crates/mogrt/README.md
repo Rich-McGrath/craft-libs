@@ -16,7 +16,10 @@ as a substitute for the project. Never log packages, raw labels or values.
 The private corpus in `tests/it/local.tsv` maps each observation to an
 original export made in a separate, non-coding UI observer session. Source
 observations are in its accompanying PROVENANCE.md and matching expected
-TOMLs. The reader uses only these samples as format evidence.
+TOMLs. Additional private tests in `tests/it/native.tsv` use original
+artwork created separately in After Effects. Native27 publishes child text
+from a precomposition with a fill-only rectangle and linear parent scale.
+Expression28 sets a literal opacity and leaves a rotation expression disabled.
 
 - All four definition.json records use API 2.3 and en_US. Duration is in
   seconds. The frame data, preview lengths and T2 project end tick agree
@@ -71,6 +74,8 @@ bytes. This crate does not install fonts or open any paths.
 
 Set `CRAFT_MOGRT` to the private corpus directory and `CRAFT_MOGRT_REQUIRED=1`
 when running `cargo test -p craft-mogrt` to require all four SHA-256 checks.
+For the separate originals, set `CRAFT_MOGRT_NATIVE` to their common
+directory and `CRAFT_MOGRT_NATIVE_REQUIRED=1` to require their checks.
 No packages are committed or downloaded. Tests without these private inputs
 report a missing corpus through craft-testkit. Mutations use those same
 exports. The contributing observer reported no redistribution licence.
@@ -99,9 +104,15 @@ keys falls outside this subset because their products need not be linear.
 Reject repeated references, cycles and ambiguous roots. Scope the panel to the
 root item and prefer CIF3, then CIF2, then CIFO, with no retry after a malformed
 panel. A legacy version flag allows compatible 1.x and 2.0–2.2 layouts through
-the structural checks. Older versions and multi-composition inputs are exercised
-using variations on the approved corpus. Only one layer per
-composition is covered by original exports. Reject ambiguous or missing
+the structural checks. Older versions are exercised using variations on the
+approved corpus. Native27 covers two layers in the child composition.
+Reject ambiguous or missing
 targets and unsupported layers. Do not evaluate expressions, invoke effects
 externally, open linked files or register fonts. Unknown styling and layout
 can still differ. A successful decode does not imply exact visual parity.
+
+For a leaf layer's unkeyed Opacity or Z Rotation, the reader can parse one
+decimal literal of at most 32 bytes as a constant. Disabled literals retain
+the stored transform. A panel binding to a channel overridden by an enabled
+literal makes the placement unsupported. Reject formulas, identifiers, code,
+nondecimal notation, expressions on other properties, masks and mattes.

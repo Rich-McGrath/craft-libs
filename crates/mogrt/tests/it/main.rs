@@ -8,6 +8,8 @@ use craft_testkit::{
 use craft_zip::{Archive, Compression, Limits, Writer};
 use std::sync::Arc;
 
+mod native;
+
 fn fixture(name: &str) -> Option<Arc<[u8]>> {
     let dir = corpus::pinned(Some("CRAFT_MOGRT"), include_str!("local.tsv"))?;
     Some(std::fs::read(dir.join(name)).expect("verified package").into())
