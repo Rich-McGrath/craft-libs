@@ -64,19 +64,17 @@ pub fn text_tracks(report: &ReadReport) -> Option<Composition> {
     let h = comp.header()?;
     let frame = source.frame.as_ref()?;
     let len = source.duration.as_ref()?;
-    let duration = comp.duration_ratio()?;
+    let duration = graph::playback(&h, comp.duration_ratio()?, len)?;
     if h.time_base.timescale == 0
         || u32::from(h.width) != frame.width
         || u32::from(h.height) != frame.height
         || h.pixel_aspect.num != h.pixel_aspect.den
-        || duration.den <= 0
-        || i128::from(duration.num) * i128::from(len.denominator) != i128::from(duration.den) * i128::from(len.numerator)
     {
         return None;
     }
     let links = linked(&project, source);
     if let Some(bindings) = &links
-        && let Ok(all) = graph::flatten(&project, &comps, root)
+        && let Ok(all) = graph::flatten(&project, &comps, root, graph::Scope { duration, text_only: true })
     {
         let mut projected = Vec::new();
         let mut controls = HashMap::new();

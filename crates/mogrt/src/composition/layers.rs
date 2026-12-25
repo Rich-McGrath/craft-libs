@@ -112,8 +112,7 @@ pub(super) fn check(layer: craft_aep::Layer<'_, '_>, duration: Rational) -> Resu
     }
     if info.start.num != 0
         || info.in_relative.num != 0
-        || info.out_relative.den <= 0
-        || i128::from(info.out_relative.num) * i128::from(duration.den) != i128::from(duration.num) * i128::from(info.out_relative.den)
+        || !super::graph::covers(info.out_relative, duration)
         || info.stretch_den == 0
         || u32::try_from(info.stretch).ok() != Some(info.stretch_den)
     {

@@ -102,12 +102,21 @@ the separate import survey confirm these defaults and timing.
 The conversion is opt-in and bounded to 16 MiB of project input, 100000
 chunks, depth 48, 512 controls, 128 compositions, eight nested levels
 and 64 visible layers. Each supported transform accepts up to 512 linear keys.
-Same-clock full-length precompositions support static translation and uniform
+Same-clock precompositions covering the playback interval support static translation and uniform
 scale. A linear scale curve on a precomposition also moves each child about
 the parent's anchor. The reader emits position and scale keys at the parent
 key times. A varying parent scale combined with varying child position or
 scale falls outside this subset because their products need not be linear.
 Identical values throughout a linear key sequence count as a constant.
+
+When the declared duration is shorter than the project, require a frame-aligned
+work area starting at zero whose end agrees exactly with that duration.
+Compare rational values without rounding. Each contributing layer and nested
+composition must cover the whole interval. Keep subsequent source keys so
+interpolation before the cut stays intact. A timing mismatch at the root
+reports `duration`. In-memory variations of Native27 exercise the work area
+and rejection paths. No independently authored trimmed export has been verified.
+
 Reject repeated references, cycles and ambiguous roots. Scope the panel to the
 root item and prefer CIF3, then CIF2, then CIFO, with no retry after a malformed
 panel. A legacy version flag allows compatible 1.x and 2.0–2.2 layouts through
@@ -130,7 +139,10 @@ T1 and Expression28 establish editable root text, including shadow and literal
 opacity. Native27 demonstrates child text whose local position cannot be used
 as a root position. When strict conversion fails, callers can request text
 tracks or typography alone. A valid text binding takes precedence over matching layer text.
-Native27 also checks projection of the nested text track through its parent scale. These are partial results. Only unique nonempty
+Native27 also checks projection of the nested text track through its parent
+scale. A variation with an unsupported sibling rectangle retains that bound
+text track while strict placement still reports `shape`. These are partial
+results. Only unique nonempty
 published defaults match, with no layer-name guesses or script execution.
 The reader preserves the strict failure stage and reports the first specific
 reason through `decode_detailed`. A successful partial match does not establish

@@ -11,6 +11,62 @@ fn original(path: &str) -> Option<ReadReport> {
     Some(read(input.into(), &Options::default()).expect("read original template"))
 }
 
+// Mutate only the in-memory original's root work area, using craft-aep's
+// CompHeader offsets. No package or project is written back.
+fn set_work_area(report: &mut ReadReport, start: u32, end: u32) {
+    let Some(craft_mogrt::Project::Aep { bytes, composition_hint, .. }) = &mut report.template.project else { panic!("expected AEP") };
+    let offset = {
+        let file = craft_aep::parse(bytes).unwrap();
+        let p = craft_aep::Project::new(&file).unwrap();
+        let comp = p.all_items().into_iter().filter_map(|i| i.comp()).find(|c| c.name() == *composition_hint).unwrap();
+        let cdta = comp.item().chunk().child(b"cdta").unwrap().bytes().unwrap();
+        let mut matches = bytes.windows(cdta.len()).enumerate().filter(|(_, b)| *b == cdta);
+        let (offset, _) = matches.next().unwrap();
+        assert!(matches.next().is_none());
+        offset
+    };
+    let bytes = std::sync::Arc::make_mut(bytes);
+    bytes[offset + 28..offset + 32].copy_from_slice(&start.to_be_bytes());
+    bytes[offset + 36..offset + 40].copy_from_slice(&end.to_be_bytes());
+}
+
+#[test]
+fn shorter_zero_origin_work_area_keeps_original_key_times() {
+    use craft_mogrt::composition::{Reason, decode_detailed, text_tracks};
+    let Some(mut report) = original("Export4/Native27.mogrt") else { return };
+    let baseline = decode(&report).unwrap();
+    let end = 75 * 1024;
+    report.template.duration = Some(craft_mogrt::Ratio { numerator: 5, denominator: 2 });
+    assert_eq!(decode_detailed(&report).unwrap_err().reason, Reason::Duration);
+    set_work_area(&mut report, 0, end);
+    let trimmed = decode(&report).unwrap();
+    assert_eq!(trimmed.layers[0].keys, baseline.layers[0].keys);
+    assert_eq!(text_tracks(&report).unwrap().layers[0].positions, baseline.layers[0].positions);
+    set_work_area(&mut report, 1024, end + 1024);
+    assert_eq!(decode_detailed(&report).unwrap_err().reason, Reason::Duration);
+    assert!(text_tracks(&report).is_none());
+    set_work_area(&mut report, 0, end + 1);
+    report.template.duration = Some(craft_mogrt::Ratio { numerator: u64::from(end + 1), denominator: 30720 });
+    assert_eq!(decode_detailed(&report).unwrap_err().reason, Reason::Duration);
+}
+
+#[test]
+fn unsupported_sibling_shape_preserves_bound_child_animation_only_in_partial_mode() {
+    use craft_mogrt::composition::{Reason, decode_detailed, text_tracks};
+    let Some(mut report) = original("Export4/Native27.mogrt") else { return };
+    let baseline = decode(&report).unwrap();
+    let Some(craft_mogrt::Project::Aep { bytes, .. }) = &mut report.template.project else { panic!("expected AEP") };
+    let size = [480_f64.to_be_bytes(), 180_f64.to_be_bytes()].concat();
+    let index = bytes.windows(size.len()).position(|b| b == size).unwrap();
+    std::sync::Arc::make_mut(bytes)[index..index + 8].copy_from_slice(&20000_f64.to_be_bytes());
+    assert_eq!(decode_detailed(&report).unwrap_err().reason, Reason::Shape);
+    let partial = text_tracks(&report).unwrap();
+    assert_eq!(partial.layers.len(), 1);
+    assert_eq!(partial.controls, baseline.controls);
+    assert_eq!(partial.layers[0].positions, baseline.layers[0].positions);
+    assert_eq!(partial.layers[0].keys, baseline.layers[0].keys);
+}
+
 #[test]
 fn child_text_and_fill_only_shape_follow_precomp_scale() {
     let Some(report) = original("Export4/Native27.mogrt") else { return };

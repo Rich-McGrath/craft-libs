@@ -1,8 +1,8 @@
-//! Resolve a unique root and flatten same-clock, full-length precompositions.
+//! Resolve a unique root and flatten precompositions covering the playback interval.
 //! A property is identified by both its composition and its layer.
 use super::{Layer, Reason as R, layers};
 use crate::{Project, Template};
-use craft_aep::{Comp, LayerType, ValueSource};
+use craft_aep::{Comp, CompHeader, LayerType, Rational, ValueSource};
 use std::collections::{HashMap, HashSet};
 
 type Index<'f, 'a> = HashMap<u32, Comp<'f, 'a>>;
@@ -29,12 +29,51 @@ pub(super) fn index<'f, 'a>(p: &craft_aep::Project<'f, 'a>, source: &Template) -
     Some((root, comps))
 }
 
-pub(super) fn flatten(p: &craft_aep::Project<'_, '_>, comps: &Index<'_, '_>, root: u32) -> Result<Vec<Layer>, R> {
-    let mut seen = HashSet::new();
-    visit(p, comps, root, &mut seen, 0)
+/// Only accept an exact full duration or an explicit zero-origin work area.
+/// The duration denominator can differ from the composition key clock.
+pub(super) fn playback(h: &CompHeader, full: Rational, declared: &crate::Ratio) -> Option<Rational> {
+    if declared.numerator == 0 || declared.denominator == 0 || full.num <= 0 || full.den <= 0 {
+        return None;
+    }
+    let same = |v: Rational| i128::from(v.num) * i128::from(declared.denominator) == i128::from(v.den) * i128::from(declared.numerator);
+    if same(full) {
+        return Some(full);
+    }
+    let end = h.work_area_end_units?;
+    let frame = h.time_base.frame_duration;
+    if h.work_area_start_units != 0 || frame == 0 || !end.is_multiple_of(frame) {
+        return None;
+    }
+    let trim = Rational { num: end.into(), den: h.time_base.timescale.into() };
+    (covers(full, trim) && same(trim)).then_some(trim)
 }
 
-fn visit(p: &craft_aep::Project<'_, '_>, comps: &Index<'_, '_>, id: u32, seen: &mut HashSet<u32>, depth: usize) -> Result<Vec<Layer>, R> {
+pub(super) fn covers(span: Rational, duration: Rational) -> bool {
+    span.den > 0
+        && duration.den > 0
+        && duration.num > 0
+        && i128::from(span.num) * i128::from(duration.den) >= i128::from(duration.num) * i128::from(span.den)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Scope {
+    pub duration: Rational,
+    pub text_only: bool,
+}
+
+pub(super) fn flatten(p: &craft_aep::Project<'_, '_>, comps: &Index<'_, '_>, root: u32, scope: Scope) -> Result<Vec<Layer>, R> {
+    let mut seen = HashSet::new();
+    visit(p, comps, root, &mut seen, 0, scope)
+}
+
+fn visit(
+    p: &craft_aep::Project<'_, '_>,
+    comps: &Index<'_, '_>,
+    id: u32,
+    seen: &mut HashSet<u32>,
+    depth: usize,
+    scope: Scope,
+) -> Result<Vec<Layer>, R> {
     // Reject repeated instances too: one author binding must not silently
     // edit just one copy of a shared composition.
     if depth > 8 || !seen.insert(id) {
@@ -42,7 +81,7 @@ fn visit(p: &craft_aep::Project<'_, '_>, comps: &Index<'_, '_>, id: u32, seen: &
     }
     let comp = comps.get(&id).ok_or(R::Graph)?;
     let h = comp.header().ok_or(R::Graph)?;
-    let duration = comp.duration_ratio().ok_or(R::Graph)?;
+    let duration = scope.duration;
     let mut out = vec![];
     let mut ids = HashSet::new();
     for layer in comp.layers() {
@@ -54,7 +93,14 @@ fn visit(p: &craft_aep::Project<'_, '_>, comps: &Index<'_, '_>, id: u32, seen: &
             continue;
         }
         if info.layer_type != LayerType::Av {
-            let mut value = layers::convert(p, layer, &h, duration)?;
+            if scope.text_only && info.layer_type != LayerType::Text {
+                continue;
+            }
+            let mut value = match layers::convert(p, layer, &h, duration) {
+                Ok(value) => value,
+                Err(_) if scope.text_only => continue,
+                Err(reason) => return Err(reason),
+            };
             value.composition = id;
             out.push(value);
         } else {
@@ -63,7 +109,7 @@ fn visit(p: &craft_aep::Project<'_, '_>, comps: &Index<'_, '_>, id: u32, seen: &
             let nested = comps.get(&child).ok_or(R::Source)?;
             let nh = nested.header().ok_or(R::Graph)?;
             if nh.time_base.timescale != h.time_base.timescale
-                || nested.duration_ratio().ok_or(R::Timing)?.reduced() != duration.reduced()
+                || !covers(nested.duration_ratio().ok_or(R::Timing)?, duration)
                 || nh.pixel_aspect.num != nh.pixel_aspect.den
             {
                 return Err(R::Timing);
@@ -90,7 +136,7 @@ fn visit(p: &craft_aep::Project<'_, '_>, comps: &Index<'_, '_>, id: u32, seen: &
                 return Err(R::Animation);
             }
             let a = t.anchor_px(nh.width.into(), nh.height.into());
-            for mut l in visit(p, comps, child, seen, depth + 1)? {
+            for mut l in visit(p, comps, child, seen, depth + 1, scope)? {
                 project(&mut l, a, t.position.value, t.scale_percent.value[0], &keys).ok_or(R::NestedTransform)?;
                 out.push(l);
             }
@@ -152,6 +198,17 @@ fn project(l: &mut Layer, anchor: [f64; 3], origin: [f64; 3], percent: f64, keys
 mod tests {
     use super::{Layer, project};
     use crate::composition::Content;
+
+    #[test]
+    fn exact_coverage_requires_the_last_tick_and_valid_denominators() {
+        use craft_aep::Rational;
+        let interval = Rational { num: 5, den: 2 };
+        assert!(super::covers(Rational { num: 76800, den: 30720 }, interval));
+        assert!(super::covers(Rational { num: 153600, den: 30720 }, interval));
+        assert!(!super::covers(Rational { num: 76799, den: 30720 }, interval));
+        assert!(!super::covers(Rational { num: 1, den: 0 }, interval));
+        assert!(!super::covers(interval, Rational { num: 0, den: 1 }));
+    }
 
     fn child() -> Layer {
         Layer {

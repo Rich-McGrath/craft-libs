@@ -141,12 +141,10 @@ pub fn decode_detailed(report: &ReadReport) -> Result<Composition, DecodeError> 
     {
         return Err(R::Geometry.into());
     }
-    if ratio.den <= 0 || i128::from(ratio.num) * i128::from(duration.denominator) != i128::from(ratio.den) * i128::from(duration.numerator) {
-        return Err(R::Duration.into());
-    }
+    let duration = graph::playback(&h, ratio, duration).ok_or(R::Duration)?;
     let root = project.all_items().into_iter().find(|i| i.id() == Some(id) && i.comp().is_some()).ok_or(R::Root)?;
     let controls = bindings::read(root.chunk(), source).ok_or(R::Panel)?;
-    let layers = graph::flatten(&project, &comps, id)?;
+    let layers = graph::flatten(&project, &comps, id, graph::Scope { duration, text_only: false })?;
     if layers.is_empty() {
         return Err(R::Empty.into());
     }
