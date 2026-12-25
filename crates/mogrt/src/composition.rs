@@ -226,6 +226,10 @@ pub fn decode_detailed(report: &ReadReport) -> Result<Composition, DecodeError> 
 }
 
 impl Layer {
+    /// Projection and timing status codes, without any source data.
+    pub fn projected_channels(&self) -> Vec<&'static str> {
+        self.literal.projected_channels()
+    }
     /// Omitted animation categories, without any source data.
     pub fn omitted_channels(&self) -> Vec<&'static str> {
         self.literal.omitted_channels()

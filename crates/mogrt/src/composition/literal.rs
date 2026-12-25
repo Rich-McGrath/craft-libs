@@ -100,6 +100,96 @@ const CHANNELS: [&str; 24] = [
     "expr_other",
 ];
 const EFFECT: u32 = 1 << 6;
+const REMAP_HINTS: [&str; 32] = [
+    "remap_if",
+    "remap_ternary",
+    "remap_linear",
+    "remap_ease",
+    "remap_ease_in",
+    "remap_ease_out",
+    "remap_clamp",
+    "remap_this_layer",
+    "remap_in",
+    "remap_out",
+    "remap_start",
+    "remap_comp",
+    "remap_duration",
+    "remap_frame",
+    "remap_marker",
+    "remap_source",
+    "remap_assign",
+    "remap_braces",
+    "remap_boolean",
+    "remap_nearest",
+    "remap_count",
+    "remap_property",
+    "remap_value",
+    "remap_index",
+    "remap_local",
+    "remap_function",
+    "remap_comment",
+    "remap_quote",
+    "remap_array",
+    "remap_return",
+    "remap_arithmetic",
+    "remap_comparison",
+];
+
+fn timing_hints(src: &str) -> u32 {
+    let mut rest = src.as_bytes();
+    let mut flags = 0;
+    while let Some((&c, next)) = rest.split_first() {
+        if matches!(c, b'\'' | b'"' | b'`') || rest.starts_with(b"//") || rest.starts_with(b"/*") {
+            flags |= 1 << if c == b'/' { 26 } else { 27 };
+            let Some(n) = src.get(src.len() - rest.len()..).and_then(opaque_prefix) else { break };
+            rest = &rest[n..];
+            continue;
+        }
+        let n = rest.iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_').count().max(1);
+        let (token, tail) = rest.split_at(n);
+        rest = tail;
+        if matches!(c, b'=' | b'>' | b'<' | b'!') && next.starts_with(b"=") {
+            flags |= 1 << 31;
+            rest = next.strip_prefix(b"==").unwrap_or(&next[1..]);
+            continue;
+        }
+        let index = match token {
+            b"if" | b"else" => 0,
+            b"?" => 1,
+            b"linear" => 2,
+            b"ease" => 3,
+            b"easeIn" => 4,
+            b"easeOut" => 5,
+            b"clamp" => 6,
+            b"thisLayer" => 7,
+            b"inPoint" => 8,
+            b"outPoint" => 9,
+            b"startTime" => 10,
+            b"thisComp" => 11,
+            b"duration" => 12,
+            b"frameDuration" | b"timeToFrames" | b"framesToTime" => 13,
+            b"marker" => 14,
+            b"source" => 15,
+            b"=" => 16,
+            b"{" | b"}" => 17,
+            b"!" | b"&" | b"|" | b"true" | b"false" => 18,
+            b"nearestKey" => 19,
+            b"numKeys" => 20,
+            b"thisProperty" | b"timeRemap" => 21,
+            b"value" => 22,
+            b"index" => 23,
+            b"var" | b"let" | b"const" => 24,
+            b"function" => 25,
+            b"[" | b"]" => 28,
+            b"return" => 29,
+            b"+" | b"-" | b"*" | b"/" | b"%" => 30,
+            b">" | b"<" => 31,
+            _ => continue,
+        };
+        flags |= 1 << index;
+    }
+    flags
+}
 macro_rules! hints {
     ($channel:literal) => {
         [
@@ -177,6 +267,23 @@ fn families(src: &str) -> u32 {
 }
 
 impl Inspection {
+    pub(super) fn projected_channels(&self) -> Vec<&'static str> {
+        [
+            "projected_timing",
+            "projected_opacity",
+            "projected_rotation",
+            "projected_position",
+            "projected_scale",
+            "timing_unresolved",
+            "timing_range",
+            "timing_keys",
+        ]
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, name)| (self.projected & (1 << i) != 0).then_some(name))
+        .collect()
+    }
+
     pub fn omit_remap(&mut self) {
         self.skipped_parent_expression = true;
         self.omissions |= 1 << 5;
@@ -194,6 +301,7 @@ impl Inspection {
         for (mask, names) in self.by_channel.iter().zip(HINTS) {
             codes.extend(names.into_iter().enumerate().filter_map(|(i, name)| (mask & (1 << (9 + i)) != 0).then_some(name)));
         }
+        codes.extend(REMAP_HINTS.into_iter().enumerate().filter_map(|(i, name)| (self.time_hints & (1 << i) != 0).then_some(name)));
         codes
     }
 }
@@ -253,7 +361,9 @@ fn key_index(arg: &str, n: usize) -> Option<usize> {
     let integer = |s: &str| {
         (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s == "0" || !s.starts_with('0'))).then(|| s.parse::<usize>().ok()).flatten()
     };
-    let index = if let Some(rest) = arg.strip_prefix("numKeys").or_else(|| arg.strip_prefix("thisProperty.numKeys")) {
+    let index = if let Some(rest) =
+        ["numKeys", "thisProperty.numKeys", "timeRemap.numKeys", "thisLayer.timeRemap.numKeys"].into_iter().find_map(|k| arg.strip_prefix(k))
+    {
         let rest = rest.trim_ascii();
         if rest.is_empty() { n } else { n.checked_sub(integer(rest.strip_prefix('-')?.trim_ascii())?)? }
     } else {
@@ -304,12 +414,23 @@ fn substitute_keys(mut s: &str, keys: &[(f64, f64)]) -> Option<String> {
             continue;
         }
         match token {
-            "numKeys" | "thisProperty.numKeys" => out.push_str(&keys.len().to_string()),
-            "key" | "thisProperty.key" => {
+            "numKeys" | "thisProperty.numKeys" | "timeRemap.numKeys" | "thisLayer.timeRemap.numKeys" => out.push_str(&keys.len().to_string()),
+            "key" | "thisProperty.key" | "timeRemap.key" | "thisLayer.timeRemap.key" => {
                 let (arg, tail) = s.trim_ascii_start().strip_prefix('(')?.split_once(')')?;
-                let (at, value) = keys.get(key_index(arg.trim_ascii(), keys.len())?)?;
-                let tail = tail.trim_ascii_start().strip_prefix('.')?.trim_ascii_start();
-                let (v, next) = if let Some(next) = tail.strip_prefix("time") { (at, next) } else { (value, tail.strip_prefix("value")?) };
+                let index = key_index(arg.trim_ascii(), keys.len())?;
+                let &(at, value) = keys.get(index)?;
+                let (v, next) = if let Some(member) = tail.trim_ascii_start().strip_prefix('.') {
+                    let member = member.trim_ascii_start();
+                    if let Some(next) = member.strip_prefix("time") {
+                        (at, next)
+                    } else if let Some(next) = member.strip_prefix("index") {
+                        ((index + 1) as f64, next)
+                    } else {
+                        (value, member.strip_prefix("value")?)
+                    }
+                } else {
+                    (value, tail)
+                };
                 if next.bytes().next().is_some_and(word) {
                     return None;
                 }
@@ -376,6 +497,8 @@ pub(super) struct Inspection {
     pub skipped_parent_expression: bool,
     omissions: u32,
     by_channel: [u32; 4],
+    time_hints: u32,
+    pub projected: u8,
     pub remap: Option<Remap>,
     pub visible_time_range: Option<(i32, i32)>,
     pub animated: usize,
@@ -395,6 +518,8 @@ impl Inspection {
         self.skipped_parent_expression |= parent.skipped_parent_expression;
         self.skipped_animation |= parent.skipped_animation || parent.skipped_effects || extra || oriented || effects;
         self.omissions |= parent.omissions;
+        self.time_hints |= parent.time_hints;
+        self.projected |= parent.projected;
         for (bits, inherited) in self.by_channel.iter_mut().zip(parent.by_channel) {
             *bits |= inherited;
         }
@@ -645,6 +770,9 @@ fn inspect(
                 .or_else(|| remap.is_some_and(|c| node.as_chunk().is_some_and(|n| std::ptr::eq(c, n))).then_some(3));
             if let Some(index) = channel {
                 result.by_channel[index] |= hints;
+                if index == 3 {
+                    result.time_hints |= timing_hints(std::str::from_utf8(raw).ok()?);
+                }
             }
             // Unrelated animators and expression-driven geometry can still
             // retain their authored tracks in a partial projection. Never
@@ -713,10 +841,26 @@ mod tests {
         assert_eq!(bind("thisProperty.key( thisProperty.numKeys - 1 ).value").as_deref(), Some("0.5"));
         assert_eq!(bind("other.key(1).time").as_deref(), Some("other.key(1).time"));
         assert_eq!(bind("numKeys").as_deref(), Some("3"));
+        assert_eq!(bind("key(2) + thisLayer.timeRemap.key(timeRemap.numKeys)").as_deref(), Some("0.5 + 1.5"));
+        assert_eq!(bind("thisProperty.key(1).index").as_deref(), Some("1"));
+        assert_eq!(bind("key(1)foo"), None);
         assert_eq!(bind("effect('key(1).value')(1)+key(2).time").as_deref(), Some("effect('key(1).value')(1)+1"));
         for bad in ["key(01).time", "key(0).time", "key(4).time", "key(foo()).time", "key(numKeys-99).time", "key(1).valueOf()", "key(1).time.foo"] {
             assert!(bind(bad).is_none());
         }
+    }
+    #[test]
+    fn projected_channels_accumulate_across_nested_layers() {
+        let mut child = super::Inspection { projected: 10, ..Default::default() };
+        child.inherit(&super::Inspection { projected: 129, ..Default::default() }, false, false, false);
+        assert_eq!(child.projected_channels(), ["projected_timing", "projected_opacity", "projected_position", "timing_keys"]);
+    }
+    #[test]
+    fn remap_hints_have_fixed_categories_independent_of_strings() {
+        let hints = super::timing_hints("if(time>=inPoint){x=linear(time,0,1,2,3);} // marker nearestKey");
+        assert_eq!(hints, (1 << 0) | (1 << 8) | (1 << 17) | (1 << 16) | (1 << 2) | (1 << 31) | (1 << 26));
+        assert_eq!(super::timing_hints("'outPoint'"), 1 << 27);
+        assert_eq!(super::timing_hints("time == value ? 1:0"), (1 << 31) | (1 << 22) | (1 << 1));
     }
     #[test]
     fn diagnostics_only_report_recognized_code_categories() {
