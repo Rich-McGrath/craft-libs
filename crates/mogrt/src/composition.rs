@@ -72,6 +72,13 @@ pub struct Layer {
     pub content: Content,
 }
 impl Layer {
+    /// Independent X scale in percent when the projected axes differ.
+    pub fn horizontal_scale(&self) -> Option<f64> {
+        self.literal.width
+    }
+    pub fn horizontal_keys(&self) -> &[(i32, f64)] {
+        &self.literal.width_keys
+    }
     /// Partial projection retained authored motion instead of executing a parent expression.
     pub fn omitted_parent_expression(&self) -> bool {
         self.literal.skipped_parent_expression
