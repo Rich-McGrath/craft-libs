@@ -3,6 +3,28 @@
 use super::{Content, Layer, Reason, graph, layers, masks::Mask};
 use craft_aep::{Comp, CompHeader, LayerType, MatteMode, Project, Rational, ValueSource};
 
+#[derive(Default)]
+struct Trace {
+    stop: &'static str,
+    details: Vec<&'static str>,
+}
+fn parent_hint(code: &str) -> &'static str {
+    match code {
+        "scale" => "matte_parent_scale",
+        "position" => "matte_parent_position",
+        "rotation" => "matte_parent_rotation",
+        "anchor" => "matte_parent_anchor",
+        "orientation" => "matte_parent_orientation",
+        "unknown" => "matte_parent_extra_keys",
+        "expr_layer" => "matte_parent_layer_ref",
+        "expr_text" => "matte_parent_text",
+        "expr_controller" => "matte_parent_controller",
+        "expr_conditional" => "matte_parent_conditional",
+        "expr_math" => "matte_parent_math",
+        _ => "matte_parent_other",
+    }
+}
+
 pub(super) fn apply<'f, 'a>(
     p: &Project<'f, 'a>,
     comp: &Comp<'f, 'a>,
@@ -26,14 +48,18 @@ pub(super) fn apply<'f, 'a>(
         }
         previous = Some(candidate);
     }
-    let mut stage = "missing_source";
-    let mut rect = selected.and_then(|v| Rectangle::read(p, comp, v, h, duration, matte.mode, (true, &mut stage)));
-    let omissions = if rect.is_some() {
-        vec!["projection"]
+    let mut trace = Trace { stop: "missing_source", ..Default::default() };
+    let mut rect = selected.and_then(|v| Rectangle::read(p, comp, v, h, duration, matte.mode, (true, &mut trace)));
+    let omissions = if let Some(r) = &rect {
+        let mut tags = r.omitted.clone();
+        tags.push("matte_projection");
+        tags
     } else {
         let mut tags = describe(p, selected, h, matte.mode, true);
-        if !tags.contains(&stage) {
-            tags.push(stage);
+        for category in trace.details.into_iter().chain([trace.stop]) {
+            if !tags.contains(&category) {
+                tags.push(category);
+            }
         }
         tags
     };
@@ -51,6 +77,12 @@ pub(super) fn apply<'f, 'a>(
         } else {
             l.literal.skipped_matte = true;
             for &category in &omissions {
+                if !l.matte_loss.contains(&category) {
+                    l.matte_loss.push(category);
+                }
+            }
+            if let Some(r) = &rect {
+                let category = r.projection_limit(l).unwrap_or("matte_sampling");
                 if !l.matte_loss.contains(&category) {
                     l.matte_loss.push(category);
                 }
@@ -446,11 +478,16 @@ fn parent_tags(frame: &Layer) -> Option<Vec<&'static str>> {
     if !frame.omitted_parent_expression() && !frame.omitted_animation() && labels.is_empty() {
         return Some(labels);
     }
-    if !labels.iter().all(|label| label.starts_with("expr_") || label.starts_with("scale_") || matches!(*label, "scale" | "orientation"))
-        || !(labels.contains(&"scale_text") || labels.contains(&"orientation"))
-        || (frame.keys.iter().all(|k| k.1 == 0.) && frame.scale == 0.)
-    {
+    // A valid 2D chain can retain authored spatial tracks even when
+    // another transform channel or a text measurement remains unresolved.
+    if frame.keys.iter().all(|k| k.1 == 0.) && frame.scale == 0. {
         return None;
+    }
+    let hints = labels.iter().map(|label| parent_hint(label)).collect::<Vec<_>>();
+    for hint in hints {
+        if !labels.contains(&hint) {
+            labels.push(hint);
+        }
     }
     labels.extend(["approximate_matte_bounds", "matte_parent_expression"]);
     Some(labels)
@@ -488,8 +525,9 @@ impl Rectangle {
         h: &CompHeader,
         duration: Rational,
         mode: MatteMode,
-        (allow_nested, stage): (bool, &mut &'static str),
+        (allow_nested, trace): (bool, &mut Trace),
     ) -> Option<Self> {
+        let stage = &mut trace.stop;
         *stage = "matte_mode";
         let inverted = match mode {
             MatteMode::Alpha => false,
@@ -497,18 +535,24 @@ impl Rectangle {
             _ => return None,
         };
         let info = l.header()?;
-        *stage = "matte_layer";
-        if info.is_three_d()
-            || info.is_null_object()
-            || info.is_adjustment()
-            || info.is_guide()
-            || info.stretch_den == 0
-            || u32::try_from(info.stretch).ok() != Some(info.stretch_den)
-            || active_effects(l)
-            || l.track_matte().is_some()
-            || !l.mask_atoms().is_empty()
-        {
-            return None;
+        let effects = active_effects(l);
+        if effects {
+            trace.details.push("matte_active_effect");
+        }
+        for (blocked, reason) in [
+            (info.is_three_d(), "matte_3d"),
+            (info.is_null_object(), "matte_null"),
+            (info.is_adjustment(), "matte_adjustment"),
+            (info.is_guide(), "matte_guide"),
+            (info.stretch_den == 0 || u32::try_from(info.stretch).ok() != Some(info.stretch_den), "matte_stretch"),
+            (effects && info.layer_type != LayerType::Shape, "matte_active_effect"),
+            (l.track_matte().is_some(), "matte_nested_matte"),
+            (!l.mask_atoms().is_empty(), "matte_mask_stack"),
+        ] {
+            if blocked {
+                *stage = reason;
+                return None;
+            }
         }
         let clock = h.time_base.timescale;
         *stage = "matte_window";
@@ -532,6 +576,9 @@ impl Rectangle {
         *stage = "matte_expression";
         let mut scan = super::literal::parent(l, h, false).ok()?;
         let mut omitted = Vec::new();
+        if effects {
+            omitted.extend(["matte_active_effect", "approximate_matte_bounds"]);
+        }
         if info.is_auto_oriented() {
             omitted.extend(["matte_orientation", "approximate_matte_bounds"]);
         }
@@ -615,6 +662,7 @@ impl Rectangle {
         let parent = if let Some(id) = info.parent_id {
             let frame = parent_frame(p, comp, h, duration, info.id, id)?;
             *stage = "matte_parent_channels";
+            trace.details.extend(frame.omitted_channels().iter().map(|code| parent_hint(code)));
             omitted.extend(parent_tags(&frame)?);
             Some(Box::new(frame))
         } else {
@@ -706,7 +754,7 @@ impl Rectangle {
                 child = Some(l);
             }
         }
-        Self::read(p, comp, child?, &h, duration, MatteMode::Alpha, (false, &mut ""))
+        Self::read(p, comp, child?, &h, duration, MatteMode::Alpha, (false, &mut Trace::default()))
     }
     fn alpha(&self, t: i32) -> Option<f64> {
         if self.visible.is_some_and(|(a, b)| t < a || t >= b) {
@@ -754,19 +802,30 @@ impl Rectangle {
         }
         Some(())
     }
-    fn project_all(&mut self, l: &Layer, h: &CompHeader, duration: Rational) -> Option<Vec<Mask>> {
+    fn projection_limit(&self, l: &Layer) -> Option<&'static str> {
+        if self.additional.len() + l.masks.len() >= 16 {
+            return Some("matte_count_limit");
+        }
         if self.additional.is_empty() {
-            return Some(vec![self.project(l, h, duration)?]);
+            return None;
         }
         // Alpha plates union through add. Inverse alpha multiplies the
         // complement of each plate. A pre-existing receiver mask would
         // need a separate group pass for non-inverted union.
-        if self.additional.len() + l.masks.len() >= 16
-            || (!l.masks.is_empty() && !self.inverted)
-            || self.opacity != 1.
-            || self.opacities.iter().any(|k| k.1 != 1.)
-        {
+        if !l.masks.is_empty() && !self.inverted {
+            return Some("matte_receiver_masks");
+        }
+        if self.opacity != 1. || self.opacities.iter().any(|k| k.1 != 1.) {
+            return Some("matte_group_opacity");
+        }
+        None
+    }
+    fn project_all(&mut self, l: &Layer, h: &CompHeader, duration: Rational) -> Option<Vec<Mask>> {
+        if self.projection_limit(l).is_some() {
             return None;
+        }
+        if self.additional.is_empty() {
+            return Some(vec![self.project(l, h, duration)?]);
         }
         let saved = (self.size, self.center);
         let mut masks = vec![];
@@ -1008,7 +1067,7 @@ fn single_plate_precomp_uses_child_bounds_and_outer_scale() -> Result<(), Reason
             &comp.header().ok_or(Reason::Graph)?,
             comp.duration_ratio().ok_or(Reason::Graph)?,
             MatteMode::Alpha,
-            (true, &mut ""),
+            (true, &mut Trace::default()),
         ))
     };
     // The unmodified precomp contains both text and a filled rectangle.
@@ -1168,7 +1227,7 @@ fn multiple_opaque_plates_form_a_union_or_its_complement() -> Result<(), Reason>
     let plate = comp.layers().find(|l| l.header().is_some_and(|h| h.layer_type == LayerType::Shape)).ok_or(Reason::Graph)?;
     let h = comp.header().ok_or(Reason::Graph)?;
     let duration = comp.duration_ratio().ok_or(Reason::Graph)?;
-    let mut m = Rectangle::read(&p, &comp, plate, &h, duration, MatteMode::Alpha, (true, &mut "")).ok_or(Reason::Matte)?;
+    let mut m = Rectangle::read(&p, &comp, plate, &h, duration, MatteMode::Alpha, (true, &mut Trace::default())).ok_or(Reason::Matte)?;
     assert_eq!(m.additional.len(), 1);
     assert_eq!(m.omitted, ["approximate_matte_bounds", "group_transform"]);
     m.additional[0].1[0] += 100.;
@@ -1179,10 +1238,12 @@ fn multiple_opaque_plates_form_a_union_or_its_complement() -> Result<(), Reason>
     assert!(parts.iter().all(|mask| mask.mode == "add"));
     assert_ne!(parts[0].keys[0].1, parts[1].keys[0].1);
     l.masks = parts;
+    assert_eq!(m.projection_limit(l), Some("matte_receiver_masks"));
     assert!(m.project_all(l, &h, duration).is_none());
     m.inverted = true;
     assert!(m.project_all(l, &h, duration).ok_or(Reason::Matte)?.iter().all(|mask| mask.mode == "subtract"));
     m.opacity = 0.5;
+    assert_eq!(m.projection_limit(l), Some("matte_group_opacity"));
     assert!(m.project_all(l, &h, duration).is_none());
     Ok(())
 }
@@ -1224,8 +1285,9 @@ fn rectangle_size_expression_preserves_authored_times_and_flags_unsupported_call
             .ok_or(Reason::Graph)?;
         let layer = comp.layers().find(|l| l.header().is_some_and(|h| h.layer_type == LayerType::Shape)).ok_or(Reason::Graph)?;
         let h = comp.header().ok_or(Reason::Graph)?;
-        let plate = Rectangle::read(&p, &comp, layer, &h, comp.duration_ratio().ok_or(Reason::Graph)?, MatteMode::Alpha, (true, &mut ""))
-            .ok_or(Reason::Matte)?;
+        let plate =
+            Rectangle::read(&p, &comp, layer, &h, comp.duration_ratio().ok_or(Reason::Graph)?, MatteMode::Alpha, (true, &mut Trace::default()))
+                .ok_or(Reason::Matte)?;
         assert_eq!(plate.local_corners(0).ok_or(Reason::Graph)?[0], [-240., -90.]);
         let pt = plate.local_corners(30720).ok_or(Reason::Graph)?[0];
         if motion {
@@ -1256,6 +1318,7 @@ fn rectangle_size_expression_preserves_authored_times_and_flags_unsupported_call
     let parent = parent_frame(&p, &comp, &comp.header().ok_or(Reason::Graph)?, comp.duration_ratio().ok_or(Reason::Graph)?, 0, pid)
         .ok_or(Reason::ParentProjection)?;
     let tags = parent_tags(&parent).ok_or(Reason::Matte)?;
+    assert!(tags.contains(&"matte_parent_scale") && tags.contains(&"matte_parent_text"));
     assert!(tags.contains(&"scale_text") && tags.contains(&"approximate_matte_bounds"), "{tags:?}");
     assert_eq!(inherit(&parent, 149 * 1024, [720., 450.]), [840., 495.]);
     Ok(())
