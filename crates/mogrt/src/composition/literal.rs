@@ -278,7 +278,25 @@ fn inspect(layer: Layer<'_, '_>, leaf: bool, partial: bool, dependent: bool, com
                 let vector = ["ADBE Position", "ADBE Scale", "ADBE Anchor Point"].iter().any(|name| is_target(name).is_some());
                 let scalar = ["ADBE Rotate Z", "ADBE Opacity"].iter().any(|name| is_target(name).is_some());
                 let expr = std::str::from_utf8(raw).ok()?;
-                let referenced = ["thisComp.", "thisLayer.", "effect(", "comp(", "transform.", "wiggle("].iter().any(|token| expr.contains(token));
+                let referenced = [
+                    "thisComp.",
+                    "thisLayer.",
+                    "effect(",
+                    "comp(",
+                    "transform.",
+                    "wiggle(",
+                    "ease(",
+                    "loopOut(",
+                    "loopIn(",
+                    "if (",
+                    "if(",
+                    "var ",
+                    "value.",
+                    "text.",
+                    "Math.",
+                ]
+                .iter()
+                .any(|token| expr.contains(token));
                 if vector || (scalar && (p.is_animated() || referenced)) {
                     result.skipped_animation = true;
                     continue;

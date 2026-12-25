@@ -191,8 +191,12 @@ pub(super) fn convert(
     let mut opacities =
         linear_keys(layer, tr.opacity_percent.source, "ADBE Opacity", |v| v.first().filter(|x| (0.0..=1.).contains(*x)).map(|x| x * 100.))
             .ok_or(R::Animation)?;
-    if animated != mask_curves + [anchors.len(), keys.len(), positions.len(), rotations.len(), opacities.len()].iter().filter(|n| **n > 0).count() {
-        return Err(R::Animation);
+    let accounted = mask_curves + [anchors.len(), keys.len(), positions.len(), rotations.len(), opacities.len()].iter().filter(|n| **n > 0).count();
+    if animated != accounted {
+        if !partial || animated < accounted || layer.source_text_property().is_some_and(|p| p.is_animated()) {
+            return Err(R::Animation);
+        }
+        literal.skipped_animation = true;
     }
     super::graph::timing::shift(
         layer,
