@@ -77,3 +77,22 @@ fn detailed_failure_distinguishes_geometry_controls_and_source_bytes() {
     report.omitted = 1;
     check(&report, Reason::Diagnostics);
 }
+
+#[test]
+fn partial_text_keeps_only_unambiguous_defaults_in_the_right_coordinate_space() {
+    use craft_mogrt::composition::{text_styles, text_tracks};
+    let Some(mut root) = original("Export5/Expression28.mogrt") else { return };
+    let c = text_tracks(&root).expect("root text with a literal opacity");
+    let id = c.controls.keys().next().unwrap();
+    assert_eq!(c.layers[0].opacity, 62.5);
+    assert!(text_styles(&root).contains_key(id));
+    let mut duplicate = root.template.items.iter().find(|i| i.id == *id).unwrap().clone();
+    duplicate.id.push_str("_ambiguous");
+    root.template.items.push(duplicate);
+    assert!(text_tracks(&root).is_none());
+    assert!(text_styles(&root).is_empty());
+
+    let Some(nested) = original("Export4/Native27.mogrt") else { return };
+    assert!(text_tracks(&nested).is_none());
+    assert!(text_styles(&nested).values().any(|c| matches!(c, Content::Text { value, size:96.,.. } if value=="Orbit")));
+}
