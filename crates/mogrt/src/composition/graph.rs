@@ -245,6 +245,9 @@ fn visit(
             } else {
                 super::literal::scan(layer, false, false, false, &h).ok_or(R::Expression)?
             };
+            if partial {
+                super::controllers::apply(p, layer, &h, &mut scan, false);
+            }
             if let Some(expr) = scan.remap.take()
                 && window.remap_expression(expr, h.time_base.timescale, nested.duration_ratio().ok_or(R::TimingSource)?).is_err()
             {

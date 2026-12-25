@@ -73,7 +73,8 @@ pub(super) fn apply<'f, 'a>(
         let clock = h.time_base.timescale;
         let delay = super::timing::ticks(info.start, clock)?;
         let mut extra = super::sampled::Extra::read(l, &t, units, clock, delay)?;
-        let scan = super::super::literal::parent(l, h, true)?;
+        let mut scan = super::super::literal::parent(l, h, true)?;
+        super::super::controllers::apply(p, l, h, &mut scan, true);
         let layers::Axes { width, mut widths, mut keys } = layers::axes(l, &t, true)?;
         let mut pos = layers::linear_keys(l, t.position.source, "ADBE Position", |v| Some([*v.first()?, *v.get(1)?])).ok_or(R::TransformPosition)?;
         let channels = if scan.position.is_empty() { layers::position_count(l, clock, &mut pos) } else { usize::from(!pos.is_empty()) };

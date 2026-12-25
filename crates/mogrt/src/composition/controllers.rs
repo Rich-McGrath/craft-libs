@@ -1,0 +1,200 @@
+//! Bounded scalar controller references, never an expression interpreter.
+//! Select only a unique typed parameter, never the first string match.
+use super::{
+    curves, formula,
+    literal::{Inspection, Remap, decimal},
+};
+use craft_aep::{CompHeader, Layer, ParamValue, Project, PropNode};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Pick<'a> {
+    Name(&'a str),
+    Index(usize),
+}
+impl Pick<'_> {
+    fn matches(self, index: usize, name: Option<&str>) -> bool {
+        match self {
+            Self::Name(s) => Some(s) == name,
+            Self::Index(n) => n == index,
+        }
+    }
+}
+fn argument(s: &str) -> Option<(Pick<'_>, &str)> {
+    let s = s.trim_ascii_start().strip_prefix('(')?.trim_ascii_start();
+    let (pick, tail) = if let Some(q @ ('"' | '\'')) = s.chars().next() {
+        let (v, tail) = s[1..].split_once(q)?;
+        if v.is_empty() || v.len() > 256 || v.contains('\\') || v.chars().any(char::is_control) {
+            return None;
+        }
+        (Pick::Name(v), tail)
+    } else {
+        let n = s.as_bytes().iter().take_while(|c| c.is_ascii_digit()).count();
+        if n == 0 || n > 3 || s.starts_with('0') {
+            return None;
+        }
+        (Pick::Index(s[..n].parse().ok()?), &s[n..])
+    };
+    Some((pick, tail.trim_ascii_start().strip_prefix(')')?.trim_ascii_start()))
+}
+
+struct Reference<'a> {
+    composition: Option<&'a str>,
+    layer: Option<Pick<'a>>,
+    effect: Pick<'a>,
+    param: Pick<'a>,
+}
+fn reference(s: &str) -> Option<(Reference<'_>, &str)> {
+    let s = s.trim_ascii();
+    let (composition, layer, tail) = if s.starts_with("comp(") {
+        let (Pick::Name(name), rest) = argument(&s[4..])? else { return None };
+        let (layer, tail) = argument(rest.strip_prefix(".layer")?)?;
+        (Some(name), Some(layer), tail.strip_prefix('.')?)
+    } else if let Some(tail) = s.strip_prefix("thisComp.layer") {
+        let (layer, tail) = argument(tail)?;
+        (None, Some(layer), tail.strip_prefix('.')?)
+    } else {
+        (None, None, s.strip_prefix("thisLayer.").unwrap_or(s))
+    };
+    let (effect, tail) = argument(tail.strip_prefix("effect")?)?;
+    let (param, tail) = argument(tail)?;
+    Some((Reference { composition, layer, effect, param }, tail.strip_prefix(".value").unwrap_or(tail).trim_ascii()))
+}
+
+type Track = Vec<(i32, f64)>;
+fn exactly<T>(mut iter: impl Iterator<Item = T>) -> Option<T> {
+    let v = iter.next()?;
+    iter.next().is_none().then_some(v)
+}
+
+fn read<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader, r: Reference<'_>) -> Option<Track> {
+    let clock = h.time_base.timescale;
+    let owner = if let Some(which) = r.layer {
+        let comps = p.all_items().into_iter().filter_map(|i| i.comp());
+        let c = exactly(comps.filter(|c| match r.composition {
+            Some(n) => c.name().as_deref() == Some(n),
+            None => c.layers().take(128).any(|l| l.chunk().as_chunk().zip(layer.chunk().as_chunk()).is_some_and(|(x, y)| std::ptr::eq(x, y))),
+        }))?;
+        if c.layers().take(129).count() > 128 {
+            return None;
+        }
+        let src = c.header()?;
+        if src.time_base.timescale != clock || !formula::zero_clock(&src) {
+            return None;
+        }
+        exactly(c.layers().enumerate().filter_map(|(i, l)| which.matches(i + 1, l.name().as_deref()).then_some(l)))?
+    } else {
+        layer
+    };
+    let effects = owner.effects();
+    if effects.len() > 128 {
+        return None;
+    }
+    let fx = exactly(effects.iter().enumerate().filter_map(|(i, e)| r.effect.matches(i + 1, e.display_name().as_deref()).then_some(e)))?;
+    let params = p.effect_params(fx);
+    let field = exactly(params.iter().filter(|v| v.index != 0 && (r.param.matches(v.index, Some(&v.name)) || r.param == Pick::Name(&v.match_name))))?;
+    if !matches!(field.kind, craft_aep::ParamKind::FloatSlider | craft_aep::ParamKind::Checkbox | craft_aep::ParamKind::Angle) {
+        return None;
+    }
+    if field.stored().is_some_and(|s| s.expression().is_some()) {
+        return None;
+    }
+    if !field.is_animated() {
+        let value = match field.value()? {
+            ParamValue::Number(n) => n,
+            ParamValue::Bool(v) => f64::from(u8::from(v)),
+            _ => return None,
+        };
+        return (value.abs() <= 100_000.).then_some(vec![(0, value)]);
+    }
+    let prop = field.stored()?;
+    let header = owner.header()?;
+    if prop.dims() != Some(1)
+        || prop.time_scale() != Some(clock)
+        || clock == 0
+        || header.start.num != 0
+        || header.stretch_den == 0
+        || u32::try_from(header.stretch).ok() != Some(header.stretch_den)
+    {
+        return None;
+    }
+    curves::keys(prop, |v| v.first().copied())
+}
+
+fn scalar(s: &str, load: impl FnOnce(Reference<'_>) -> Option<Track>) -> Option<Track> {
+    let (r, tail) = reference(s)?;
+    let mut keys = load(r)?;
+    if keys.is_empty() || keys.len() > 512 {
+        return None;
+    }
+    if !tail.is_empty() {
+        let (op, number) = tail.split_at_checked(1)?;
+        let x = decimal(number.trim_ascii().as_bytes())?;
+        for (_, v) in &mut keys {
+            *v = match op {
+                "+" => *v + x,
+                "-" if !tail.starts_with("--") => *v - x,
+                "*" => *v * x,
+                "/" if x != 0. => *v / x,
+                _ => return None,
+            };
+        }
+    }
+    keys.iter().all(|(_, v)| v.abs() <= 100_000.).then_some(keys)
+}
+
+pub(super) fn apply<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader, scan: &mut Inspection, spatial_only: bool) {
+    if !formula::zero_clock(h) || !(scan.skipped_parent_expression || scan.skipped_animation) {
+        return;
+    }
+    let Some(group) = layer.properties() else { return };
+    let load = |name: &str| -> Option<Track> {
+        let PropNode::Property(prop) = (if name == "ADBE Time Remapping" { group.get(name) } else { group.find(&["ADBE Transform Group", name]) })?
+        else {
+            return None;
+        };
+        if prop.expression_enabled() != Some(true) || prop.dims() != Some(1) || (prop.is_animated() && name != "ADBE Time Remapping") {
+            return None;
+        }
+        let raw = prop.chunk().child(b"Utf8")?.bytes()?;
+        scalar(formula::body(raw)?, |r| read(p, layer, h, r))
+    };
+    if !spatial_only {
+        if let Some(keys) = load("ADBE Time Remapping")
+            && keys.iter().all(|(_, v)| *v >= 0.)
+        {
+            scan.remap = Some(Remap::Ramp(keys));
+        }
+        if let Some(keys) = load("ADBE Opacity")
+            && keys.iter().all(|(_, v)| (0.0..=100.).contains(v))
+        {
+            scan.opacity = keys.first().map(|k| k.1);
+            scan.opacity_keys = keys;
+        }
+    }
+    if let Some(keys) = load("ADBE Rotate Z") {
+        scan.rotation = keys.first().map(|k| k.1);
+        scan.rotation_keys = keys;
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_complete_bounded_references_project_keys() {
+        let parse = |s: &str| scalar(s, |r| (r.effect == Pick::Name("a") && r.param == Pick::Index(1)).then_some(vec![(0, 1.), (24, 2.)]));
+        assert_eq!(parse(r#"comp("example").layer("controls").effect("a")(1).value * 3"#), Some(vec![(0, 3.), (24, 6.)]));
+        assert_eq!(parse("thisComp.layer(2).effect('a')(1)"), parse("effect('a')(1)"));
+        for bad in [
+            "effect('a')(1)/0",
+            "effect('a')(1); alert(1)",
+            "effect('a')(1).valueAtTime(time)",
+            "effect('a')(1) * 50001",
+            "effect('a')(0)",
+            "thisComp.layer(0).effect('a')(1)",
+            "effect('a')(1)--3",
+        ] {
+            assert!(parse(bad).is_none());
+        }
+        assert_eq!(exactly([2, 2].into_iter()), None);
+    }
+}

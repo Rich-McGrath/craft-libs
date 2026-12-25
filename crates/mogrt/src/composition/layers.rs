@@ -242,6 +242,9 @@ pub(super) fn convert(
         }
         R::Expression
     })?;
+    if partial {
+        super::controllers::apply(project, layer, comp, &mut literal, false);
+    }
     let animated = literal.animated;
     literal.visible_time_range = window.visible;
     let rotation = literal.rotation.unwrap_or(rotation);
