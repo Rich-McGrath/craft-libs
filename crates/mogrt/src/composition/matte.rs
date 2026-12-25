@@ -55,8 +55,8 @@ fn active_effects(layer: craft_aep::Layer<'_, '_>) -> bool {
     layer.header().is_none_or(|h| h.is_effects_enabled()) && layer.effects().iter().any(|fx| fx.enabled() != Some(false))
 }
 
-// A translated fill-only plate can be expressed as a local rectangle.
-// Reject other authored group transforms rather than omitting their effect.
+// Preserve known offsets and stored bounds. Additional group properties
+// are flagged as approximate rather than interpreted as a transform.
 fn plates(l: craft_aep::Layer<'_, '_>, additional: &mut Vec<(XY, XY)>, omitted: &mut Vec<&'static str>) -> Option<(XY, XY, f32)> {
     use craft_aep::PropNode;
     let PropNode::Group(root) = l.properties()?.get("ADBE Root Vectors Group")? else { return None };
@@ -75,7 +75,11 @@ fn plates(l: craft_aep::Layer<'_, '_>, additional: &mut Vec<(XY, XY)>, omitted: 
         if let Some(transform) = v.get("ADBE Vector Transform Group") {
             let PropNode::Group(transform) = transform else { return None };
             if transform.entries().iter().any(|e| e.match_name != "ADBE Vector Position") {
-                return None;
+                for tag in ["approximate_matte_bounds", "group_transform"] {
+                    if !omitted.contains(&tag) {
+                        omitted.push(tag);
+                    }
+                }
             }
         }
         let PropNode::Group(contents) = v.get("ADBE Vectors Group")? else { return None };
@@ -88,7 +92,11 @@ fn plates(l: craft_aep::Layer<'_, '_>, additional: &mut Vec<(XY, XY)>, omitted: 
                 _ => return None,
             };
             if g.entries().iter().any(|e| !allowed.contains(&e.match_name.as_str())) {
-                return None;
+                for tag in ["approximate_matte_bounds", "vector_properties"] {
+                    if !omitted.contains(&tag) {
+                        omitted.push(tag);
+                    }
+                }
             }
         }
         if let [craft_aep::ShapeItem::Rect { .. }, craft_aep::ShapeItem::Stroke { .. }, craft_aep::ShapeItem::Fill { .. }] = shape.items.as_slice() {
@@ -414,10 +422,10 @@ impl Rectangle {
             }
             let mut tags = vec![];
             shape_features(l, &mut tags);
-            if !tags.contains(&"vector_expression") {
-                return None;
-            }
             omitted.push("approximate_matte_bounds");
+            if !tags.contains(&"vector_expression") {
+                omitted.push("matte_auxiliary_motion");
+            }
             omitted.extend(tags.into_iter().filter(|s| s.ends_with("_expression")));
         }
         super::controllers::apply(p, l, h, &mut scan, false);
@@ -943,6 +951,19 @@ fn multiple_opaque_plates_form_a_union_or_its_complement() -> Result<(), Reason>
         });
         if let Some(i) = i {
             children.extend_from_within(i..i + 2);
+            // Add an unmodeled group property to the copy. Its name and
+            // interpretation must not escape the omission boundary.
+            let Some(Chunk { body: Body::List { children: parts, .. }, .. }) = children.last_mut() else { return false };
+            let extra = vec![Chunk::data(*b"tdmn", b"Unmodeled\0".to_vec()), Chunk::list(*b"tdgp", Vec::new())];
+            let at = parts.windows(2).position(|w| w[0].is(b"tdmn") && w[0].bytes().is_some_and(|b| b.starts_with(b"ADBE Vector Transform Group")));
+            if let Some(index) = at {
+                if let Body::List { children, .. } = &mut parts[index + 1].body {
+                    children.extend(extra);
+                }
+            } else {
+                parts.push(Chunk::data(*b"tdmn", b"ADBE Vector Transform Group\0".to_vec()));
+                parts.push(Chunk::list(*b"tdgp", extra));
+            }
             true
         } else {
             children.iter_mut().any(duplicate)
@@ -966,6 +987,7 @@ fn multiple_opaque_plates_form_a_union_or_its_complement() -> Result<(), Reason>
     let duration = comp.duration_ratio().ok_or(Reason::Graph)?;
     let mut m = Rectangle::read(&p, &comp, plate, &h, duration, MatteMode::Alpha, true).ok_or(Reason::Matte)?;
     assert_eq!(m.additional.len(), 1);
+    assert_eq!(m.omitted, ["approximate_matte_bounds", "group_transform"]);
     m.additional[0].1[0] += 100.;
     let mut tracks = super::text_tracks(&report).ok_or(Reason::Graph)?;
     let l = tracks.layers.first_mut().ok_or(Reason::Graph)?;
