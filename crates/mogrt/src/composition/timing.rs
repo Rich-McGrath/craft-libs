@@ -1,5 +1,6 @@
 //! Partial projection only. Parent transforms stay on their own clock.
 //! Move child curves only when every key has an exact presentation tick.
+use super::super::literal::Remap;
 use super::{Layer, R};
 use craft_aep::{LayerHeader, PropNode, Rational};
 
@@ -79,6 +80,43 @@ impl Window {
         self.warp = Some(warp);
         self.remap = true;
         Ok(self)
+    }
+
+    // Expressions run on the composition clock. An authored remap has
+    // already absorbed layer start. Never shift either clock a second time.
+    pub fn remap_expression(&mut self, expr: Remap, clock: u32, available: Rational) -> Result<(), R> {
+        let (start, end) = match &self.warp {
+            Some(w) => (w.0.first().ok_or(R::TimingRemap)?.0, w.0.last().ok_or(R::TimingRemap)?.0),
+            None => self.visible.unwrap_or((0, ticks(self.source, clock)?)),
+        };
+        let freq = f64::from(clock);
+        let pts = match expr {
+            Remap::Absolute { seconds, rate } => [start, end].map(|t| (t, seconds * freq + rate * f64::from(t))).to_vec(),
+            Remap::Ramp(keys) => keys.into_iter().map(|(t, s)| (t, s * freq)).collect(),
+            Remap::Value { offset, factor, stored } => {
+                let mut points = match &self.warp {
+                    Some(warp) => warp.0.clone(),
+                    None => vec![(start, stored.ok_or(R::TimingRemap)? * freq)],
+                };
+                for (_, value) in &mut points {
+                    *value = *value * factor + offset * freq;
+                }
+                points
+            }
+        };
+        let warp = Warp::new(pts, start, end)?;
+        if warp.0.iter().any(|(_, v)| !(0.0..=f64::from(i32::MAX)).contains(v)) {
+            return Err(R::TimingRemap);
+        }
+        let last = warp.0.iter().map(|v| v.1).fold(1., f64::max);
+        let requested = Rational { num: last.ceil() as i64, den: clock.into() };
+        if !super::covers(available, requested) {
+            return Err(R::TimingSource);
+        }
+        self.source = requested;
+        self.warp = Some(warp);
+        // remap counts the original keyed property, independent of a formula.
+        Ok(())
     }
 
     fn map(&self, t: i32) -> Result<i32, R> {
@@ -316,6 +354,50 @@ impl Warp {
 #[cfg(test)]
 mod warp_tests {
     use super::*;
+    #[test]
+    fn numeric_remaps_retime_authored_motion_without_double_delay() -> Result<(), R> {
+        let span = Rational { num: 5, den: 1 };
+        let base = Window { visible: Some((50, 250)), delay: 50, source: Rational { num: 2, den: 1 }, remap: false, scale: (1, 1), warp: None };
+        for (expr, want) in [
+            ("time*2", [100., 300., 500.]),
+            ("linear(time,1,2,4,0)", [400., 200., 0.]),
+            ("1.25", [125., 125., 125.]),
+            ("3-time", [250., 150., 50.]),
+            ("value + 0.5", [150., 150., 150.]),
+        ] {
+            let mut w = base.clone();
+            w.remap_expression(Remap::parse(expr, 100, Some(1.)).unwrap(), 100, span)?;
+            let warp = w.warp.as_ref().unwrap();
+            assert_eq!([warp.source(50)?, warp.source(150)?, warp.source(250)?], want);
+            assert!(!w.remap);
+            let mut keys = vec![(0, 0.), (500, 100.)];
+            warp.retime(&mut keys, |x, y, f| blend(*x, *y, f), 512)?;
+            assert_eq!(keys.first(), Some(&(50, want[0] / 5.)));
+            assert_eq!(keys.last(), Some(&(250, want[2] / 5.)));
+        }
+        let mut full = base.clone();
+        full.visible = None;
+        full.delay = 0;
+        full.remap = true;
+        full.warp = Some(Warp::new(vec![(0, 0.), (400, 200.)], 0, 400)?);
+        full.remap_expression(Remap::parse("time", 100, None).unwrap(), 100, span)?;
+        assert_eq!(full.warp.unwrap().0, [(0, 0.), (400, 400.)]);
+        let mut w = base;
+        w.remap = true;
+        w.warp = Some(Warp::new(vec![(50, 0.), (100, 140.), (250, 0.)], 50, 250)?);
+        w.remap_expression(Remap::parse("value + 0.5", 100, None).unwrap(), 100, span)?;
+        let expected = vec![(50, 50.), (100, 190.), (250, 50.)];
+        assert_eq!(w.warp.as_ref().unwrap().0, expected);
+        for invalid in ["time * 3", "value - 1", "-time"] {
+            assert!(w.remap_expression(Remap::parse(invalid, 100, None).unwrap(), 100, span).is_err());
+            assert_eq!(w.warp.as_ref().unwrap().0, expected);
+        }
+        for invalid in ["time*time", "value/0", "time; run()", "foo(time)", "linear(time,0,1,value,2)", "value--1", "linear(time,0,1,0,2);eval()"] {
+            assert!(Remap::parse(invalid, 100, None).is_none());
+        }
+        Ok(())
+    }
+
     #[test]
     fn reversal_and_frozen_source_preserve_key_breaks() -> Result<(), R> {
         let w = Warp::new(vec![(0, 0.), (50, 100.), (80, 100.), (180, 0.)], 0, 180)?;

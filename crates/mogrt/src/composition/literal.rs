@@ -77,6 +77,10 @@ const CHANNELS: [&str; 9] = ["scale", "rotation", "opacity", "anchor", "position
 const EFFECT: u16 = 1 << 6;
 
 impl Inspection {
+    pub fn omit_remap(&mut self) {
+        self.skipped_parent_expression = true;
+        self.omissions |= 1 << 5;
+    }
     /// Omitted animation categories. No source labels or expression data.
     pub(super) fn omitted_channels(&self) -> Vec<&'static str> {
         let mut bits = self.omissions;
@@ -90,6 +94,40 @@ impl Inspection {
     }
 }
 
+/// An expression may replace the remap clock or offset its authored values.
+/// No source text is retained or evaluated as a script.
+#[derive(Debug)]
+pub(super) enum Remap {
+    Absolute { seconds: f64, rate: f64 },
+    Ramp(Vec<(i32, f64)>),
+    Value { offset: f64, factor: f64, stored: Option<f64> },
+}
+
+impl Remap {
+    pub fn parse(expr: &str, clock: u32, stored: Option<f64>) -> Option<Self> {
+        if clock == 0 || expr.len() > 512 || expr.is_empty() {
+            return None;
+        }
+        if let Some((seconds, rate)) = affine(expr.as_bytes()) {
+            return Some(Self::Absolute { seconds, rate });
+        }
+        if expr.starts_with("linear(") && !expr.contains("value") && !expr.contains('?') {
+            return Some(Self::Ramp(formula::scalar(expr, 0., clock)?));
+        }
+        let rest = expr.strip_prefix("value")?.trim_ascii_start();
+        let (op, k) = rest.split_at_checked(1)?;
+        let k = decimal(k.trim_ascii().as_bytes())?;
+        let (offset, factor) = match op {
+            "+" => (k, 1.),
+            "-" if !rest.starts_with("--") => (-k, 1.),
+            "*" => (0., k),
+            "/" if k != 0. => (0., 1. / k),
+            _ => return None,
+        };
+        (factor.abs() <= 100_000.).then_some(Self::Value { offset, factor, stored })
+    }
+}
+
 #[derive(Default, Debug)]
 pub(super) struct Inspection {
     pub width: Option<f64>,
@@ -98,6 +136,7 @@ pub(super) struct Inspection {
     pub skipped_animation: bool,
     pub skipped_parent_expression: bool,
     omissions: u16,
+    pub remap: Option<Remap>,
     pub visible_time_range: Option<(i32, i32)>,
     pub animated: usize,
     pub position: formula::Motion,
@@ -263,6 +302,14 @@ fn inspect(
         let mut parse = || {
             let expr = formula::body(raw)?;
             if partial && expr == "value" {
+                return Some(());
+            }
+            if partial && !leaf && !transform_only && remap.is_some_and(|c| node.as_chunk().is_some_and(|n| std::ptr::eq(c, n))) {
+                if p.dims() != Some(1) || !formula::zero_clock(comp) {
+                    return None;
+                }
+                let stored = if p.is_animated() { None } else { p.static_value().and_then(|v| v.first().copied()) };
+                result.remap = Some(Remap::parse(expr, comp.time_base.timescale, stored)?);
                 return Some(());
             }
             if partial && is_target("ADBE Scale").is_some() && matches!(p.dims()?, 2 | 3) {

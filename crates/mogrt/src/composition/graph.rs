@@ -240,6 +240,16 @@ fn visit(
             let child = info.source_id.ok_or(R::Source)?;
             let nested = comps.get(&child).ok_or(R::Source)?;
             let nh = nested.header().ok_or(R::Graph)?;
+            let mut scan = if partial {
+                super::literal::parent(layer, &h, false)?
+            } else {
+                super::literal::scan(layer, false, false, false, &h).ok_or(R::Expression)?
+            };
+            if let Some(expr) = scan.remap.take()
+                && window.remap_expression(expr, h.time_base.timescale, nested.duration_ratio().ok_or(R::TimingSource)?).is_err()
+            {
+                scan.omit_remap();
+            }
             if nh.time_base.timescale != h.time_base.timescale
                 || !covers(nested.duration_ratio().ok_or(R::TimingSource)?, window.source)
                 || nh.pixel_aspect.num != nh.pixel_aspect.den
@@ -266,11 +276,6 @@ fn visit(
             let layers::Axes { width, mut widths, mut keys } = layers::axes(layer, &t, partial)?;
             let mut positions =
                 layers::linear_keys(layer, t.position.source, "ADBE Position", |v| Some([*v.first()?, *v.get(1)?])).ok_or(R::TransformPosition)?;
-            let scan = if partial {
-                super::literal::parent(layer, &h, false)?
-            } else {
-                super::literal::scan(layer, false, false, false, &h).ok_or(R::Expression)?
-            };
             let mut authored_fades = layers::linear_keys(layer, t.opacity_percent.source, "ADBE Opacity", |v| {
                 v.first().filter(|x| (0.0..=1.).contains(*x)).map(|x| x * 100.)
             })
