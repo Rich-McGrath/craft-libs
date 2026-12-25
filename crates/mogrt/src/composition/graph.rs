@@ -29,16 +29,18 @@ pub(super) fn index<'f, 'a>(p: &craft_aep::Project<'f, 'a>, source: &Template) -
     Some((root, comps))
 }
 
+type Playback = (Rational, Option<(u64, u64)>);
+
 /// Never retime keys. A shorter duration must identify an explicit work
 /// area or end on the same last frame as the full composition.
-pub(super) fn playback(h: &CompHeader, full: Rational, declared: &crate::Ratio, fps: Option<&crate::Ratio>) -> Result<Rational, R> {
+pub(super) fn playback(h: &CompHeader, full: Rational, declared: &crate::Ratio, fps: Option<&crate::Ratio>) -> Result<Playback, R> {
     if declared.numerator == 0 || declared.denominator == 0 || full.num <= 0 || full.den <= 0 {
         return Err(R::Duration);
     }
     let declared_ticks = |v: Rational| i128::from(v.den) * i128::from(declared.numerator);
     let source_ticks = |v: Rational| i128::from(v.num) * i128::from(declared.denominator);
     if source_ticks(full) == declared_ticks(full) {
-        return Ok(full);
+        return Ok((full, None));
     }
     if h.work_area_start_units != 0 {
         return Err(R::DurationWorkArea);
@@ -46,12 +48,16 @@ pub(super) fn playback(h: &CompHeader, full: Rational, declared: &crate::Ratio, 
     let frame = h.time_base.frame_duration;
     let clock = h.time_base.timescale;
     let rate = fps.ok_or(R::DurationClock)?;
-    if frame == 0
-        || clock == 0
-        || rate.denominator == 0
-        || u128::from(frame) * u128::from(rate.numerator) != u128::from(clock) * u128::from(rate.denominator)
-    {
+    if frame == 0 || clock == 0 || rate.denominator == 0 {
         return Err(R::DurationClock);
+    }
+    if u128::from(frame) * u128::from(rate.numerator) != u128::from(clock) * u128::from(rate.denominator) {
+        if let Some(end) = h.work_area_end_units
+            && Rational::new(end.into(), clock.into()) != full.reduced()
+        {
+            return Err(R::DurationWorkArea);
+        }
+        return ntsc(h.time_base, full, declared, rate).map(|ratio| (full, Some(ratio)));
     }
     if let Some(end) = h.work_area_end_units {
         let trim = Rational { num: end.into(), den: clock.into() };
@@ -59,7 +65,7 @@ pub(super) fn playback(h: &CompHeader, full: Rational, declared: &crate::Ratio, 
             return Err(R::DurationWorkArea);
         }
         if source_ticks(trim) == declared_ticks(trim) {
-            return Ok(trim);
+            return Ok((trim, None));
         }
         if trim.reduced() != full.reduced() {
             return Err(R::DurationWorkArea);
@@ -74,7 +80,30 @@ pub(super) fn playback(h: &CompHeader, full: Rational, declared: &crate::Ratio, 
     if declared_ticks(full) > source_ticks(full) {
         return Err(R::Duration);
     }
-    Ok(full)
+    Ok((full, None))
+}
+
+// Only the enumerated package rates and exact decimal or nominal source
+// clocks qualify. Never infer a rate from the duration alone.
+fn ntsc(base: craft_aep::TimeBase, full: Rational, declared: &crate::Ratio, fps: &crate::Ratio) -> Result<(u64, u64), R> {
+    let ((n, d), _) = craft_aep::TimeBase::NTSC
+        .into_iter()
+        .find(|&((n, d), _)| u128::from(n) * u128::from(fps.denominator) == u128::from(d) * u128::from(fps.numerator))
+        .ok_or(R::DurationClock)?;
+    let clock = u128::from(base.timescale);
+    let frame = u128::from(base.frame_duration);
+    // 30000/1000 = 30, 30000*999/1000000 = 29.97, etc.
+    if clock * 1000 != frame * u128::from(n) && clock * 1_000_000 != frame * u128::from(n) * 999 {
+        return Err(R::DurationClock);
+    }
+    let source = full.num as u128 * clock;
+    let source_den = full.den as u128 * frame;
+    let package = u128::from(declared.numerator) * u128::from(n);
+    let package_den = u128::from(declared.denominator) * u128::from(d);
+    if !source.is_multiple_of(source_den) || !package.is_multiple_of(package_den) || source / source_den != package / package_den {
+        return Err(R::DurationFrames);
+    }
+    Ok((d.into(), u64::from(base.frame_duration) * u64::from(n)))
 }
 
 pub(super) fn covers(span: Rational, duration: Rational) -> bool {
@@ -227,6 +256,15 @@ fn project(l: &mut Layer, anchor: [f64; 3], origin: [f64; 3], percent: f64, keys
 mod tests {
     use super::{Layer, project};
     use crate::composition::Content;
+
+    #[test]
+    fn decimal_ntsc_clock_matches_240_frames() {
+        let base = craft_aep::TimeBase { timescale: 23976, frame_duration: 800 };
+        let full = craft_aep::Rational { num: 192000, den: 23976 };
+        let declared = crate::Ratio { numerator: 8008, denominator: 1000 };
+        let rate = crate::Ratio { numerator: 30000, denominator: 1001 };
+        assert_eq!(super::ntsc(base, full, &declared, &rate), Ok((1001, 24000000)));
+    }
 
     #[test]
     fn exact_coverage_requires_the_last_tick_and_valid_denominators() {

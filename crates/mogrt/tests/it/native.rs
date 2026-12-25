@@ -165,6 +165,30 @@ fn partial_text_keeps_only_unambiguous_defaults_in_the_right_coordinate_space() 
 }
 
 #[test]
+fn ntsc_equivalence_requires_exact_integral_frame_counts() {
+    use craft_mogrt::Ratio;
+    use craft_mogrt::composition::{Reason, decode_detailed, text_tracks};
+    let Some(mut report) = original("Export4/Native27.mogrt") else { return };
+    let mut baseline = decode(&report).unwrap();
+    assert_eq!(baseline.key_time_ratio(), (1, 30720));
+    baseline.timescale = 100;
+    assert_eq!(baseline.key_time_ratio(), (1, 100));
+    report.template.frame.as_mut().unwrap().fps = Some(Ratio { numerator: 30000, denominator: 1001 });
+    report.template.duration = Some(Ratio { numerator: 5005, denominator: 1000 });
+    let c = decode(&report).unwrap();
+    assert_eq!(c.key_time_ratio(), (1001, 30720000));
+    assert_eq!(c.layers[0].keys, baseline.layers[0].keys);
+    assert_eq!(text_tracks(&report).unwrap().key_time_ratio(), c.key_time_ratio());
+    for numerator in [5004, 5006, 8008] {
+        report.template.duration.as_mut().unwrap().numerator = numerator;
+        assert_eq!(decode_detailed(&report).unwrap_err().reason, Reason::DurationFrames);
+    }
+    report.template.duration.as_mut().unwrap().numerator = 5005;
+    set_work_area(&mut report, 1024, 153600);
+    assert_eq!(decode_detailed(&report).unwrap_err().reason, Reason::DurationWorkArea);
+}
+
+#[test]
 fn identical_frame_counts_preserve_the_exact_key_clock() {
     use craft_mogrt::composition::{Reason, decode_detailed, text_tracks};
     let Some(mut report) = original("Export4/Native27.mogrt") else { return };

@@ -38,6 +38,15 @@ pub struct Composition {
     pub layers: Vec<Layer>,
     pub controls: HashMap<String, Target>,
     pub timescale: u32,
+    key_time: Option<(u64, u64)>,
+}
+
+impl Composition {
+    /// Exact package seconds per source key unit (numerator, denominator).
+    /// Use this for presentation. The raw timescale remains the AEP clock.
+    pub fn key_time_ratio(&self) -> (u64, u64) {
+        self.key_time.unwrap_or((1, self.timescale.into()))
+    }
 }
 #[derive(Debug)]
 #[non_exhaustive]
@@ -141,7 +150,7 @@ pub fn decode_detailed(report: &ReadReport) -> Result<Composition, DecodeError> 
     {
         return Err(R::Geometry.into());
     }
-    let duration = graph::playback(&h, ratio, duration, frame.fps.as_ref())?;
+    let (duration, key_time) = graph::playback(&h, ratio, duration, frame.fps.as_ref())?;
     let root = project.all_items().into_iter().find(|i| i.id() == Some(id) && i.comp().is_some()).ok_or(R::Root)?;
     let controls = bindings::read(root.chunk(), source).ok_or(R::Panel)?;
     let layers = graph::flatten(&project, &comps, id, graph::Scope { duration, text_only: false })?;
@@ -171,5 +180,5 @@ pub fn decode_detailed(report: &ReadReport) -> Result<Composition, DecodeError> 
             _ => return Err(R::Channel.into()),
         }
     }
-    Ok(Composition { layers, controls, timescale: h.time_base.timescale })
+    Ok(Composition { layers, controls, timescale: h.time_base.timescale, key_time })
 }

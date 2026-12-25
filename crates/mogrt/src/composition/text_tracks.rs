@@ -64,7 +64,7 @@ pub fn text_tracks(report: &ReadReport) -> Option<Composition> {
     let h = comp.header()?;
     let frame = source.frame.as_ref()?;
     let len = source.duration.as_ref()?;
-    let duration = graph::playback(&h, comp.duration_ratio()?, len, frame.fps.as_ref()).ok()?;
+    let (duration, key_time) = graph::playback(&h, comp.duration_ratio()?, len, frame.fps.as_ref()).ok()?;
     if h.time_base.timescale == 0
         || u32::from(h.width) != frame.width
         || u32::from(h.height) != frame.height
@@ -85,7 +85,7 @@ pub fn text_tracks(report: &ReadReport) -> Option<Composition> {
             projected.push(l);
         }
         if !projected.is_empty() {
-            return Some(Composition { layers: projected, controls, timescale: h.time_base.timescale });
+            return Some(Composition { layers: projected, controls, timescale: h.time_base.timescale, key_time });
         }
     }
     let mut ids = HashSet::new();
@@ -110,7 +110,7 @@ pub fn text_tracks(report: &ReadReport) -> Option<Composition> {
         controls.insert(id.to_owned(), Target { composition: root, layer: info.id, channel: Channel::Text });
         tracks.push(layer);
     }
-    (!tracks.is_empty()).then_some(Composition { layers: tracks, controls, timescale: h.time_base.timescale })
+    (!tracks.is_empty()).then_some(Composition { layers: tracks, controls, timescale: h.time_base.timescale, key_time })
 }
 
 /// A nested title may retain its face and fill even if its transform cannot

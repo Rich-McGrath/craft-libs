@@ -120,6 +120,13 @@ interpolation before the cut stays intact. Root timing failures distinguish
 extended `duration`. In-memory variations of Native27 exercise the work area
 and rejection paths. No independently authored trimmed export has been verified.
 
+Use `Composition::key_time_ratio()` for exact seconds per source key unit.
+By default this is one over the current timescale. A full, unshifted
+composition may use a decimal or nominal clock for an NTSC package rate.
+When the durations differ, accept this correspondence only for the rates in
+`craft_aep::TimeBase::NTSC` with equal integral frame counts on both clocks.
+This case is covered by synthetic timing variations of the original export.
+
 Reject repeated references, cycles and ambiguous roots. Scope the panel to the
 root item and prefer CIF3, then CIF2, then CIFO, with no retry after a malformed
 panel. A legacy version flag allows compatible 1.x and 2.0–2.2 layouts through
