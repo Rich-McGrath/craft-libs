@@ -76,6 +76,8 @@ pub(super) fn affine(raw: &[u8]) -> Option<(f64, f64)> {
 pub(super) struct Inspection {
     pub width: Option<f64>,
     pub width_keys: Vec<(i32, f64)>,
+    pub skipped_matte: bool,
+    pub skipped_animation: bool,
     pub skipped_parent_expression: bool,
     pub visible_time_range: Option<(i32, i32)>,
     pub animated: usize,
@@ -108,6 +110,19 @@ fn inspect(layer: Layer<'_, '_>, leaf: bool, partial: bool, dependent: bool, com
     } else {
         None
     };
+    // Exclude only auxiliary animation. Keep transform, time, text source
+    // and mask keys in the exact accounting used by the projection.
+    let properties = layer.properties()?;
+    let protected = ["ADBE Transform Group", "ADBE Mask Parade"].map(|name| match properties.get(name) {
+        Some(PropNode::Group(g)) => g.chunk().as_chunk(),
+        _ => None,
+    });
+    let remap = match properties.get("ADBE Time Remapping") {
+        Some(PropNode::Property(p)) => p.chunk().as_chunk(),
+        _ => None,
+    };
+    let source_text = layer.source_text_property().and_then(|p| p.chunk().as_chunk());
+    let mut protected_depth = None;
     let mut at = None;
     let root = if transform_only {
         let PropNode::Group(group) = layer.properties()?.get("ADBE Transform Group")? else { return None };
@@ -124,6 +139,14 @@ fn inspect(layer: Layer<'_, '_>, leaf: bool, partial: bool, dependent: bool, com
         None
     };
     for (depth, node) in root.descendants() {
+        if protected_depth.is_some_and(|d| depth <= d) {
+            protected_depth = None;
+        }
+        if let Some(c) = node.as_chunk()
+            && protected.iter().flatten().any(|g| std::ptr::eq(*g, c))
+        {
+            protected_depth = Some(depth);
+        }
         if at.is_some_and(|d| depth <= d) {
             at = None;
         }
@@ -145,7 +168,15 @@ fn inspect(layer: Layer<'_, '_>, leaf: bool, partial: bool, dependent: bool, com
             result.skipped_effects |= p.is_animated() || node.child(b"Utf8").is_some() || p.expression_flags().is_some_and(|f| f.byte_120 == 1);
             continue;
         }
-        result.animated += usize::from(p.is_animated());
+        let auxiliary = partial
+            && !transform_only
+            && protected_depth.is_none()
+            && ![remap, source_text].iter().flatten().any(|prop| node.as_chunk().is_some_and(|c| std::ptr::eq(*prop, c)));
+        if auxiliary && p.is_animated() {
+            result.skipped_animation = true;
+        } else {
+            result.animated += usize::from(p.is_animated());
+        }
         let mut sources = node.children().filter(|n| n.is(b"Utf8"));
         let Some(source) = sources.next() else {
             if p.expression_flags().is_some_and(|f| f.byte_120 == 1) {

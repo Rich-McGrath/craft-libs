@@ -316,6 +316,7 @@ fn visit(
             for mut l in visit(p, comps, child, seen, depth + 1, child_scope)? {
                 window.apply(&mut l)?;
                 l.literal.skipped_parent_expression |= scan.skipped_parent_expression;
+                l.literal.skipped_animation |= scan.skipped_animation || scan.skipped_effects || (partial && !layer.effects().is_empty());
                 let m = sampled::Motion {
                     anchor: a,
                     anchors: &extra.anchors,
@@ -345,6 +346,9 @@ fn visit(
         }
         if let Some(pid) = info.parent_id {
             parent::apply(p, comp, &h, duration, info.id, pid, &mut out[first..])?;
+        }
+        if scope.path.is_some() && layer.track_matte().is_some() {
+            super::matte::apply(p, comp, layer, &h, duration, &mut out[first..])?;
         }
         if out.len() > 64 {
             return Err(R::LayerLimit);
@@ -376,6 +380,34 @@ fn inherit_opacity(l: &mut Layer, parent: f64, keys: &[(i32, f64)]) -> Option<()
 }
 
 type PositionKey = (i32, [f64; 2]);
+
+// Text is placed at the text origin. Project that origin using the same
+// transform as a child at (0,0), without changing the authored style.
+pub(super) fn anchor_text(l: &mut Layer, anchor: [f64; 3], anchors: &[PositionKey], clock: craft_aep::TimeBase, duration: Rational) -> Result<(), R> {
+    let pos = std::mem::take(&mut l.positions);
+    let scales = std::mem::take(&mut l.keys);
+    let widths = std::mem::take(&mut l.literal.width_keys);
+    let rotations = std::mem::take(&mut l.rotations);
+    let [x, y] = std::mem::take(&mut l.position);
+    let motion = sampled::Motion {
+        origin: [x, y, 0.],
+        positions: &pos,
+        anchor,
+        anchors,
+        scale: std::mem::replace(&mut l.scale, 100.),
+        scales: &scales,
+        width: l.literal.width.take(),
+        widths: &widths,
+        rotation: std::mem::take(&mut l.rotation),
+        rotations: &rotations,
+        opacity: 100.,
+        fades: &[],
+    };
+    motion.apply(l, clock, duration)?;
+    // Subsequent edits to rotation would change the projected origin.
+    l.literal.rotation = Some(l.rotation);
+    Ok(())
+}
 
 // A sum of linear motions is linear between any two consecutive breakpoints
 // of either curve. The scale projection already included the static origin.
@@ -503,6 +535,18 @@ mod tests {
             keys: vec![],
             content: Content::Rectangle { size: [100., 80.], fill: [1.; 4], stroke: [1.; 4], width: 2. },
         }
+    }
+
+    #[test]
+    fn keyed_anchor_projects_text_origin_before_ancestor_motion() {
+        let mut l = child();
+        l.rotation = 90.;
+        l.literal.width = Some(200.);
+        let clock = craft_aep::TimeBase { timescale: 10, frame_duration: 5 };
+        let duration = craft_aep::Rational { num: 1, den: 1 };
+        assert_eq!(super::anchor_text(&mut l, [0.; 3], &[(0, [0., 0.]), (10, [10., 10.])], clock, duration), Ok(()));
+        assert_eq!(l.positions, [(0, [1100., 500.]), (5, [1104., 490.]), (10, [1108., 480.])]);
+        assert_eq!((l.rotation, l.scale, l.horizontal_scale()), (90., 80., Some(200.)));
     }
 
     #[test]

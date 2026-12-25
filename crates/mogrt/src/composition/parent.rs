@@ -74,6 +74,7 @@ pub(super) fn apply<'f, 'a>(
         }
         for layer in output.iter_mut() {
             layer.literal.skipped_parent_expression |= scan.skipped_parent_expression;
+            layer.literal.skipped_animation |= scan.skipped_animation;
             let m = super::sampled::Motion {
                 anchor,
                 anchors: &extra.anchors,

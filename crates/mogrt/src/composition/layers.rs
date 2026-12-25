@@ -31,7 +31,7 @@ fn shadow(project: &Project<'_, '_>, fx: &craft_aep::Effect<'_, '_>) -> Option<S
     Some(Shadow { color: rgba(c)?, opacity, only, direction, distance, softness })
 }
 
-fn rectangle(layer: &craft_aep::Layer<'_, '_>) -> Option<Content> {
+pub(super) fn rectangle(layer: &craft_aep::Layer<'_, '_>) -> Option<Content> {
     let groups = layer.shape_groups();
     let [group] = groups.as_slice() else { return None };
     let (size, paint) = match group.items.as_slice() {
@@ -108,7 +108,7 @@ pub(super) fn check(layer: craft_aep::Layer<'_, '_>, duration: Rational, clock: 
     if info.is_guide() || !info.is_enabled() {
         return Err(R::Composite);
     }
-    if layer.track_matte().is_some() {
+    if !partial && layer.track_matte().is_some() {
         return Err(R::Matte);
     }
     if info.stretch_den == 0 || u32::try_from(info.stretch).ok() != Some(info.stretch_den) {
@@ -149,8 +149,18 @@ pub(super) fn convert(
     let scale = tr.scale_percent.value[1];
     let rotation = tr.rotation_degrees.value;
     let opacity = tr.opacity_percent.value;
+    let mut anchors = if tr.anchor_fraction.source == ValueSource::Default {
+        vec![]
+    } else if partial && h.layer_type == LayerType::Text && tr.anchor_fraction.source != ValueSource::Unreadable {
+        linear_keys(layer, tr.anchor_fraction.source, "ADBE Anchor Point", |v| Some([*v.first()?, *v.get(1)?])).ok_or(R::TransformAnchor)?
+    } else {
+        return Err(R::TransformAnchor);
+    };
+    let anchor = tr.text_anchor_px();
+    if !anchor.iter().all(|x| x.abs() <= 100_000.) || anchors.iter().any(|k| !k.1.iter().all(|x| x.abs() <= 100_000.)) {
+        return Err(R::TransformAnchor);
+    }
     if [tr.position.source, tr.rotation_degrees.source, tr.opacity_percent.source].contains(&ValueSource::Unreadable)
-        || tr.anchor_fraction.source != ValueSource::Default
         || ![x, y, rotation].iter().all(|v| v.abs() <= 100_000.)
         || !(0.0..=100.).contains(&opacity)
     {
@@ -181,7 +191,7 @@ pub(super) fn convert(
     let mut opacities =
         linear_keys(layer, tr.opacity_percent.source, "ADBE Opacity", |v| v.first().filter(|x| (0.0..=1.).contains(*x)).map(|x| x * 100.))
             .ok_or(R::Animation)?;
-    if animated != mask_curves + [keys.len(), positions.len(), rotations.len(), opacities.len()].iter().filter(|n| **n > 0).count() {
+    if animated != mask_curves + [anchors.len(), keys.len(), positions.len(), rotations.len(), opacities.len()].iter().filter(|n| **n > 0).count() {
         return Err(R::Animation);
     }
     super::graph::timing::shift(
@@ -191,6 +201,9 @@ pub(super) fn convert(
         &mut [&mut keys, &mut widths, &mut rotations, &mut opacities],
         &mut positions,
     )?;
+    if !anchors.is_empty() {
+        super::graph::timing::shift(layer, comp.time_base.timescale, window.delay, &mut [], &mut anchors)?;
+    }
     let rotation = rotations.first().map_or(rotation, |k| k.1);
     let opacity = opacities.first().map_or(opacity, |k| k.1);
     literal.width = widths.first().map(|k| k.1).or(width);
@@ -257,13 +270,14 @@ pub(super) fn convert(
             if !partial && !fx.is_empty() && shadow.is_none() {
                 return Err(R::Effect);
             }
+            literal.skipped_animation |= partial && !fx.is_empty() && shadow.is_none();
             Content::Text { value: d.text, face: d.font.ok_or(R::Text)?, size: d.font_size, fill: rgba(d.fill_argb).ok_or(R::Text)?, shadow }
         }
         LayerType::Shape if fx.is_empty() => rectangle(&layer).ok_or(R::Shape)?,
         LayerType::Shape => return Err(R::Effect),
         _ => return Err(R::LayerType),
     };
-    Ok(Layer {
+    let mut result = Layer {
         masks,
         literal,
         composition: 0,
@@ -278,5 +292,9 @@ pub(super) fn convert(
         scale,
         keys,
         content,
-    })
+    };
+    if !anchors.is_empty() || anchor[..2] != [0., 0.] {
+        super::graph::anchor_text(&mut result, anchor, &anchors, comp.time_base, duration)?;
+    }
+    Ok(result)
 }

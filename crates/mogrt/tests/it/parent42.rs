@@ -173,3 +173,37 @@ fn signed_horizontal_scale_keys_project_independently() {
     assert!(l.keys.contains(&(152576, 50.)));
     assert!(l.positions.contains(&(152576, [855., 540.])));
 }
+
+fn add_auxiliary(c: &mut Chunk<'static>, property: &Chunk<'static>, kind: u8, matte: bool) -> bool {
+    if c.child(b"ldta").and_then(|n| n.bytes()).is_some_and(|v| v[131] == kind) {
+        if matte {
+            header(c)[107] = 1;
+        } else if let Body::List { children, .. } = &mut c.body {
+            children.push(property.clone());
+        }
+        return true;
+    }
+    c.children_mut().iter_mut().any(|n| add_auxiliary(n, property, kind, matte))
+}
+
+#[test]
+fn extra_animation_or_missing_matte_preserves_transform_keys_only_in_partial_projection() {
+    let Some(dir) = craft_testkit::corpus::pinned(Some("CRAFT_MOGRT_NATIVE"), include_str!("native.tsv")) else { return };
+    let original = read(std::fs::read(dir.join("Export4/Native27.mogrt")).unwrap().into(), &Options::default()).unwrap();
+    let baseline = text_tracks(&original).unwrap();
+    for (kind, matte) in [(0, false), (3, false), (0, true)] {
+        let mut report = original.clone();
+        let Some(Project::Aep { bytes, .. }) = &mut report.template.project else { panic!() };
+        let mut f = craft_aep::parse(bytes).unwrap().into_owned();
+        let animated = f.walk().find(|(_, n)| n.is_list(b"tdbs") && n.descendants().any(|(_, c)| c.is(b"ldat"))).unwrap().1.clone();
+        assert!(f.chunks.iter_mut().any(|c| add_auxiliary(c, &animated, kind, matte)));
+        *bytes = craft_aep::write(&f).unwrap().into();
+        assert!(decode(&report).is_err());
+        let tracks = text_tracks(&report).unwrap_or_else(|| panic!("{:?}", text_projection_summary(&report)));
+        let l = &tracks.layers[0];
+        assert_eq!(l.omitted_animation(), !matte);
+        assert_eq!(l.omitted_matte(), matte);
+        assert_eq!(l.keys, baseline.layers[0].keys);
+        assert_eq!(l.positions, baseline.layers[0].positions);
+    }
+}
