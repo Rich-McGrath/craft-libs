@@ -88,6 +88,14 @@ pub(super) struct Inspection {
 }
 
 pub(super) fn scan(layer: Layer<'_, '_>, leaf: bool, partial: bool, dependent: bool, comp: &CompHeader) -> Option<Inspection> {
+    inspect(layer, leaf, partial, dependent, comp, false)
+}
+
+pub(super) fn parent(layer: Layer<'_, '_>, comp: &CompHeader) -> Option<Inspection> {
+    inspect(layer, false, true, false, comp, true)
+}
+
+fn inspect(layer: Layer<'_, '_>, leaf: bool, partial: bool, dependent: bool, comp: &CompHeader, transform_only: bool) -> Option<Inspection> {
     let mut result = Inspection::default();
     // In partial mode isolate animation on the effect stack. Never ignore
     // an expression on a transform, mask, source text or time mapping.
@@ -100,7 +108,21 @@ pub(super) fn scan(layer: Layer<'_, '_>, leaf: bool, partial: bool, dependent: b
         None
     };
     let mut at = None;
-    for (depth, node) in layer.chunk().descendants() {
+    let root = if transform_only {
+        let PropNode::Group(group) = layer.properties()?.get("ADBE Transform Group")? else { return None };
+        group.chunk()
+    } else {
+        layer.chunk()
+    };
+    let ignored = if transform_only {
+        match layer.properties()?.find(&["ADBE Transform Group", "ADBE Opacity"]) {
+            Some(PropNode::Property(p)) => p.chunk().as_chunk(),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    for (depth, node) in root.descendants() {
         if at.is_some_and(|d| depth <= d) {
             at = None;
         }
@@ -113,6 +135,11 @@ pub(super) fn scan(layer: Layer<'_, '_>, leaf: bool, partial: bool, dependent: b
             continue;
         }
         let p = Property::from_chunk(node)?;
+        if let Some(opacity) = ignored
+            && std::ptr::eq(node.as_chunk()?, opacity)
+        {
+            continue;
+        }
         if at.is_some() {
             result.skipped_effects |= p.is_animated() || node.child(b"Utf8").is_some() || p.expression_flags().is_some_and(|f| f.byte_120 == 1);
             continue;

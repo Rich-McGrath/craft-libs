@@ -18,13 +18,13 @@ mod tests {
     }
 }
 
-fn ticks(t: Rational, clock: u32) -> Result<i32, R> {
+pub(super) fn ticks(t: Rational, clock: u32) -> Result<i32, R> {
     let n = i128::from(t.num) * i128::from(clock);
     let d = i128::from(t.den);
     if d <= 0 || clock == 0 || n % d != 0 {
-        return Err(R::Timing);
+        return Err(R::TimingClock);
     }
-    i32::try_from(n / d).map_err(|_| R::Timing)
+    i32::try_from(n / d).map_err(|_| R::TimingClock)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -42,17 +42,17 @@ impl Window {
         if h.start.num == 0 && h.in_relative.num == 0 && super::covers(h.out_relative, duration) {
             return Ok(unchanged);
         }
-        if !partial || h.start.num < 0 || h.in_relative.num < 0 {
+        if !partial {
             return Err(R::Timing);
         }
         let end = ticks(duration, clock)?;
         let delay = ticks(h.start, clock)?;
-        let start = ticks(h.in_point().ok_or(R::Timing)?, clock)?;
-        let stop = ticks(h.out_point().ok_or(R::Timing)?, clock)?.min(end);
+        let start = ticks(h.in_point().ok_or(R::TimingWindow)?, clock)?.max(0);
+        let stop = ticks(h.out_point().ok_or(R::TimingWindow)?, clock)?.min(end);
         if start < delay || start >= stop {
-            return Err(R::Timing);
+            return Err(R::TimingWindow);
         }
-        Ok(Self { visible: Some((start, stop)), delay, source: Rational { num: (stop - delay).into(), den: clock.into() }, ..unchanged })
+        Ok(Self { visible: Some((start, stop)), delay, source: Rational { num: i64::from(stop) - i64::from(delay), den: clock.into() }, ..unchanged })
     }
 
     pub fn with_remap(mut self, layer: craft_aep::Layer<'_, '_>, clock: u32) -> Result<Self, R> {
@@ -60,15 +60,15 @@ impl Window {
         if !p.is_animated() {
             return Ok(self);
         }
-        let list = p.keys().ok_or(R::Timing)?;
+        let list = p.keys().ok_or(R::TimingRemap)?;
         if self.delay != 0 || list.len() != 2 || p.time_scale() != Some(clock) {
-            return Err(R::Timing);
+            return Err(R::TimingRemap);
         }
         let mut records = list.keyframes();
-        let a = records.next().ok_or(R::Timing)?;
-        let b = records.next().ok_or(R::Timing)?;
-        let end = b.time_units().ok_or(R::Timing)?;
-        let source = b.scalar_value().ok_or(R::Timing)? * f64::from(clock);
+        let a = records.next().ok_or(R::TimingRemap)?;
+        let b = records.next().ok_or(R::TimingRemap)?;
+        let end = b.time_units().ok_or(R::TimingRemap)?;
+        let source = b.scalar_value().ok_or(R::TimingRemap)? * f64::from(clock);
         if a.time_units() != Some(0)
             || a.scalar_value() != Some(0.)
             || end != ticks(self.source, clock)?
@@ -77,7 +77,7 @@ impl Window {
             || !(1.0..=f64::from(i32::MAX)).contains(&source)
             || (source - source.round()).abs() > 1e-6
         {
-            return Err(R::Timing);
+            return Err(R::TimingRemap);
         }
         let last = source.round() as i32;
         self.source = Rational { num: last.into(), den: clock.into() };
@@ -109,6 +109,32 @@ impl Window {
                 *t = self.map(*t)?;
             }
         }
+        clip(&mut l.keys, blend)?;
+        clip(&mut l.rotations, blend)?;
+        clip(&mut l.opacities, blend)?;
+        clip(&mut l.positions, point)?;
+        for mask in &mut l.masks {
+            if let Some((t, _)) = mask.keys.first_mut()
+                && *t < 0
+            {
+                *t = 0;
+                if mask.keys.len() > 1 {
+                    return Err(R::TimingRemap);
+                }
+            }
+        }
+        if let Some(k) = l.keys.first() {
+            l.scale = k.1;
+        }
+        if let Some(k) = l.rotations.first() {
+            l.rotation = k.1;
+        }
+        if let Some(k) = l.opacities.first() {
+            l.opacity = k.1;
+        }
+        if let Some(k) = l.positions.first() {
+            l.position = k.1;
+        }
         let mut range = self.visible;
         if let Some((a, b)) = l.literal.visible_time_range {
             let (mut a, mut b) = (self.map(a)?, self.map(b)?);
@@ -117,11 +143,64 @@ impl Window {
                 b = b.min(end);
             }
             if a >= b {
-                return Err(R::Timing);
+                return Err(R::TimingWindow);
             }
             range = Some((a, b));
         }
         l.literal.visible_time_range = range;
         Ok(())
     }
+}
+
+fn blend(a: f64, b: f64, f: f64) -> f64 {
+    a + (b - a) * f
+}
+fn point(a: [f64; 2], b: [f64; 2], f: f64) -> [f64; 2] {
+    [blend(a[0], b[0], f), blend(a[1], b[1], f)]
+}
+
+fn clip<T: Copy>(keys: &mut Vec<(i32, T)>, lerp: fn(T, T, f64) -> T) -> Result<(), R> {
+    let i = keys.partition_point(|k| k.0 < 0);
+    if i == 0 {
+        return Ok(());
+    }
+    let (a, v) = keys[i - 1];
+    let first = match keys.get(i) {
+        Some(&(0, _)) => None,
+        Some(&(b, w)) if b > 0 => Some(lerp(v, w, -f64::from(a) / (f64::from(b) - f64::from(a)))),
+        Some(_) => return Err(R::TimingClock),
+        None => Some(v),
+    };
+    keys.drain(..i);
+    if let Some(value) = first {
+        keys.insert(0, (0, value));
+    }
+    Ok(())
+}
+
+pub(in crate::composition) fn shift(
+    layer: craft_aep::Layer<'_, '_>,
+    clock: u32,
+    delay: i32,
+    curves: &mut [&mut Vec<(i32, f64)>],
+    positions: &mut Vec<(i32, [f64; 2])>,
+) -> Result<(), R> {
+    if delay == 0 {
+        return Ok(());
+    }
+    for name in ["ADBE Position", "ADBE Scale", "ADBE Opacity", "ADBE Rotate Z"] {
+        if let Some(PropNode::Property(p)) = layer.properties().and_then(|g| g.find(&["ADBE Transform Group", name]))
+            && p.is_animated()
+            && p.time_scale() != Some(clock)
+        {
+            return Err(R::TimingClock);
+        }
+    }
+    for t in curves.iter_mut().flat_map(|curve| curve.iter_mut().map(|k| &mut k.0)).chain(positions.iter_mut().map(|k| &mut k.0)) {
+        *t = t.checked_add(delay).ok_or(R::TimingClock)?;
+    }
+    for curve in curves {
+        clip(curve, blend)?;
+    }
+    clip(positions, point)
 }

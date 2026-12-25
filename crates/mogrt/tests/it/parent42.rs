@@ -56,7 +56,11 @@ fn unsupported_parent_expression_preserves_authored_keys_and_distinct_visibility
         *bytes = craft_aep::write(&file).unwrap().into();
         assert!(decode(&report).is_err());
         if expr.contains('\0') {
-            assert!(text_tracks(&report).is_none());
+            // Discard the malformed copy. Its untouched sibling remains usable.
+            let surviving = text_tracks(&report).unwrap();
+            assert_eq!(surviving.layers.len(), 1);
+            assert_eq!(surviving.layers[0].visible_time_range(), None);
+            assert_eq!(text_projection_summary(&report).values().next(), Some(&"partial_instances"));
             continue;
         }
         let tracks = text_tracks(&report).unwrap();
@@ -70,6 +74,83 @@ fn unsupported_parent_expression_preserves_authored_keys_and_distinct_visibility
         assert_eq!(second.omitted_parent_expression(), skip);
         if skip {
             assert_eq!(text_projection_summary(&report).values().next(), Some(&"projected_without_parent_expression"));
+        }
+    }
+}
+
+fn header<'a>(c: &'a mut Chunk<'static>) -> &'a mut [u8] {
+    let n = c.children_mut().iter_mut().find(|n| n.is(b"ldta")).unwrap();
+    let Body::Data(data) = &mut n.body else { panic!() };
+    data.to_mut()
+}
+
+fn amend(c: &mut Chunk<'static>, source: &Chunk<'static>, case: &str) -> bool {
+    let Body::List { children, .. } = &mut c.body else { return false };
+    let Some(i) = children.iter().position(|n| n.child(b"ldta").and_then(|h| h.bytes()).is_some_and(|b| b[131] == 0)) else {
+        return children.iter_mut().any(|n| amend(n, source, case));
+    };
+    let child = header(&mut children[i]);
+    if let Some(delay) = match case {
+        "early" => Some(-1_i32),
+        "late" => Some(1),
+        _ => None,
+    } {
+        child[12..16].copy_from_slice(&delay.to_be_bytes());
+        child[16..20].copy_from_slice(&1_u32.to_be_bytes());
+        return true;
+    }
+    child[132..136].copy_from_slice(&701_u32.to_be_bytes());
+    if case == "parent_missing" {
+        return true;
+    }
+    let mut null = source.clone();
+    let h = header(&mut null);
+    h[0..4].copy_from_slice(&701_u32.to_be_bytes());
+    h[128..132].copy_from_slice(&0_u32.to_be_bytes());
+    h[40..44].copy_from_slice(&child[40..44]);
+    h[38] |= 0x80;
+    h[39] &= !1;
+    match case {
+        "parent_3d" => h[38] |= 4,
+        "parent_cycle" => h[132..136].copy_from_slice(&child[0..4]),
+        _ => {}
+    }
+    children.insert(i + 1, null);
+    true
+}
+
+#[test]
+fn project_spatial_parenting_and_signed_layer_starts() {
+    let Some(dir) = craft_testkit::corpus::pinned(Some("CRAFT_MOGRT_NATIVE"), include_str!("native.tsv")) else { return };
+    let original = read(std::fs::read(dir.join("Export4/Native27.mogrt")).unwrap().into(), &Options::default()).unwrap();
+    for case in ["parent_missing", "parent_cycle", "parent_3d", "null", "early", "late"] {
+        let mut r = original.clone();
+        let Some(Project::Aep { bytes, .. }) = &mut r.template.project else { panic!() };
+        let mut f = craft_aep::parse(bytes).unwrap().into_owned();
+        let source = f.walk().find(|(_, n)| n.child(b"ldta").and_then(|x| x.bytes()).is_some_and(|b| b[131] == 3)).unwrap().1.clone();
+        assert!(f.chunks.iter_mut().any(|c| amend(c, &source, case)));
+        *bytes = craft_aep::write(&f).unwrap().into();
+        assert!(decode(&r).is_err());
+        let summary = text_projection_summary(&r);
+        if case.starts_with("parent_") {
+            assert_eq!(summary.values().next(), Some(&case));
+            assert!(text_tracks(&r).is_none());
+            continue;
+        }
+        let tracks = text_tracks(&r).unwrap_or_else(|| panic!("{case} {summary:?}"));
+        let l = &tracks.layers[0];
+        match case {
+            "null" => assert_eq!(l.positions, [(0, [1240., 540.]), (152576, [1170., 540.])]),
+            "late" => {
+                assert_eq!(l.visible_time_range(), Some((30720, 153600)));
+                assert_eq!(l.keys[0], (30720, 100.));
+            }
+            "early" => {
+                assert_eq!(l.visible_time_range(), Some((0, 122880)));
+                assert_eq!(l.keys[0].0, 0);
+                assert!((l.keys[0].1 - (100. - 1500. / 149.)).abs() < 1e-8);
+            }
+            _ => panic!(),
         }
     }
 }

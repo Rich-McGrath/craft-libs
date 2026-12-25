@@ -1,7 +1,5 @@
 use super::{Content, Layer, Reason as R, Shadow};
-use craft_aep::{
-    BlendMode, CompHeader, Justification, LayerType, ParamValue as V, Project, PropNode, Rational, ShapeItem, ValueSource,
-};
+use craft_aep::{BlendMode, CompHeader, Justification, LayerType, ParamValue as V, Project, PropNode, Rational, ShapeItem, ValueSource};
 
 fn rgba([a, r, g, b]: [f64; 4]) -> Option<[f32; 4]> {
     let c = [r, g, b, a];
@@ -94,10 +92,22 @@ pub(super) fn check(layer: craft_aep::Layer<'_, '_>, duration: Rational, clock: 
         return Err(R::Matte);
     }
     if info.stretch_den == 0 || u32::try_from(info.stretch).ok() != Some(info.stretch_den) {
-        return Err(R::Timing);
+        return Err(R::TimingStretch);
     }
-    if info.parent_id.is_some() || info.is_three_d() || info.is_adjustment() || info.blend_mode != BlendMode::Normal {
-        return Err(R::Composite);
+    if info.is_three_d() {
+        return Err(R::Layer3D);
+    }
+    if info.is_null_object() {
+        return Err(R::NullLayer);
+    }
+    if info.is_adjustment() {
+        return Err(R::Adjustment);
+    }
+    if info.blend_mode != BlendMode::Normal {
+        return Err(R::LayerBlend);
+    }
+    if !partial && info.parent_id.is_some() {
+        return Err(R::ParentLink);
     }
 
     super::graph::timing::Window::new(&info, duration, clock, partial)
@@ -142,13 +152,13 @@ pub(super) fn convert(
         R::Expression
     })?;
     let animated = literal.animated;
-    if window.delay != 0 && animated > 0 {
+    if window.delay != 0 && mask_curves > 0 {
         return Err(R::Timing);
     }
     literal.visible_time_range = window.visible;
     let rotation = literal.rotation.unwrap_or(rotation);
     let opacity = literal.opacity.unwrap_or(opacity);
-    let keys = scale_keys(layer, tr.scale_percent.source).ok_or(R::Animation)?;
+    let mut keys = scale_keys(layer, tr.scale_percent.source).ok_or(R::Animation)?;
     let mut positions = linear_keys(layer, tr.position.source, "ADBE Position", |v| Some([*v.first()?, *v.get(1)?])).ok_or(R::Animation)?;
     let mut rotations = linear_keys(layer, tr.rotation_degrees.source, "ADBE Rotate Z", |v| v.first().copied()).ok_or(R::Animation)?;
     let mut opacities =
@@ -157,13 +167,17 @@ pub(super) fn convert(
     if animated != mask_curves + [keys.len(), positions.len(), rotations.len(), opacities.len()].iter().filter(|n| **n > 0).count() {
         return Err(R::Animation);
     }
+    super::graph::timing::shift(layer, comp.time_base.timescale, window.delay, &mut [&mut keys, &mut rotations, &mut opacities], &mut positions)?;
+    let rotation = rotations.first().map_or(rotation, |k| k.1);
+    let opacity = opacities.first().map_or(opacity, |k| k.1);
+    let scale = keys.first().map_or(scale, |k| k.1);
     if !literal.opacity_keys.is_empty() {
         opacities = std::mem::take(&mut literal.opacity_keys);
     }
     if !literal.rotation_keys.is_empty() {
         rotations = std::mem::take(&mut literal.rotation_keys);
     }
-    let mut position = [x, y];
+    let mut position = positions.first().map_or([x, y], |k| k.1);
     if let Some(first) = literal.position.first() {
         position = first.1;
         if literal.position.len() > 1 {

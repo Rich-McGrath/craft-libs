@@ -5,6 +5,8 @@ use crate::{Project, Template};
 use craft_aep::{Comp, CompHeader, LayerType, Rational, ValueSource};
 use std::collections::{HashMap, HashSet};
 
+#[path = "parent.rs"]
+mod parent;
 #[path = "timing.rs"]
 pub(super) mod timing;
 
@@ -219,6 +221,7 @@ fn visit(
         if scope.path.is_some_and(|path| path.get(depth) != Some(&info.id)) || !info.is_enabled() || info.is_guide() {
             continue;
         }
+        let first = out.len();
         if info.layer_type != LayerType::Av {
             let mut value = layers::convert(p, layer, &h, duration, scope.path.is_some(), scope.dependent)?;
             value.composition = id;
@@ -236,13 +239,10 @@ fn visit(
             let nested = comps.get(&child).ok_or(R::Source)?;
             let nh = nested.header().ok_or(R::Graph)?;
             if nh.time_base.timescale != h.time_base.timescale
-                || !covers(nested.duration_ratio().ok_or(R::Timing)?, window.source)
+                || !covers(nested.duration_ratio().ok_or(R::TimingSource)?, window.source)
                 || nh.pixel_aspect.num != nh.pixel_aspect.den
             {
-                return Err(R::Timing);
-            }
-            if info.is_null_object() {
-                return Err(R::Composite);
+                return Err(R::TimingSource);
             }
             if scope.path.is_none() && !layer.effects().is_empty() {
                 return Err(R::Effect);
@@ -260,7 +260,7 @@ fn visit(
             {
                 return Err(R::NestedTransform);
             }
-            let keys = layers::scale_keys(layer, t.scale_percent.source).ok_or(R::Animation)?;
+            let mut keys = layers::scale_keys(layer, t.scale_percent.source).ok_or(R::Animation)?;
             let mut positions =
                 layers::linear_keys(layer, t.position.source, "ADBE Position", |v| Some([*v.first()?, *v.get(1)?])).ok_or(R::Animation)?;
             let scan = super::literal::scan(layer, false, scope.path.is_some(), false, &h).ok_or(if scope.path.is_some() {
@@ -268,13 +268,11 @@ fn visit(
             } else {
                 R::Expression
             })?;
-            let authored_fades = layers::linear_keys(layer, t.opacity_percent.source, "ADBE Opacity", |v| {
+            let mut authored_fades = layers::linear_keys(layer, t.opacity_percent.source, "ADBE Opacity", |v| {
                 v.first().filter(|x| (0.0..=1.).contains(*x)).map(|x| x * 100.)
             })
             .ok_or(R::Animation)?;
-            if window.delay != 0 && scan.animated > 0 {
-                return Err(R::Timing);
-            }
+            timing::shift(layer, h.time_base.timescale, window.delay, &mut [&mut keys, &mut authored_fades], &mut positions)?;
             if scan.animated
                 != usize::from(!keys.is_empty())
                     + usize::from(!positions.is_empty())
@@ -283,7 +281,7 @@ fn visit(
             {
                 return Err(R::Animation);
             }
-            let inherited = scan.opacity.unwrap_or(t.opacity_percent.value);
+            let inherited = scan.opacity.or_else(|| authored_fades.first().map(|k| k.1)).unwrap_or(t.opacity_percent.value);
             let mut fades = if authored_fades.is_empty() { scan.opacity_keys } else { authored_fades };
             if scan.opacity_rate != 0. {
                 if !super::formula::zero_clock(&h) || duration.den <= 0 {
@@ -302,6 +300,9 @@ fn visit(
                 fades.extend([(0, inherited), (end, last)]);
             }
             let mut origin = t.position.value;
+            if let Some(k) = positions.first() {
+                origin = [k.1[0], k.1[1], 0.];
+            }
             if let Some(first) = scan.position.first() {
                 origin = [first.1[0], first.1[1], 0.];
                 positions = scan.position;
@@ -312,10 +313,13 @@ fn visit(
                 window.apply(&mut l)?;
                 l.literal.skipped_parent_expression |= scan.skipped_parent_expression;
                 inherit_opacity(&mut l, inherited, &fades).ok_or(R::NestedTransform)?;
-                project(&mut l, a, origin, t.scale_percent.value[0], &keys).ok_or(R::NestedTransform)?;
+                project(&mut l, a, origin, keys.first().map_or(t.scale_percent.value[0], |k| k.1), &keys).ok_or(R::NestedTransform)?;
                 translate(&mut l, origin, &positions).ok_or(R::NestedTransform)?;
                 out.push(l);
             }
+        }
+        if let Some(pid) = info.parent_id {
+            parent::apply(p, comp, &h, info.id, pid, &mut out[first..])?;
         }
         if out.len() > 64 {
             return Err(R::LayerLimit);

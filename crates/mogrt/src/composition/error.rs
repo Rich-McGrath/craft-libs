@@ -45,7 +45,23 @@ pub enum Reason {
     Mask,
     Matte,
     Timing,
+    TimingClock,
+    TimingStretch,
+    TimingWindow,
+    TimingRemap,
+    TimingSource,
     Composite,
+    Layer3D,
+    LayerBlend,
+    Adjustment,
+    NullLayer,
+    ParentMissing,
+    ParentCycle,
+    ParentTransform,
+    Parent3D,
+    ParentDepth,
+    ParentAnchor,
+    ParentLink,
     Transform,
     Animation,
     Expression,
@@ -97,7 +113,23 @@ impl Reason {
             Self::Mask => "mask",
             Self::Matte => "matte",
             Self::Timing => "timing",
+            Self::TimingClock => "timing_clock",
+            Self::TimingStretch => "timing_stretch",
+            Self::TimingWindow => "timing_window",
+            Self::TimingRemap => "timing_remap",
+            Self::TimingSource => "timing_source",
             Self::Composite => "composite",
+            Self::Layer3D => "layer_3d",
+            Self::LayerBlend => "layer_blend",
+            Self::Adjustment => "adjustment",
+            Self::NullLayer => "null_layer",
+            Self::ParentMissing => "parent_missing",
+            Self::ParentCycle => "parent_cycle",
+            Self::ParentTransform => "parent_transform",
+            Self::Parent3D => "parent_3d",
+            Self::ParentDepth => "parent_depth",
+            Self::ParentAnchor => "parent_anchor",
+            Self::ParentLink => "parent_link",
             Self::Transform => "transform",
             Self::Animation => "animation",
             Self::Expression => "expression",
@@ -122,10 +154,10 @@ impl From<Reason> for DecodeError {
             ProjectBytes | ProjectLimit => Unsupported::Project,
             Root | Geometry | Duration | DurationWorkArea | DurationClock | DurationFrames => Unsupported::Composition,
             Panel | PanelMissing | PanelId | PanelConflict | PanelPath | PanelTarget | PanelType | Target | Channel => Unsupported::Binding,
-            Graph | LayerHeader | LayerLimit | LayerType | Mask | Matte | Timing | Composite | Transform | Animation | Expression
-            | ParentExpression | SourceTextExpression | PositionExpression | Shape | Text | Effect | Source | NestedTransform | Empty => {
-                Unsupported::Layer
-            }
+            Graph | LayerHeader | LayerLimit | LayerType | Mask | Matte | Timing | TimingClock | TimingStretch | TimingWindow | TimingRemap
+            | TimingSource | Composite | Layer3D | LayerBlend | Adjustment | NullLayer | ParentMissing | ParentCycle | ParentTransform | Parent3D
+            | ParentDepth | ParentAnchor | ParentLink | Transform | Animation | Expression | ParentExpression | SourceTextExpression
+            | PositionExpression | Shape | Text | Effect | Source | NestedTransform | Empty => Unsupported::Layer,
         };
         Self { stage, reason }
     }
