@@ -154,7 +154,7 @@ pub(super) fn position_count(layer: craft_aep::Layer<'_, '_>, clock: u32, pos: &
     i + j
 }
 
-fn join_positions(x: &[(i32, f64)], y: &[(i32, f64)]) -> Option<super::formula::Motion> {
+pub(super) fn join_positions(x: &[(i32, f64)], y: &[(i32, f64)]) -> Option<super::formula::Motion> {
     let mut times = x.iter().chain(y).map(|k| k.0).collect::<Vec<_>>();
     times.sort_unstable();
     times.dedup();

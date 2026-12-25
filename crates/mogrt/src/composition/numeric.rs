@@ -352,9 +352,62 @@ pub(super) fn project<'a>(
     Some(result)
 }
 
+// Accept a final pair of scalar formulas. Reject unbalanced arguments,
+// nested arrays and arbitrary member access. Retain both component clocks.
+pub(super) fn pair(
+    s: &str,
+    clock: (u32, u32, i32),
+    base: [f64; 2],
+    mut lookup: impl FnMut(Reference<'_>) -> Option<Track>,
+) -> Option<crate::composition::formula::Motion> {
+    let (prefix, tail) = s.rsplit_once(';').map_or(("", s), |(a, b)| (&s[..a.len() + 1], b));
+    let tail = tail.trim_ascii();
+    let (tail, add) = if let Some(t) = tail.strip_prefix("value").and_then(|v| v.trim_ascii_start().strip_prefix('+')) {
+        (t.trim_ascii_start(), true)
+    } else {
+        (tail, false)
+    };
+    let inner = tail.strip_prefix('[')?.strip_suffix(']')?;
+    let mut split = None;
+    let mut depth = 0usize;
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.checked_sub(1)?,
+            ',' if depth == 0 => {
+                if split.replace(i).is_some() {
+                    return None;
+                }
+            }
+            '[' | ']' => return None,
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    let i = split?;
+    let mut axis = |part: &str, j: usize| {
+        let src = format!("{prefix}{part}");
+        let mut track = project(&src, clock, &mut None, None, &[], &mut lookup)?;
+        if add {
+            for k in &mut track {
+                k.1 += base[j];
+            }
+        }
+        Some(track)
+    };
+    crate::composition::layers::join_positions(&axis(&inner[..i], 0)?, &axis(&inner[i + 1..], 1)?)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn paired_controls_share_one_clock() {
+        let v = pair("var s=effect(1)(1); value + [s,linear(time,0,1,10,20)]", (100, 25, 100), [20., 40.], |_| Some(vec![(0, 5.), (100, 10.)]));
+        assert_eq!(v, Some(vec![(0, [25., 50.]), (100, [30., 60.])]));
+        assert!(pair("[1,2,3]", (100, 1, 100), [0.; 2], |_| None).is_none());
+    }
     #[test]
     fn frame_clock_dependencies_and_limits() {
         let run = |s: &str| project(s, (100, 25, 100), &mut None, Some(vec![(0, 2.)]), &[], |_| Some(vec![(0, 4.), (100, 8.)]));

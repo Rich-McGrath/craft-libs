@@ -1,5 +1,7 @@
 //! Bounded scalar controller references, never an expression interpreter.
 //! Select only a unique typed parameter, never the first string match.
+#[path = "alias.rs"]
+mod alias;
 #[path = "numeric.rs"]
 mod numeric;
 use super::{
@@ -68,7 +70,12 @@ fn exactly<T>(mut iter: impl Iterator<Item = T>) -> Option<T> {
     iter.next().is_none().then_some(v)
 }
 
-fn read<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader, r: Reference<'_>) -> Option<Track> {
+fn field<'f, 'a>(
+    p: &Project<'f, 'a>,
+    layer: Layer<'f, 'a>,
+    h: &CompHeader,
+    r: Reference<'_>,
+) -> Option<(Layer<'f, 'a>, craft_aep::EffectParam<'f, 'a>)> {
     let clock = h.time_base.timescale;
     let owner = if let Some(which) = r.layer {
         let comps = p.all_items().into_iter().filter_map(|i| i.comp());
@@ -94,10 +101,15 @@ fn read<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader, r: Re
     let fx = exactly(effects.iter().enumerate().filter_map(|(i, e)| r.effect.matches(i + 1, e.display_name().as_deref()).then_some(e)))?;
     let params = p.effect_params(fx);
     let field = exactly(params.iter().filter(|v| v.index != 0 && (r.param.matches(v.index, Some(&v.name)) || r.param == Pick::Name(&v.match_name))))?;
-    if !matches!(field.kind, craft_aep::ParamKind::FloatSlider | craft_aep::ParamKind::Checkbox | craft_aep::ParamKind::Angle) {
+    if field.stored().is_some_and(|s| s.expression().is_some()) {
         return None;
     }
-    if field.stored().is_some_and(|s| s.expression().is_some()) {
+    Some((owner, field.clone()))
+}
+fn read<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader, r: Reference<'_>) -> Option<Track> {
+    let clock = h.time_base.timescale;
+    let (owner, field) = field(p, layer, h, r)?;
+    if !matches!(field.kind, craft_aep::ParamKind::FloatSlider | craft_aep::ParamKind::Checkbox | craft_aep::ParamKind::Angle) {
         return None;
     }
     if !field.is_animated() {
@@ -144,9 +156,73 @@ fn scalar(s: &str, load: impl FnOnce(Reference<'_>) -> Option<Track>) -> Option<
     keys.iter().all(|(_, v)| v.abs() <= 100_000.).then_some(keys)
 }
 
+fn vector<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader, name: &str) -> Option<formula::Motion> {
+    let PropNode::Property(prop) = layer.properties()?.find(&["ADBE Transform Group", name])? else { return None };
+    if prop.expression_enabled() != Some(true) || !matches!(prop.dims(), Some(2 | 3)) || prop.is_animated() {
+        return None;
+    }
+    let raw = prop.chunk().child(b"Utf8")?.bytes()?;
+    let body = alias::expand(formula::body(raw)?)?;
+    let tr = layer.transform(h.width.into(), h.height.into())?;
+    let position = name == "ADBE Position";
+    let base = if position { tr.position.value } else { tr.scale_percent.value };
+    let mut v = if let Some((r, "")) = reference(&body) {
+        let (owner, field) = field(p, layer, h, r)?;
+        if !position || field.kind != craft_aep::ParamKind::Point {
+            return None;
+        }
+        let (w, height) = p.layer_source_size(&owner)?;
+        if w == 0 || height == 0 {
+            return None;
+        }
+        if field.is_animated() {
+            let src = field.stored()?;
+            let info = owner.header()?;
+            if src.time_scale() != Some(h.time_base.timescale)
+                || info.start.num != 0
+                || info.stretch_den == 0
+                || u32::try_from(info.stretch).ok() != Some(info.stretch_den)
+            {
+                return None;
+            }
+            curves::keys(src, |xy| Some([*xy.first()? * f64::from(w), *xy.get(1)? * f64::from(height)]))?
+        } else {
+            vec![(0, field.point_px(w.into(), height.into())?)]
+        }
+    } else {
+        let mut count = 0;
+        numeric::pair(&body, (h.time_base.timescale, h.time_base.frame_duration, i32::try_from(h.duration_units).ok()?), [base[0], base[1]], |r| {
+            count += 1;
+            if count > 8 {
+                return None;
+            }
+            read(p, layer, h, r)
+        })?
+    };
+    if v.is_empty() || v.iter().any(|(_, xy)| xy.iter().any(|a| !a.is_finite() || a.abs() > if position { 100000. } else { 1000. })) {
+        return None;
+    }
+    if v.iter().all(|k| k.1 == v[0].1) {
+        v.truncate(1);
+    }
+    Some(v)
+}
+
 pub(super) fn apply<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader, scan: &mut Inspection, spatial_only: bool) {
     if !formula::zero_clock(h) || !(scan.skipped_parent_expression || scan.skipped_animation) {
         return;
+    }
+    if scan.position.is_empty()
+        && let Some(track) = vector(p, layer, h, "ADBE Position")
+    {
+        scan.position = track;
+        scan.projected |= 8;
+    }
+    if scan.scale.is_empty()
+        && let Some(track) = vector(p, layer, h, "ADBE Scale")
+    {
+        scan.scale = track;
+        scan.projected |= 16;
     }
     let Some(group) = layer.properties() else { return };
     let mut key_failure = false;
@@ -164,7 +240,14 @@ pub(super) fn apply<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompH
         if body.len() > 4096 {
             return None;
         }
-        if let Some(v) = formula::body(raw).and_then(|expr| scalar(expr, |r| read(p, layer, h, r))) {
+        let expanded;
+        let body = if name != "ADBE Time Remapping" {
+            expanded = alias::expand(body)?;
+            expanded.as_str()
+        } else {
+            body
+        };
+        if let Some(v) = formula::body(body.as_bytes()).and_then(|expr| scalar(expr, |r| read(p, layer, h, r))) {
             return Some(v);
         }
         let (clock, frame) = (h.time_base.timescale, h.time_base.frame_duration);
