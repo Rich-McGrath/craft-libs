@@ -99,6 +99,8 @@ const CHANNELS: [&str; 24] = [
     "expr_blocks",
     "expr_other",
 ];
+#[path = "marker_expr.rs"]
+mod marker_expr;
 const EFFECT: u32 = 1 << 6;
 const REMAP_HINTS: [&str; 32] = [
     "remap_if",
@@ -215,6 +217,11 @@ const HINTS: [[&str; 15]; 4] = [hints!("scale"), hints!("opacity"), hints!("posi
 
 // Lexical hints only. Never retain tokens or report source strings, even on
 // malformed input. Ignore quoted names and comments.
+pub(super) fn expression_categories(src: &str) -> Vec<&'static str> {
+    let bits = families(src);
+    CHANNELS.into_iter().enumerate().filter_map(|(i, v)| (bits & (1 << i) != 0).then_some(v)).collect()
+}
+
 fn families(src: &str) -> u32 {
     let mut s = src.as_bytes();
     let mut result = 0;
@@ -302,6 +309,7 @@ impl Inspection {
             codes.extend(names.into_iter().enumerate().filter_map(|(i, name)| (mask & (1 << (9 + i)) != 0).then_some(name)));
         }
         codes.extend(REMAP_HINTS.into_iter().enumerate().filter_map(|(i, name)| (self.time_hints & (1 << i) != 0).then_some(name)));
+        codes.extend(marker_expr::codes(self.marker_hints));
         codes
     }
 }
@@ -328,6 +336,17 @@ pub(super) fn key_symbols(expr: &str, prop: Property<'_, '_>, layer: Layer<'_, '
     }
     let Some(PropNode::Property(remap)) = layer.properties()?.get("ADBE Time Remapping") else { return Some(expr.to_owned()) };
     if !std::ptr::eq(prop.chunk().as_chunk()?, remap.chunk().as_chunk()?) {
+        return Some(expr.to_owned());
+    }
+    let bound;
+    let expr = if expr.contains("marker") {
+        let mut flags = 0;
+        bound = marker_expr::bind(expr, layer, &mut flags)?;
+        bound.as_str()
+    } else {
+        expr
+    };
+    if !expr.contains("key") && !expr.contains("numKeys") {
         return Some(expr.to_owned());
     }
     let info = layer.header()?;
@@ -498,6 +517,7 @@ pub(super) struct Inspection {
     omissions: u32,
     by_channel: [u32; 4],
     time_hints: u32,
+    marker_hints: u16,
     pub projected: u8,
     pub remap: Option<Remap>,
     pub visible_time_range: Option<(i32, i32)>,
@@ -519,6 +539,7 @@ impl Inspection {
         self.skipped_animation |= parent.skipped_animation || parent.skipped_effects || extra || oriented || effects;
         self.omissions |= parent.omissions;
         self.time_hints |= parent.time_hints;
+        self.marker_hints |= parent.marker_hints;
         self.projected |= parent.projected;
         for (bits, inherited) in self.by_channel.iter_mut().zip(parent.by_channel) {
             *bits |= inherited;
@@ -771,7 +792,11 @@ fn inspect(
             if let Some(index) = channel {
                 result.by_channel[index] |= hints;
                 if index == 3 {
-                    result.time_hints |= timing_hints(std::str::from_utf8(raw).ok()?);
+                    let src = std::str::from_utf8(raw).ok()?;
+                    result.time_hints |= timing_hints(src);
+                    if src.contains("marker") {
+                        let _ = marker_expr::bind(src, layer, &mut result.marker_hints);
+                    }
                 }
             }
             // Unrelated animators and expression-driven geometry can still
