@@ -1,6 +1,10 @@
 //! Decode the native subset of an embedded AEP. Local evidence: T1 (shadow),
 //! T3 (text), T4 (rectangle with uniform scale). See README for limitations.
 mod bindings;
+mod error;
+mod text_tracks;
+pub use error::{DecodeError, Reason};
+pub use text_tracks::{text_styles, text_tracks};
 mod graph;
 mod layers;
 mod literal;
@@ -83,42 +87,53 @@ pub enum Unsupported {
 /// No file resolution, expression evaluation or plug-in loading. Reject the
 /// whole placement if even one layer or an exposed control is unresolved.
 pub fn decode(report: &ReadReport) -> Result<Composition, Unsupported> {
-    use Unsupported as U;
+    decode_detailed(report).map_err(|e| e.stage)
+}
+
+/// Preserve the first specific reason for falling back to an external renderer.
+pub fn decode_detailed(report: &ReadReport) -> Result<Composition, DecodeError> {
+    use Reason as R;
     let source = &report.template;
-    if source.kind != Kind::AfterEffects
-        || report.omitted != 0
-        || report.issues.iter().any(|i| {
-            if i.code == IssueCode::MissingMetadata && i.field.as_deref() == Some("capParams") && crate::definition::legacy(&source.api_version) {
-                return false;
-            }
-            !matches!(
-                i.code,
-                IssueCode::ExternalFont
-                    | IssueCode::LegacyVersion
-                    | IssueCode::UnknownField
-                    | IssueCode::UnknownMember
-                    | IssueCode::EffectDependency
-                    | IssueCode::OrderUnverified
-                    | IssueCode::FlagConflict
-                    | IssueCode::MissingPreview
-                    | IssueCode::LocaleFallback
-            )
-        })
-    {
-        return Err(U::Metadata);
+    if source.kind != Kind::AfterEffects {
+        return Err(R::Author.into());
     }
-    let Some(Project::Aep { bytes, .. }) = &source.project else { return Err(U::Project) };
+    if report.omitted != 0 {
+        return Err(R::Diagnostics.into());
+    }
+    for i in &report.issues {
+        let reason = match i.code {
+            IssueCode::MissingMetadata if i.field.as_deref() == Some("capParams") && crate::definition::legacy(&source.api_version) => continue,
+            IssueCode::ExternalFont
+            | IssueCode::LegacyVersion
+            | IssueCode::UnknownField
+            | IssueCode::UnknownMember
+            | IssueCode::EffectDependency
+            | IssueCode::OrderUnverified
+            | IssueCode::FlagConflict
+            | IssueCode::MissingPreview
+            | IssueCode::LocaleFallback => continue,
+            IssueCode::UnknownVersion => R::Version,
+            IssueCode::UnknownControl => R::Control,
+            IssueCode::MissingProject => R::MissingProject,
+            IssueCode::AmbiguousProject => R::AmbiguousProject,
+            IssueCode::UnsupportedPayload => R::Payload,
+            IssueCode::UnsupportedFont | IssueCode::AmbiguousFont => R::Font,
+            _ => R::Metadata,
+        };
+        return Err(reason.into());
+    }
+    let Some(Project::Aep { bytes, .. }) = &source.project else { return Err(R::ProjectBytes.into()) };
     if bytes.len() > 16 << 20 {
-        return Err(U::Project);
+        return Err(R::ProjectLimit.into());
     }
-    let file = craft_aep::parse_with_limits(bytes, craft_aep::Limits { max_depth: 48, max_chunks: 100_000 }).map_err(|_| U::Project)?;
-    let project = craft_aep::Project::new(&file).ok_or(U::Project)?;
-    let (id, comps) = graph::index(&project, source).ok_or(U::Composition)?;
-    let comp = comps.get(&id).ok_or(U::Composition)?;
-    let h = comp.header().ok_or(U::Composition)?;
-    let frame = source.frame.as_ref().ok_or(U::Metadata)?;
-    let duration = source.duration.as_ref().ok_or(U::Metadata)?;
-    let ratio = comp.duration_ratio().ok_or(U::Composition)?;
+    let file = craft_aep::parse_with_limits(bytes, craft_aep::Limits { max_depth: 48, max_chunks: 100_000 }).map_err(|_| R::ProjectBytes)?;
+    let project = craft_aep::Project::new(&file).ok_or(R::ProjectBytes)?;
+    let (id, comps) = graph::index(&project, source).ok_or(R::Root)?;
+    let comp = comps.get(&id).ok_or(R::Root)?;
+    let h = comp.header().ok_or(R::Root)?;
+    let frame = source.frame.as_ref().ok_or(R::Metadata)?;
+    let duration = source.duration.as_ref().ok_or(R::Metadata)?;
+    let ratio = comp.duration_ratio().ok_or(R::Root)?;
     if u32::from(h.width) != frame.width
         || u32::from(h.height) != frame.height
         || h.time_base.timescale == 0
@@ -126,18 +141,18 @@ pub fn decode(report: &ReadReport) -> Result<Composition, Unsupported> {
         || ratio.den <= 0
         || i128::from(ratio.num) * i128::from(duration.denominator) != i128::from(ratio.den) * i128::from(duration.numerator)
     {
-        return Err(U::Composition);
+        return Err(R::Geometry.into());
     }
-    let root = project.all_items().into_iter().find(|i| i.id() == Some(id) && i.comp().is_some()).ok_or(U::Composition)?;
-    let controls = bindings::read(root.chunk(), source).ok_or(U::Binding)?;
-    let layers = graph::flatten(&project, &comps, id).ok_or(U::Layer)?;
+    let root = project.all_items().into_iter().find(|i| i.id() == Some(id) && i.comp().is_some()).ok_or(R::Root)?;
+    let controls = bindings::read(root.chunk(), source).ok_or(R::Panel)?;
+    let layers = graph::flatten(&project, &comps, id)?;
     if layers.is_empty() {
-        return Err(U::Layer);
+        return Err(R::Empty.into());
     }
     for item in &source.items {
         let Role::Editable { default, .. } = &item.role else { continue };
-        let target = controls.get(&item.id).ok_or(U::Binding)?;
-        let layer = layers.iter().find(|l| l.id == target.layer && l.composition == target.composition).ok_or(U::Binding)?;
+        let target = controls.get(&item.id).ok_or(R::Target)?;
+        let layer = layers.iter().find(|l| l.id == target.layer && l.composition == target.composition).ok_or(R::Target)?;
         if matches!(default, Value::Slider { .. })
             && match target.channel {
                 Channel::Rotation => layer.rotations.is_empty() && layer.literal.rotation.is_none(),
@@ -147,14 +162,14 @@ pub fn decode(report: &ReadReport) -> Result<Composition, Unsupported> {
         {
             continue;
         }
-        let Content::Text { shadow, .. } = &layer.content else { return Err(U::Binding) };
+        let Content::Text { shadow, .. } = &layer.content else { return Err(R::Channel.into()) };
         match (target.channel, default) {
             (Channel::Text, Value::Text(_)) => {}
             (Channel::Color, Value::Rgba(_))
             | (Channel::Only, Value::Checkbox(_))
             | (Channel::Opacity, Value::Slider { min: Some(0.), max: Some(100.), .. })
                 if shadow.is_some() => {}
-            _ => return Err(U::Binding),
+            _ => return Err(R::Channel.into()),
         }
     }
     Ok(Composition { layers, controls, timescale: h.time_base.timescale })

@@ -1,0 +1,104 @@
+use super::Unsupported;
+
+/// First blocking condition encountered during strict native placement.
+/// Contains no source labels, identifiers, file paths or expression text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DecodeError {
+    pub stage: Unsupported,
+    pub reason: Reason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Reason {
+    Author,
+    Diagnostics,
+    Version,
+    Control,
+    Metadata,
+    MissingProject,
+    AmbiguousProject,
+    Payload,
+    Font,
+    ProjectBytes,
+    ProjectLimit,
+    Root,
+    Geometry,
+    Panel,
+    Target,
+    Channel,
+    Graph,
+    LayerHeader,
+    LayerLimit,
+    LayerType,
+    Mask,
+    Matte,
+    Timing,
+    Composite,
+    Transform,
+    Animation,
+    Expression,
+    Shape,
+    Text,
+    Effect,
+    Source,
+    NestedTransform,
+    Empty,
+}
+
+impl Reason {
+    /// Stable, source-independent diagnostic identifier.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Author => "author",
+            Self::Diagnostics => "diagnostics",
+            Self::Version => "version",
+            Self::Control => "control",
+            Self::Metadata => "metadata",
+            Self::MissingProject => "missing_project",
+            Self::AmbiguousProject => "ambiguous_project",
+            Self::Payload => "payload",
+            Self::Font => "font",
+            Self::ProjectBytes => "project_bytes",
+            Self::ProjectLimit => "project_limit",
+            Self::Root => "root",
+            Self::Geometry => "geometry",
+            Self::Panel => "panel",
+            Self::Target => "target",
+            Self::Channel => "channel",
+            Self::Graph => "graph",
+            Self::LayerHeader => "layer_header",
+            Self::LayerLimit => "layer_limit",
+            Self::LayerType => "layer_type",
+            Self::Mask => "mask",
+            Self::Matte => "matte",
+            Self::Timing => "timing",
+            Self::Composite => "composite",
+            Self::Transform => "transform",
+            Self::Animation => "animation",
+            Self::Expression => "expression",
+            Self::Shape => "shape",
+            Self::Text => "text",
+            Self::Effect => "effect",
+            Self::Source => "source",
+            Self::NestedTransform => "nested_transform",
+            Self::Empty => "empty",
+        }
+    }
+}
+
+impl From<Reason> for DecodeError {
+    fn from(reason: Reason) -> Self {
+        use Reason::*;
+        let stage = match reason {
+            Author | Diagnostics | Version | Control | Metadata | MissingProject | AmbiguousProject | Payload | Font => Unsupported::Metadata,
+            ProjectBytes | ProjectLimit => Unsupported::Project,
+            Root | Geometry => Unsupported::Composition,
+            Panel | Target | Channel => Unsupported::Binding,
+            Graph | LayerHeader | LayerLimit | LayerType | Mask | Matte | Timing | Composite | Transform | Animation | Expression | Shape | Text
+            | Effect | Source | NestedTransform | Empty => Unsupported::Layer,
+        };
+        Self { stage, reason }
+    }
+}

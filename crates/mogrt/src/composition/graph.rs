@@ -1,8 +1,8 @@
 //! Resolve a unique root and flatten same-clock, full-length precompositions.
 //! A property is identified by both its composition and its layer.
-use super::{Layer, layers};
+use super::{Layer, Reason as R, layers};
 use crate::{Project, Template};
-use craft_aep::{BlendMode, Comp, LayerType, ValueSource};
+use craft_aep::{Comp, LayerType, ValueSource};
 use std::collections::{HashMap, HashSet};
 
 type Index<'f, 'a> = HashMap<u32, Comp<'f, 'a>>;
@@ -29,26 +29,26 @@ pub(super) fn index<'f, 'a>(p: &craft_aep::Project<'f, 'a>, source: &Template) -
     Some((root, comps))
 }
 
-pub(super) fn flatten(p: &craft_aep::Project<'_, '_>, comps: &Index<'_, '_>, root: u32) -> Option<Vec<Layer>> {
+pub(super) fn flatten(p: &craft_aep::Project<'_, '_>, comps: &Index<'_, '_>, root: u32) -> Result<Vec<Layer>, R> {
     let mut seen = HashSet::new();
     visit(p, comps, root, &mut seen, 0)
 }
 
-fn visit(p: &craft_aep::Project<'_, '_>, comps: &Index<'_, '_>, id: u32, seen: &mut HashSet<u32>, depth: usize) -> Option<Vec<Layer>> {
+fn visit(p: &craft_aep::Project<'_, '_>, comps: &Index<'_, '_>, id: u32, seen: &mut HashSet<u32>, depth: usize) -> Result<Vec<Layer>, R> {
     // Reject repeated instances too: one author binding must not silently
     // edit just one copy of a shared composition.
     if depth > 8 || !seen.insert(id) {
-        return None;
+        return Err(R::Graph);
     }
-    let comp = comps.get(&id)?;
-    let h = comp.header()?;
-    let duration = comp.duration_ratio()?;
+    let comp = comps.get(&id).ok_or(R::Graph)?;
+    let h = comp.header().ok_or(R::Graph)?;
+    let duration = comp.duration_ratio().ok_or(R::Graph)?;
     let mut out = vec![];
     let mut ids = HashSet::new();
     for layer in comp.layers() {
-        let info = layer.header()?;
+        let info = layer.header().ok_or(R::LayerHeader)?;
         if !ids.insert(info.id) || ids.len() > 128 {
-            return None;
+            return Err(R::LayerLimit);
         }
         if !info.is_enabled() || info.is_guide() {
             continue;
@@ -58,29 +58,23 @@ fn visit(p: &craft_aep::Project<'_, '_>, comps: &Index<'_, '_>, id: u32, seen: &
             value.composition = id;
             out.push(value);
         } else {
-            let child = info.source_id?;
-            let nested = comps.get(&child)?;
-            let nh = nested.header()?;
+            layers::check(layer, duration)?;
+            let child = info.source_id.ok_or(R::Source)?;
+            let nested = comps.get(&child).ok_or(R::Source)?;
+            let nh = nested.header().ok_or(R::Graph)?;
             if nh.time_base.timescale != h.time_base.timescale
-                || nested.duration_ratio()?.reduced() != duration.reduced()
+                || nested.duration_ratio().ok_or(R::Timing)?.reduced() != duration.reduced()
                 || nh.pixel_aspect.num != nh.pixel_aspect.den
-                || info.start.num != 0
-                || info.in_relative.num != 0
-                || info.out_relative.reduced() != duration.reduced()
-                || info.stretch_den == 0
-                || u32::try_from(info.stretch).ok()? != info.stretch_den
-                || info.parent_id.is_some()
-                || info.is_three_d()
-                || info.is_adjustment()
-                || info.is_null_object()
-                || info.blend_mode != BlendMode::Normal
-                || !layer.effects().is_empty()
-                || layer.track_matte().is_some()
-                || !layer.mask_atoms().is_empty()
             {
-                return None;
+                return Err(R::Timing);
             }
-            let t = layer.transform(h.width.into(), h.height.into())?;
+            if info.is_null_object() {
+                return Err(R::Composite);
+            }
+            if !layer.effects().is_empty() {
+                return Err(R::Effect);
+            }
+            let t = layer.transform(h.width.into(), h.height.into()).ok_or(R::NestedTransform)?;
             if [t.position.source, t.opacity_percent.source, t.rotation_degrees.source, t.anchor_fraction.source]
                 .iter()
                 .any(|v| !matches!(v, ValueSource::Stored | ValueSource::Default))
@@ -89,23 +83,23 @@ fn visit(p: &craft_aep::Project<'_, '_>, comps: &Index<'_, '_>, id: u32, seen: &
                 || t.scale_percent.value[0] != t.scale_percent.value[1]
                 || t.opacity_percent.value != 100.
             {
-                return None;
+                return Err(R::NestedTransform);
             }
-            let keys = layers::scale_keys(layer, t.scale_percent.source)?;
-            if super::literal::inspect(layer, false)?.animated != usize::from(!keys.is_empty()) {
-                return None;
+            let keys = layers::scale_keys(layer, t.scale_percent.source).ok_or(R::Animation)?;
+            if super::literal::inspect(layer, false).ok_or(R::Expression)?.animated != usize::from(!keys.is_empty()) {
+                return Err(R::Animation);
             }
             let a = t.anchor_px(nh.width.into(), nh.height.into());
             for mut l in visit(p, comps, child, seen, depth + 1)? {
-                project(&mut l, a, t.position.value, t.scale_percent.value[0], &keys)?;
+                project(&mut l, a, t.position.value, t.scale_percent.value[0], &keys).ok_or(R::NestedTransform)?;
                 out.push(l);
             }
         }
         if out.len() > 64 {
-            return None;
+            return Err(R::LayerLimit);
         }
     }
-    Some(out)
+    Ok(out)
 }
 
 /// A static child point follows the parent's scale around its source-space
@@ -124,8 +118,10 @@ fn project(l: &mut Layer, anchor: [f64; 3], origin: [f64; 3], percent: f64, keys
         let result = v * (scale / 100.);
         (0.0..=1000.).contains(&result).then_some(result)
     };
-    if keys.is_empty() {
-        if !(0.1..=1000.).contains(&percent) {
+    // Repeated identical keys describe an exact constant on every interval.
+    // Preserve a moving child when the parent was keyed without changing scale.
+    if keys.iter().all(|&(_, v)| v == percent) {
+        if keys.is_empty() && !(0.1..=1000.).contains(&percent) {
             return None;
         }
         for (_, pt) in &mut l.positions {
@@ -137,9 +133,11 @@ fn project(l: &mut Layer, anchor: [f64; 3], origin: [f64; 3], percent: f64, keys
     } else {
         // Multiplying two varying curves can yield a quadratic. Never
         // approximate it with a line between the endpoints.
-        if !l.keys.is_empty() || !l.positions.is_empty() {
+        if l.keys.iter().any(|&(_, v)| v != l.scale) || l.positions.iter().any(|&(_, p)| p != l.position) {
             return None;
         }
+        l.keys.clear();
+        l.positions.clear();
         for &(time, v) in keys {
             l.positions.push((time, point(l.position, v)?));
             l.keys.push((time, size(l.scale, v)?));
@@ -185,6 +183,20 @@ mod tests {
         assert_eq!(l.positions, [(0, [140., -40.]), (40, [280., -80.]), (60, [0., 0.])]);
         assert_eq!(l.keys, [(0, 80.), (40, 160.), (60, 0.)]);
         assert_eq!((l.composition, l.id), (2, 17));
+    }
+
+    #[test]
+    fn constant_linear_keys_at_either_level_preserve_the_other_curve() {
+        let mut l = child();
+        l.keys = vec![(0, 80.), (512, 80.)];
+        l.positions = vec![(0, l.position), (512, l.position)];
+        let anchor = [960., 540., 0.];
+        assert!(project(&mut l, anchor, anchor, 100., &[(0, 100.), (152576, 50.)]).is_some());
+        assert_eq!(l.keys, [(0, 80.), (152576, 40.)]);
+        assert_eq!(l.positions, [(0, [1100., 500.]), (152576, [1030., 520.])]);
+        assert!(project(&mut l, anchor, anchor, 50., &[(0, 50.), (512, 50.)]).is_some());
+        assert_eq!(l.keys, [(0, 40.), (152576, 20.)]);
+        assert_eq!(l.positions, [(0, [1030., 520.]), (152576, [995., 530.])]);
     }
 
     #[test]

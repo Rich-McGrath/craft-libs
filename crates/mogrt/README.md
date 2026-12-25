@@ -83,7 +83,13 @@ exports. The contributing observer reported no redistribution licence.
 ## Embedded composition subset
 
 Call `composition::decode(&report)` separately for supported After Effects
-templates. T1 and T3 match the control ID in CIF3/CCtl to a single CPrp
+templates. Use `composition::decode_detailed(&report)` for the first
+blocking condition. Its error preserves the same `stage` and provides
+`reason.code()`, a stable identifier without any source data. For example,
+`mask`, `shape`, `expression` and `nested_transform` distinguish placement
+limitations from `version`, `panel` and `target` failures.
+
+T1 and T3 match the control ID in CIF3/CCtl to a single CPrp
 record. CCId and CLId identify the composition and layer. The UTF-8 JSON
 path supplies match names and indices. T1 establishes the Drop Shadow
 colour, opacity and shadow-only paths. The effect stores half opacity as
@@ -99,8 +105,9 @@ and 64 visible layers. Each supported transform accepts up to 512 linear keys.
 Same-clock full-length precompositions support static translation and uniform
 scale. A linear scale curve on a precomposition also moves each child about
 the parent's anchor. The reader emits position and scale keys at the parent
-key times. A varying parent scale combined with child position or scale
-keys falls outside this subset because their products need not be linear.
+key times. A varying parent scale combined with varying child position or
+scale falls outside this subset because their products need not be linear.
+Identical values throughout a linear key sequence count as a constant.
 Reject repeated references, cycles and ambiguous roots. Scope the panel to the
 root item and prefer CIF3, then CIF2, then CIFO, with no retry after a malformed
 panel. A legacy version flag allows compatible 1.x and 2.0–2.2 layouts through

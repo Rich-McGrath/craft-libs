@@ -53,5 +53,27 @@ fn only_the_enabled_decimal_overrides_its_stored_channel() {
         let Some(craft_mogrt::Project::Aep { bytes, .. }) = &mut report.template.project else { unreachable!() };
         std::sync::Arc::make_mut(bytes)[*offset..*offset + 4].copy_from_slice(replacement);
         assert!(matches!(decode(&report), Err(craft_mogrt::composition::Unsupported::Layer)));
+        let failure = craft_mogrt::composition::decode_detailed(&report).unwrap_err();
+        assert_eq!(failure.stage, craft_mogrt::composition::Unsupported::Layer);
+        assert_eq!(failure.reason.code(), "expression");
     }
+}
+
+#[test]
+fn detailed_failure_distinguishes_geometry_controls_and_source_bytes() {
+    use craft_mogrt::composition::{Reason, decode_detailed};
+    let Some(mut report) = original("Export4/Native27.mogrt") else { return };
+    let check = |r: &ReadReport, reason| {
+        let e = decode_detailed(r).unwrap_err();
+        assert_eq!(e.stage, decode(r).unwrap_err());
+        assert_eq!(e.reason, reason);
+    };
+    report.template.items[0].id.push('x');
+    check(&report, Reason::Panel);
+    report.template.frame.as_mut().unwrap().width += 1;
+    check(&report, Reason::Geometry);
+    report.template.project = None;
+    check(&report, Reason::ProjectBytes);
+    report.omitted = 1;
+    check(&report, Reason::Diagnostics);
 }
