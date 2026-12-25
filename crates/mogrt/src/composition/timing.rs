@@ -87,12 +87,25 @@ impl Window {
 
     // Expressions run on the composition clock. An authored remap has
     // already absorbed layer start. Never shift either clock a second time.
-    pub fn remap_expression(&mut self, expr: Remap, clock: u32, available: Rational) -> Result<(), R> {
+    pub fn remap_expression(&mut self, expr: Remap, clock: u32, available: Rational, frame: u32) -> Result<(), R> {
         let (start, end) = match &self.warp {
             Some(w) => (w.0.first().ok_or(R::TimingRemap)?.0, w.0.last().ok_or(R::TimingRemap)?.0),
             None => self.visible.unwrap_or((0, ticks(self.source, clock)?)),
         };
         let freq = f64::from(clock);
+        // Numeric formula tracks are compressed frame samples. Other
+        // remaps must preserve every authored knot and fractional crossing.
+        let sampled = match &expr {
+            Remap::Ramp(keys)
+                if frame > 0
+                    && keys.first().is_some_and(|k| k.0 == 0)
+                    && keys.last().is_some_and(|k| k.0 >= end)
+                    && keys.iter().take(keys.len() - 1).all(|k| u32::try_from(k.0).is_ok_and(|t| t % frame == 0)) =>
+            {
+                Some(frame)
+            }
+            _ => None,
+        };
         let pts = match expr {
             Remap::Absolute { seconds, rate } => [start, end].map(|t| (t, seconds * freq + rate * f64::from(t))).to_vec(),
             Remap::Loop { before, pingpong } => loop_points(&self.authored, start, end, before, pingpong)?,
@@ -118,7 +131,7 @@ impl Window {
             return Err(R::TimingSource);
         }
         self.source = requested;
-        self.warp = Some(warp);
+        self.warp = Some(Warp(warp.0, sampled));
         // remap counts the original keyed property, independent of a formula.
         Ok(())
     }
@@ -245,7 +258,7 @@ pub(in crate::composition) fn shift(
 // Piecewise mapping from presentation ticks to source ticks. Rebuild
 // curves at each change in either clock, including reversals and freezes.
 #[derive(Clone, Debug)]
-struct Warp(Vec<(i32, f64)>);
+struct Warp(Vec<(i32, f64)>, Option<u32>);
 
 fn sample<T: Clone>(keys: &[(i32, T)], at: f64, interp: impl Fn(&T, &T, f64) -> T) -> Result<T, R> {
     let i = keys.partition_point(|v| f64::from(v.0) < at);
@@ -322,7 +335,7 @@ impl Warp {
         if keys.len() > 512 {
             return Err(R::TimingRemap);
         }
-        Ok(Self(keys))
+        Ok(Self(keys, None))
     }
     fn source(&self, t: i32) -> Result<f64, R> {
         sample(&self.0, f64::from(t), |a, b, f| blend(*a, *b, f))
@@ -352,14 +365,34 @@ impl Warp {
         }
         Ok(ticks)
     }
+    fn frame_grid(&self, limit: usize) -> Result<Vec<i32>, R> {
+        let step = i64::from(self.1.filter(|s| *s > 0).ok_or(R::TimingRemap)?);
+        let start = self.0.first().ok_or(R::TimingRemap)?.0;
+        let end = self.0.last().ok_or(R::TimingRemap)?.0;
+        if start < 0 || end <= start || limit < 2 {
+            return Err(R::TimingRemap);
+        }
+        let mut times = vec![start];
+        let mut t = (i64::from(start) / step + 1) * step;
+        while t < i64::from(end) {
+            if times.len() >= limit - 1 {
+                return Err(R::TimingRemap);
+            }
+            times.push(t as i32);
+            t += step;
+        }
+        times.push(end);
+        Ok(times)
+    }
     fn retime<T: Clone>(&self, keys: &mut Vec<(i32, T)>, lerp: impl Fn(&T, &T, f64) -> T, limit: usize) -> Result<(), R> {
         if keys.len() < 2 {
             return Ok(());
         }
-        let times = self.breaks(&keys.iter().map(|v| v.0).collect::<Vec<_>>())?;
-        if times.len() > limit {
-            return Err(R::TimingRemap);
-        }
+        let times = match self.breaks(&keys.iter().map(|v| v.0).collect::<Vec<_>>()) {
+            Ok(times) if times.len() <= limit => times,
+            Ok(_) | Err(R::TimingRemap) => self.frame_grid(limit)?,
+            Err(e) => return Err(e),
+        };
         let mut out = Vec::new();
         for t in times {
             out.push((t, sample(keys, self.source(t)?, &lerp)?));
@@ -412,6 +445,40 @@ impl Warp {
 mod warp_tests {
     use super::*;
     #[test]
+    fn dense_numeric_warp_samples_every_frame_without_exceeding_the_budget() -> Result<(), R> {
+        let mut window = Window {
+            warp: None,
+            visible: Some((7, 44999)),
+            delay: 0,
+            source: Rational { num: 450, den: 1 },
+            scale: (1, 1),
+            remap: false,
+            authored: vec![],
+        };
+        let track = (0..=450).map(|i| (i * 100, f64::from(i) * 0.998)).collect();
+        window.remap_expression(Remap::Ramp(track), 100, Rational { num: 450, den: 1 }, 100)?;
+        let warp = window.warp.ok_or(R::TimingRemap)?;
+        let base = (0..=450).map(|i| (i * 100, f64::from(i % 2))).collect::<Vec<_>>();
+        let mut keys = base.clone();
+        warp.retime(&mut keys, |x, y, f| blend(*x, *y, f), 512)?;
+        assert_eq!(keys.len(), 451);
+        assert_eq!(keys.first().map(|k| k.0), Some(7));
+        assert_eq!(keys.last().map(|k| k.0), Some(44999));
+        for (i, &(t, v)) in keys[1..450].iter().enumerate() {
+            assert_eq!(t, ((i + 1) * 100) as i32);
+            let source = warp.source(t)? / 100.;
+            let expected = 1. - (source % 2. - 1.).abs();
+            assert!((v - expected).abs() < 1e-8);
+        }
+        let mut untouched = base.clone();
+        assert_eq!(warp.retime(&mut untouched, |x, y, f| blend(*x, *y, f), 256), Err(R::TimingRemap));
+        assert_eq!(untouched, base);
+        let strict = Warp(warp.0, None);
+        assert_eq!(strict.retime(&mut untouched, |x, y, f| blend(*x, *y, f), 512), Err(R::TimingRemap));
+        assert_eq!(untouched, base);
+        Ok(())
+    }
+    #[test]
     fn loops_preserve_knots_and_first_boundary_without_interpolating_seams() -> Result<(), R> {
         let keys = [(100, 0.), (150, 80.), (200, 100.)];
         for (expr, samples) in [
@@ -429,7 +496,7 @@ mod warp_tests {
                 warp: Some(Warp::new(keys.to_vec(), 0, 350)?),
                 authored: keys.to_vec(),
             };
-            window.remap_expression(Remap::parse(expr, 100, None).ok_or(R::TimingRemap)?, 100, Rational { num: 1, den: 1 })?;
+            window.remap_expression(Remap::parse(expr, 100, None).ok_or(R::TimingRemap)?, 100, Rational { num: 1, den: 1 }, 4)?;
             let w = window.warp.ok_or(R::TimingRemap)?;
             for (at, expected) in samples {
                 assert_eq!(w.source(at)?, expected);
@@ -467,7 +534,7 @@ mod warp_tests {
             ("value + 0.5", [150., 150., 150.]),
         ] {
             let mut w = base.clone();
-            w.remap_expression(Remap::parse(expr, 100, Some(1.)).ok_or(R::TimingRemap)?, 100, span)?;
+            w.remap_expression(Remap::parse(expr, 100, Some(1.)).ok_or(R::TimingRemap)?, 100, span, 4)?;
             let warp = w.warp.as_ref().ok_or(R::TimingRemap)?;
             assert_eq!([warp.source(50)?, warp.source(150)?, warp.source(250)?], want);
             assert!(!w.remap);
@@ -481,16 +548,16 @@ mod warp_tests {
         full.delay = 0;
         full.remap = true;
         full.warp = Some(Warp::new(vec![(0, 0.), (400, 200.)], 0, 400)?);
-        full.remap_expression(Remap::parse("time", 100, None).ok_or(R::TimingRemap)?, 100, span)?;
+        full.remap_expression(Remap::parse("time", 100, None).ok_or(R::TimingRemap)?, 100, span, 4)?;
         assert_eq!(full.warp.ok_or(R::TimingRemap)?.0, [(0, 0.), (400, 400.)]);
         let mut w = base;
         w.remap = true;
         w.warp = Some(Warp::new(vec![(50, 0.), (100, 140.), (250, 0.)], 50, 250)?);
-        w.remap_expression(Remap::parse("value + 0.5", 100, None).ok_or(R::TimingRemap)?, 100, span)?;
+        w.remap_expression(Remap::parse("value + 0.5", 100, None).ok_or(R::TimingRemap)?, 100, span, 4)?;
         let expected = vec![(50, 50.), (100, 190.), (250, 50.)];
         assert_eq!(w.warp.as_ref().ok_or(R::TimingRemap)?.0, expected);
         for invalid in ["time * 3", "value - 1", "-time"] {
-            assert!(w.remap_expression(Remap::parse(invalid, 100, None).ok_or(R::TimingRemap)?, 100, span).is_err());
+            assert!(w.remap_expression(Remap::parse(invalid, 100, None).ok_or(R::TimingRemap)?, 100, span, 4).is_err());
             assert_eq!(w.warp.as_ref().ok_or(R::TimingRemap)?.0, expected);
         }
         for invalid in ["time*time", "value/0", "time; run()", "foo(time)", "linear(time,0,1,value,2)", "value--1", "linear(time,0,1,0,2);eval()"] {
