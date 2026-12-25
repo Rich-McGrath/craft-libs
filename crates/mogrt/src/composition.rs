@@ -5,7 +5,7 @@ mod dependent;
 mod error;
 mod text_tracks;
 pub use error::{DecodeError, Reason};
-pub use text_tracks::{panel_summary, text_projection_summary, text_styles, text_tracks, verified_text_targets};
+pub use text_tracks::{panel_summary, text_projection_details, text_projection_summary, text_styles, text_tracks, verified_text_targets};
 mod formula;
 mod graph;
 mod layers;
@@ -70,6 +70,17 @@ pub struct Layer {
     pub keys: Vec<(i32, f64)>,
     pub content: Content,
 }
+impl Layer {
+    /// Partial projection retained authored motion instead of executing a parent expression.
+    pub fn omitted_parent_expression(&self) -> bool {
+        self.literal.skipped_parent_expression
+    }
+    /// Source units, inclusive start and exclusive end.
+    pub fn visible_time_range(&self) -> Option<(i32, i32)> {
+        self.literal.visible_time_range
+    }
+}
+
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Content {

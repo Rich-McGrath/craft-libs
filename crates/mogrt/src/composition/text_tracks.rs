@@ -127,18 +127,25 @@ fn verified(project: &craft_aep::Project<'_, '_>, mut links: HashMap<String, Tar
 /// Recover root text and fully projected children with supported transforms.
 /// The resulting subset is never an assertion of full visual compatibility.
 pub fn text_tracks(report: &ReadReport) -> Option<Composition> {
-    recover(report, &mut HashMap::new())
+    recover(report, &mut HashMap::new(), &mut HashMap::new())
 }
 
 /// Per published, verified text target, report projection or its first blocker.
 /// Values are stable codes with no source values or expression strings.
 pub fn text_projection_summary(report: &ReadReport) -> HashMap<String, &'static str> {
-    let mut reasons = verified_text_targets(report).into_keys().map(|id| (id, "unmatched_default")).collect();
-    recover(report, &mut reasons);
-    reasons
+    text_projection_details(report).0
 }
 
-fn recover(report: &ReadReport, reasons: &mut HashMap<String, &'static str>) -> Option<Composition> {
+/// Return projection and capitalization separately. A controller can drive
+/// several visible layers even when its original case switch is unresolved.
+pub fn text_projection_details(report: &ReadReport) -> (HashMap<String, &'static str>, HashMap<String, &'static str>) {
+    let mut reasons = verified_text_targets(report).into_keys().map(|id| (id, "unmatched_default")).collect();
+    let mut cases = HashMap::new();
+    recover(report, &mut reasons, &mut cases);
+    (reasons, cases)
+}
+
+fn recover(report: &ReadReport, reasons: &mut HashMap<String, &'static str>, cases: &mut HashMap<String, &'static str>) -> Option<Composition> {
     let (bytes, fields) = inputs(report)?;
     let file = craft_aep::parse_with_limits(bytes, LIMITS).ok()?;
     let project = craft_aep::Project::new(&file)?;
@@ -166,45 +173,69 @@ fn recover(report: &ReadReport, reasons: &mut HashMap<String, &'static str>) -> 
             if target.channel != Channel::Text || !fields.values().any(|v| *v == id) {
                 continue;
             }
-            let one = || {
-                let (dest, paths) = match graph::routes(&comps, root, target) {
-                    Ok(paths) => (*target, paths),
+            let mut case = None;
+            let mut one = || {
+                let destinations = match graph::routes(&comps, root, target) {
+                    Ok(paths) => vec![(*target, paths)],
                     Err("hidden_source") => {
-                        let dest = super::dependent::resolve(&comps, root, *target)?;
-                        if bindings.values().any(|v| *v == dest) {
-                            return Err("dependent_conflict");
+                        let mut all = Vec::new();
+                        for dest in super::dependent::resolve(&comps, root, *target, &mut case)? {
+                            if bindings.values().any(|v| *v == dest) {
+                                return Err("dependent_conflict");
+                            }
+                            all.push((dest, graph::routes(&comps, root, &dest)?));
                         }
-                        (dest, graph::routes(&comps, root, &dest)?)
+                        all
                     }
                     Err(reason) => return Err(reason),
                 };
-                let dependent = dest != *target;
+                let shared = destinations.len() > 1;
+                let identity = if shared { *target } else { destinations.first().ok_or("unreachable_source")?.0 };
                 let mut instances = Vec::new();
-                for (path, order) in paths {
-                    let mut selected =
-                        graph::flatten(&project, &comps, root, graph::Scope { duration, path: Some(&path), dependent }).map_err(|e| e.code())?;
-                    let mut l = selected.pop().ok_or("unreachable_source")?;
-                    let Content::Text { value, .. } = &mut l.content else { return Err("target") };
-                    if !selected.is_empty() || (l.composition, l.id) != (dest.composition, dest.layer) {
-                        return Err("target");
+                for (dest, paths) in destinations {
+                    if instances.len() + paths.len() > 16 {
+                        return Err("dependent_limit");
                     }
-                    if dependent {
-                        *value = fields.iter().find(|(_, v)| **v == id).map(|(s, _)| s.to_string()).ok_or("unmatched_default")?;
+                    let dependent = dest != *target;
+                    for (path, order) in paths {
+                        let mut selected =
+                            graph::flatten(&project, &comps, root, graph::Scope { duration, path: Some(&path), dependent }).map_err(|e| e.code())?;
+                        let mut l = selected.pop().ok_or("unreachable_source")?;
+                        let Content::Text { value, .. } = &mut l.content else { return Err("target") };
+                        if !selected.is_empty() || (l.composition, l.id) != (dest.composition, dest.layer) {
+                            return Err("target");
+                        }
+                        if dependent {
+                            *value = fields.iter().find(|(_, v)| **v == id).map(|(s, _)| s.to_string()).ok_or("unmatched_default")?;
+                        }
+                        // Multiple dependents share a published identity. Preserve
+                        // every path's independently sampled transform and style.
+                        if shared {
+                            l.composition = identity.composition;
+                            l.id = identity.layer;
+                        }
+                        instances.push((order, l));
                     }
-                    instances.push((order, l));
                 }
-                Ok((dest, instances))
+                Ok((identity, instances, shared))
             };
             let reason = match one() {
-                Ok((_, instances)) if projected.len() + instances.len() > 64 => return None,
-                Ok((dest, instances)) => {
+                Ok((_, instances, _)) if projected.len() + instances.len() > 64 => return None,
+                Ok((dest, instances, shared)) => {
+                    let omitted = instances.iter().any(|(_, l)| l.omitted_parent_expression());
                     let multiple = instances.len() > 1;
                     for (_, l) in &instances {
-                        add_controls(&mut controls, bindings, l);
+                        if !shared {
+                            add_controls(&mut controls, bindings, l);
+                        }
                     }
                     controls.insert(id.clone(), dest);
                     projected.extend(instances);
-                    if dest != *target {
+                    if omitted {
+                        "projected_without_parent_expression"
+                    } else if shared {
+                        "projected_dependents"
+                    } else if dest != *target {
                         "projected_dependent"
                     } else if multiple {
                         "projected_instances"
@@ -214,6 +245,9 @@ fn recover(report: &ReadReport, reasons: &mut HashMap<String, &'static str>) -> 
                 }
                 Err(code) => code,
             };
+            if let Some(code) = case {
+                cases.insert(id.clone(), code);
+            }
             if let Some(slot) = reasons.get_mut(id) {
                 *slot = reason;
             }

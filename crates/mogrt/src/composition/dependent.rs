@@ -66,7 +66,7 @@ fn expression<'a>(layer: Layer<'a, '_>) -> Option<&'a [u8]> {
     fields.next().is_none().then_some(raw)
 }
 
-pub(super) fn resolve(comps: &graph::Index<'_, '_>, root: u32, source: Target) -> Result<Target, &'static str> {
+pub(super) fn resolve(comps: &graph::Index<'_, '_>, root: u32, source: Target, case: &mut Option<&'static str>) -> Result<Vec<Target>, &'static str> {
     let src = comps.get(&source.composition).ok_or("target")?;
     let mut rows = src.layers().enumerate().filter(|(_, l)| l.header().is_some_and(|h| h.id == source.layer));
     let (idx, controller) = rows.next().ok_or("target")?;
@@ -86,21 +86,21 @@ pub(super) fn resolve(comps: &graph::Index<'_, '_>, root: u32, source: Target) -
         if !flags.disabled() {
             let text = expression(controller).and_then(super::formula::body).ok_or("controller_expression")?;
             if !matches!(text, "value" | "value.toString()") {
-                return Err(if matches!(text, "value.toUpperCase()" | "value.toString().toUpperCase()") {
+                *case = Some(if matches!(text, "value.toUpperCase()" | "value.toString().toUpperCase()") {
                     "controller_uppercase"
                 } else if text.contains(".toUpperCase(") {
                     "controller_uppercase_expression"
                 } else if text.contains(".toLowerCase(") {
                     "controller_lowercase_expression"
                 } else {
-                    "controller_expression"
+                    return Err("controller_expression");
                 });
             }
         }
     }
     let comp_name = src.name().filter(|name| comps.values().filter(|c| c.name().as_ref() == Some(name)).count() == 1);
     let name = controller.name().filter(|name| src.layers().filter(|l| l.name().as_ref() == Some(name)).count() == 1);
-    let mut found = None;
+    let mut found = Vec::new();
     let mut count = 0;
     for (&cid, c) in comps {
         for l in c.layers() {
@@ -130,12 +130,13 @@ pub(super) fn resolve(comps: &graph::Index<'_, '_>, root: u32, source: Target) -
                 Err(reason) => return Err(reason),
                 Ok(_) => {}
             }
-            if found.replace(visible).is_some() {
-                return Err("repeated_dependents");
+            if found.len() >= 16 || found.contains(&visible) {
+                return Err("dependent_limit");
             }
+            found.push(visible);
         }
     }
-    found.ok_or("hidden_without_link")
+    if found.is_empty() { Err("hidden_without_link") } else { Ok(found) }
 }
 
 #[cfg(test)]

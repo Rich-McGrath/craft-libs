@@ -276,9 +276,13 @@ fn partial_instances_and_controller_links_follow_only_proven_layer_ids() {
     }
     let Some(original) = original("Export4/Native27.mogrt") else { return };
     let controller = verified_text_targets(&original);
-    for (text, count, expected) in
-        [(true, 1, "projected_dependent"), (true, 2, "repeated_dependents"), (false, 1, "projected_instances"), (false, 16, "repeated_source")]
-    {
+    for (text, count, expected) in [
+        (true, 1, "projected_dependent"),
+        (true, 2, "projected_dependents"),
+        (true, 17, "dependent_limit"),
+        (false, 1, "projected_instances"),
+        (false, 16, "repeated_source"),
+    ] {
         let mut report = original.clone();
         let Some(craft_mogrt::Project::Aep { bytes, .. }) = &mut report.template.project else { panic!() };
         let mut f = craft_aep::parse(bytes).unwrap().into_owned();
@@ -287,7 +291,12 @@ fn partial_instances_and_controller_links_follow_only_proven_layer_ids() {
         assert!(decode(&report).is_err());
         assert_eq!(verified_text_targets(&report), controller);
         assert_eq!(text_projection_summary(&report).values().next(), Some(&expected));
-        if count == 1 {
+        if text && count == 2 {
+            let c = text_tracks(&report).unwrap();
+            assert_eq!(c.layers.len(), 2);
+            let id = controller.values().next().unwrap().layer;
+            assert!(c.layers.iter().all(|l| l.id == id && l.keys.len() == 2));
+        } else if count == 1 {
             let c = text_tracks(&report).unwrap();
             assert_eq!(c.layers.len(), if text { 1 } else { 2 });
             for l in c.layers {

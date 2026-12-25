@@ -8,6 +8,8 @@ pub struct Mask {
     pub mode: &'static str,
     pub inverted: bool,
     pub opacity: f64,
+    pub feather: f64,
+    pub expansion: f64,
     /// Layer-time units, vertices with relative incoming and outgoing tangents.
     pub keys: Vec<(i32, Vec<[f64; 6]>)>,
 }
@@ -51,8 +53,9 @@ pub(super) fn read(layer: Layer<'_, '_>, comp: &CompHeader) -> Result<(Vec<Mask>
         };
         let opacity = m.opacity_percent.value / 100.;
         if !(0.0..=1.).contains(&opacity)
-            || m.feather.value != [0.; 2]
-            || m.expansion.value != 0.
+            || m.feather.value[0] != m.feather.value[1]
+            || !(0.0..=4096.).contains(&m.feather.value[0])
+            || !(-4096.0..=4096.).contains(&m.expansion.value)
             || [m.feather.source, m.expansion.source, m.opacity_percent.source]
                 .iter()
                 .any(|s| !matches!(s, ValueSource::Stored | ValueSource::Default))
@@ -95,7 +98,14 @@ pub(super) fn read(layer: Layer<'_, '_>, comp: &CompHeader) -> Result<(Vec<Mask>
             }
             keys.push((t, vertices(&s, (comp.width.into(), comp.height.into())).ok_or(Reason::Mask)?));
         }
-        masks.push(Mask { mode, opacity, inverted: m.inverted.ok_or(Reason::Mask)?, keys });
+        masks.push(Mask {
+            mode,
+            opacity,
+            feather: m.feather.value[0],
+            expansion: m.expansion.value,
+            inverted: m.inverted.ok_or(Reason::Mask)?,
+            keys,
+        });
     }
     Ok((masks, curves))
 }
