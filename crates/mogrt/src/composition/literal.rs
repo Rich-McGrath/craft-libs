@@ -73,8 +73,86 @@ pub(super) fn affine(raw: &[u8]) -> Option<(f64, f64)> {
 }
 
 // Only source-independent categories cross the diagnostic boundary.
-const CHANNELS: [&str; 9] = ["scale", "rotation", "opacity", "anchor", "position", "timing", "effect", "orientation", "unknown"];
-const EFFECT: u16 = 1 << 6;
+const CHANNELS: [&str; 24] = [
+    "scale",
+    "rotation",
+    "opacity",
+    "anchor",
+    "position",
+    "timing",
+    "effect",
+    "orientation",
+    "unknown",
+    "expr_controller",
+    "expr_layer",
+    "expr_key",
+    "expr_ease",
+    "expr_loop",
+    "expr_sample",
+    "expr_noise",
+    "expr_conditional",
+    "expr_math",
+    "expr_text",
+    "expr_clock",
+    "expr_space",
+    "expr_path",
+    "expr_blocks",
+    "expr_other",
+];
+const EFFECT: u32 = 1 << 6;
+
+// Lexical hints only. Never retain tokens or report source strings, even on
+// malformed input. Ignore quoted names and comments.
+fn families(src: &str) -> u32 {
+    let mut s = src.as_bytes();
+    let mut result = 0;
+    while let Some((&c, rest)) = s.split_first() {
+        if c == b'/' && rest.starts_with(b"/") {
+            s = rest.splitn(2, |v| matches!(v, b'\n' | b'\r')).nth(1).unwrap_or_default();
+        } else if c == b'/' && rest.starts_with(b"*") {
+            s = rest.windows(2).position(|p| p == b"*/").map_or(&[][..], |n| &rest[n + 2..]);
+        } else if matches!(c, b'\'' | b'"' | b'`') {
+            s = rest;
+            while let Some((&v, next)) = s.split_first() {
+                s = next;
+                if v == c {
+                    break;
+                }
+                if v == b'\\' {
+                    s = s.get(1..).unwrap_or_default();
+                }
+            }
+        } else if c.is_ascii_alphabetic() || c == b'_' {
+            let n = s.iter().take_while(|v| v.is_ascii_alphanumeric() || **v == b'_').count();
+            let (word, tail) = s.split_at(n);
+            s = tail;
+            let index = match word {
+                b"effect" | b"effects" => 9,
+                b"comp" | b"layer" | b"parent" => 10,
+                b"key" | b"nearestKey" | b"numKeys" => 11,
+                b"linear" | b"ease" | b"easeIn" | b"easeOut" | b"clamp" => 12,
+                b"loopIn" | b"loopOut" | b"loopInDuration" | b"loopOutDuration" => 13,
+                b"valueAtTime" | b"velocityAtTime" | b"speedAtTime" => 14,
+                b"wiggle" | b"seedRandom" | b"random" | b"noise" => 15,
+                b"if" | b"else" | b"switch" => 16,
+                b"Math" | b"sin" | b"cos" => 17,
+                b"text" | b"sourceText" | b"sourceRectAtTime" => 18,
+                b"time" | b"duration" | b"inPoint" | b"outPoint" | b"framesToTime" | b"timeToFrames" | b"frameDuration" | b"startTime" => 19,
+                b"toComp" | b"toWorld" | b"fromComp" | b"fromWorld" => 20,
+                b"path" | b"pointOnPath" | b"mask" => 21,
+                b"var" | b"let" | b"function" | b"const" => 22,
+                _ => continue,
+            };
+            result |= 1 << index;
+        } else {
+            if c == b'?' {
+                result |= 1 << 16;
+            }
+            s = rest;
+        }
+    }
+    if result == 0 { 1 << 23 } else { result }
+}
 
 impl Inspection {
     pub fn omit_remap(&mut self) {
@@ -135,7 +213,7 @@ pub(super) struct Inspection {
     pub skipped_matte: bool,
     pub skipped_animation: bool,
     pub skipped_parent_expression: bool,
-    omissions: u16,
+    omissions: u32,
     pub remap: Option<Remap>,
     pub visible_time_range: Option<(i32, i32)>,
     pub animated: usize,
@@ -385,6 +463,7 @@ fn inspect(
                 return None;
             }
             *reason = R::ParentExpression;
+            result.omissions |= families(std::str::from_utf8(raw).ok()?);
             // Unrelated animators and expression-driven geometry can still
             // retain their authored tracks in a partial projection. Never
             // accept an invalid literal as an opacity or rotation value.
@@ -442,6 +521,12 @@ fn inspect(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn diagnostics_only_report_recognized_code_categories() {
+        assert_eq!(super::families("thisComp.layer('Math').effect(1)(1) // loopOut()"), (1 << 9) | (1 << 10));
+        assert_eq!(super::families("loopOut('pingpong') /* time */"), 1 << 13);
+        assert_eq!(super::families("weirdName(1234)"), 1 << 23);
+    }
     #[test]
     fn bounded_constant_and_time_arithmetic() {
         assert_eq!(super::affine(b"20 + 3 * time - 6/2"), Some((17., 3.)));
