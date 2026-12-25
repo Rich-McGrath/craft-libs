@@ -513,6 +513,8 @@ impl Remap {
 pub(super) struct Inspection {
     pub width: Option<f64>,
     pub width_keys: Vec<(i32, f64)>,
+    pub ramp: Option<([f32; 4], [f32; 4], f64, f64)>,
+    pub fill_source: Option<(u32, u32, usize, usize)>,
     pub fx_channels: std::collections::BTreeSet<&'static str>,
     pub skipped_matte: bool,
     pub skipped_animation: bool,

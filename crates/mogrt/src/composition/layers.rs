@@ -1,9 +1,38 @@
+#[path = "color.rs"]
+pub(super) mod color;
 use super::{Content, Layer, Reason as R, Shadow};
 use craft_aep::{BlendMode, CompHeader, Justification, LayerType, ParamValue as V, Project, PropNode, Rational, ShapeItem, ValueSource};
 
 fn rgba([a, r, g, b]: [f64; 4]) -> Option<[f32; 4]> {
     let c = [r, g, b, a];
     c.iter().all(|v| (0.0..=1.).contains(v)).then(|| c.map(|v| v as f32))
+}
+
+fn solid_rect(width: u32, height: u32, argb: [f32; 4]) -> Option<Content> {
+    if !(1..=16384).contains(&width) || !(1..=16384).contains(&height) || argb[0] <= 0. {
+        return None;
+    }
+    Some(Content::Rectangle { size: [width.into(), height.into()], fill: rgba(argb.map(f64::from))?, stroke: [0.; 4], width: 0. })
+}
+
+// Only typed embedded solid sources can supply background colors.
+fn solid<'f, 'a>(p: &Project<'f, 'a>, layer: craft_aep::Layer<'f, 'a>) -> Result<Content, R> {
+    let source = p.layer_source(&layer).and_then(|s| s.footage()).filter(|s| s.is_solid).ok_or(R::Source)?;
+    if layer.track_matte().is_some() || !layer.mask_atoms().is_empty() {
+        return Err(R::Mask);
+    }
+    let info = layer.header().ok_or(R::LayerHeader)?;
+    if info.is_auto_oriented() {
+        return Err(R::Transform);
+    }
+    if info.is_effects_enabled()
+        && layer.effects().iter().any(|fx| {
+            fx.enabled() != Some(false) && (fx.enabled() != Some(true) || !matches!(fx.match_name(), "ADBE Fill" | "ADBE Tint" | "ADBE Ramp"))
+        })
+    {
+        return Err(R::Effect);
+    }
+    solid_rect(source.width, source.height, source.solid_argb.ok_or(R::Source)?).ok_or(R::Source)
 }
 
 fn shadow(project: &Project<'_, '_>, fx: &craft_aep::Effect<'_, '_>) -> Option<Shadow> {
@@ -257,18 +286,27 @@ pub(super) fn convert(
     let (masks, mask_curves) = super::masks::read(layer, comp, window.delay)?;
     let h = layer.header().ok_or(R::LayerHeader)?;
     let tr = layer.transform(comp.width.into(), comp.height.into()).ok_or(R::Transform)?;
+    let plate = if partial && h.layer_type == LayerType::Av { Some(solid(project, layer)?) } else { None };
+    let stored_plate_anchor = plate.is_some() && tr.anchor_fraction.source == ValueSource::Stored;
     let [x, y, _] = tr.position.value;
     let scale = tr.scale_percent.value[1];
     let rotation = tr.rotation_degrees.value;
     let opacity = tr.opacity_percent.value;
-    let mut anchors = if tr.anchor_fraction.source == ValueSource::Default {
+    let mut anchors = if tr.anchor_fraction.source == ValueSource::Default || stored_plate_anchor {
         vec![]
     } else if partial && h.layer_type == LayerType::Text && tr.anchor_fraction.source != ValueSource::Unreadable {
         linear_keys(layer, tr.anchor_fraction.source, "ADBE Anchor Point", |v| Some([*v.first()?, *v.get(1)?])).ok_or(R::TransformAnchor)?
     } else {
         return Err(R::TransformAnchor);
     };
-    let anchor = tr.text_anchor_px();
+    // Source anchors use fractions of the plate size. A native rectangle's
+    // local origin is already at its center.
+    let anchor = if let Some(Content::Rectangle { size: [w, h], .. }) = &plate {
+        let [x, y, z] = tr.anchor_px(*w, *h);
+        [x - w * 0.5, y - h * 0.5, z]
+    } else {
+        tr.text_anchor_px()
+    };
     if !anchor.iter().all(|x| x.abs() <= 100_000.) || anchors.iter().any(|k| !k.1.iter().all(|x| x.abs() <= 100_000.)) {
         return Err(R::TransformAnchor);
     }
@@ -399,6 +437,7 @@ pub(super) fn convert(
         }
         LayerType::Shape if fx.is_empty() => rectangle(&layer).ok_or(R::Shape)?,
         LayerType::Shape => return Err(R::Effect),
+        LayerType::Av => plate.ok_or(R::LayerType)?,
         _ => return Err(R::LayerType),
     };
     let mut result = Layer {
@@ -426,6 +465,17 @@ pub(super) fn convert(
 
 #[cfg(test)]
 mod position_tests {
+    #[test]
+    fn solid_uses_stored_argb_and_real_source_dimensions() {
+        use super::{Content, solid_rect};
+        assert!(matches!(
+            solid_rect(640, 360, [0.5, 0.1, 0.2, 0.3]),
+            Some(Content::Rectangle { size: [640., 360.], fill: [0.1, 0.2, 0.3, 0.5], width: 0., .. })
+        ));
+        assert!(solid_rect(0, 10, [1.; 4]).is_none());
+        assert!(solid_rect(640, 360, [f32::NAN; 4]).is_none());
+        assert!(solid_rect(10, 10, [0.; 4]).is_none());
+    }
     #[test]
     fn separated_axes_preserve_both_knots_and_hold_their_endpoints() {
         let x = [(20, 20.), (40, 80.)];

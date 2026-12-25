@@ -29,6 +29,14 @@ fn channel(bytes: &[u8]) -> Option<Channel> {
         (2, ("ADBE Text Properties", GROUP), ("ADBE Text Document", GROUP)) => Some(Channel::Text),
         (2, ("ADBE Transform Group", GROUP), ("ADBE Opacity", GROUP)) => Some(Channel::LayerOpacity),
         (2, ("ADBE Transform Group", GROUP), ("ADBE Rotate Z", GROUP)) => Some(Channel::Rotation),
+        (3, ("ADBE Effect Parade", GROUP), (name, slot)) if slot < 128 && matches!(name, "ADBE Color Control" | "ADBE Fill") => {
+            let parameter = match (name, part("2")?) {
+                ("ADBE Color Control", ("ADBE Color Control-0001", 1)) => 1,
+                ("ADBE Fill", ("ADBE Fill-0002", 2)) => 2,
+                _ => return None,
+            };
+            Some(Channel::FillSource { effect: slot as usize, parameter })
+        }
         (3, ("ADBE Effect Parade", GROUP), ("ADBE Drop Shadow", 0)) => match part("2")? {
             ("ADBE Drop Shadow-0001", 1) => Some(Channel::Color),
             ("ADBE Drop Shadow-0002", 2) => Some(Channel::Opacity),
@@ -66,7 +74,7 @@ fn compatible(role: &Role, channel: Channel) -> bool {
         (channel, default),
         (Channel::Text, Value::Text(_))
             | (Channel::LayerOpacity | Channel::Rotation, Value::Slider { .. })
-            | (Channel::Color, Value::Rgba(_))
+            | (Channel::Color | Channel::FillSource { .. }, Value::Rgba(_))
             | (Channel::Only, Value::Checkbox(_))
             | (Channel::Opacity, Value::Slider { min: Some(0.), max: Some(100.), .. })
     )
@@ -134,6 +142,9 @@ pub(super) fn read(file: Node<'_, '_>, source: &Template, partial: bool) -> Resu
                 return Ok(None);
             }
             let t = dest?;
+            if !partial && matches!(t.channel, Channel::FillSource { .. }) {
+                return Err(R::PanelPath);
+            }
             if targets.get(&t) != Some(&1) {
                 return Err(R::PanelConflict);
             }
@@ -162,6 +173,13 @@ pub(super) fn read(file: Node<'_, '_>, source: &Template, partial: bool) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn color_controls_retain_effect_slot_and_reject_mismatched_parameter() {
+        let src = r#"{"0":{"matchName":"ADBE Effect Parade","index":4294967295},"1":{"matchName":"ADBE Color Control","index":4},"2":{"matchName":"ADBE Color Control-0001","index":1}}"#;
+        assert_eq!(channel(src.as_bytes()), Some(Channel::FillSource { effect: 4, parameter: 1 }));
+        assert_eq!(channel(src.replace("0001", "0002").as_bytes()), None);
+        assert_eq!(channel(src.replace(":4}", ":128}").as_bytes()), None);
+    }
     #[test]
     fn shadow_controls_require_exact_effect_and_parameter_indices() {
         let path=br#"{"0":{"matchName":"ADBE Effect Parade","index":4294967295},"1":{"matchName":"ADBE Drop Shadow","index":0},"2":{"matchName":"ADBE Drop Shadow-0004","index":4}}"#;

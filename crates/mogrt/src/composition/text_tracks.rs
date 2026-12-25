@@ -57,6 +57,7 @@ fn add_controls(result: &mut HashMap<String, Target>, links: &HashMap<String, Ta
         }
         let valid = match t.channel {
             Channel::Text => true,
+            Channel::FillSource { .. } => false,
             Channel::Rotation => l.rotations.is_empty() && l.literal.rotation.is_none(),
             Channel::LayerOpacity => l.opacities.is_empty() && l.literal.opacity.is_none(),
             Channel::Color | Channel::Only | Channel::Opacity | Channel::ShadowDistance | Channel::ShadowSoftness => {
@@ -287,6 +288,13 @@ fn recover(
         }
         projected.sort_by(|a, b| a.0.cmp(&b.0));
         let layers = projected.into_iter().map(|(_, l)| l).collect::<Vec<_>>();
+        for (id, t) in bindings {
+            if let Channel::FillSource { effect, parameter } = t.channel
+                && layers.iter().any(|l| l.literal.fill_source == Some((t.composition, t.layer, effect, parameter)))
+            {
+                controls.insert(id.clone(), *t);
+            }
+        }
         return (!layers.is_empty()).then_some(Composition { layers, controls, timescale: h.time_base.timescale, key_time });
     }
     let mut ids = HashSet::new();

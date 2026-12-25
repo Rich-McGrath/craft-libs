@@ -13,7 +13,7 @@ struct Formula<'a, 'b, F> {
     lookup: F,
 }
 
-fn at(track: &Track, t: i32) -> Option<f64> {
+pub(super) fn at(track: &Track, t: i32) -> Option<f64> {
     let i = track.partition_point(|p| p.0 < t);
     let &(a, x) = track.get(i.saturating_sub(1))?;
     let Some(&(b, y)) = track.get(i) else { return Some(x) };

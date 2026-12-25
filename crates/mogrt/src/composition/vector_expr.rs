@@ -1,0 +1,562 @@
+//! Typed vector references and component arithmetic. Only resolve explicit 2D
+//! tracks and measurable extents. Point text uses the optional shaping callback.
+use super::{Pick, Track, argument, curves, field, formula, numeric, owner, reference};
+use craft_aep::{CompHeader, Layer, LayerType, Project, PropNode, ValueSource};
+#[derive(Clone, Debug, PartialEq)]
+enum Value {
+    Scalar(Track),
+    Pair([Track; 2]),
+    Box([f64; 4]),
+}
+fn scalar(x: f64) -> Value {
+    Value::Scalar(vec![(0, x)])
+}
+fn pair([x, y]: [f64; 2]) -> Value {
+    Value::Pair([vec![(0, x)], vec![(0, y)]])
+}
+
+fn combine(a: &Track, b: &Track, op: u8) -> Option<Track> {
+    let mut times = a.iter().chain(b).map(|k| k.0).collect::<Vec<_>>();
+    times.sort_unstable();
+    times.dedup();
+    if times.len() > 512 || (matches!(op, b'*' | b'/') && b.len() > 1 && (a.len() > 1 || op == b'/')) {
+        return None;
+    }
+    times
+        .into_iter()
+        .map(|t| {
+            let (x, y) = (numeric::at(a, t)?, numeric::at(b, t)?);
+            let z = match op {
+                b'+' => x + y,
+                b'-' => x - y,
+                b'*' => x * y,
+                b'/' if y != 0. => x / y,
+                _ => return None,
+            };
+            (z.abs() <= 1e6).then_some((t, z))
+        })
+        .collect()
+}
+fn operation(a: Value, b: Value, op: u8) -> Option<Value> {
+    use Value::{Pair, Scalar};
+    Some(match (a, b, op) {
+        (Pair([x, y]), Pair([u, v]), b'+' | b'-') => Pair([combine(&x, &u, op)?, combine(&y, &v, op)?]),
+        (Pair([x, y]), Scalar(s), b'*' | b'/') | (Scalar(s), Pair([x, y]), b'*') => Pair([combine(&x, &s, op)?, combine(&y, &s, op)?]),
+        (Scalar(x), Scalar(y), _) => Scalar(combine(&x, &y, op)?),
+        _ => return None,
+    })
+}
+fn component(value: Value, tail: &str) -> Option<Value> {
+    match (value, tail.trim_ascii()) {
+        (a, "") => Some(a),
+        (Value::Pair([x, _]), "[0]" | ".x") => Some(Value::Scalar(x)),
+        (Value::Pair([_, y]), "[1]" | ".y") => Some(Value::Scalar(y)),
+        (Value::Box(b), s) => Some(scalar(b[[".left", ".top", ".width", ".height"].iter().position(|k| *k == s)?])),
+        _ => None,
+    }
+}
+fn text_rect(args: &[&str], paragraph: Option<[f64; 4]>, measure: impl FnOnce() -> Option<[f64; 4]>) -> Option<[f64; 4]> {
+    let bounds = match args {
+        ["time" | "0", "true"] => paragraph.or_else(measure)?,
+        ["" | "time" | "0"] | ["time" | "0", "false"] => measure()?,
+        _ => return None,
+    };
+    (bounds.iter().all(|v| v.abs() <= 100_000.) && bounds[2] >= 0. && bounds[3] >= 0.).then_some(bounds)
+}
+
+fn source<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader, s: &str, position: bool) -> Option<Value> {
+    if let Some((r, tail)) = reference(s) {
+        if tail.is_empty()
+            && let Some(track) = super::read(p, layer, h, r)
+        {
+            return Some(Value::Scalar(track));
+        }
+        let (r, _) = reference(s)?;
+        let (l, f) = field(p, layer, h, r)?;
+        if f.kind != craft_aep::ParamKind::Point || !position {
+            return None;
+        }
+        let (w, height) = p.layer_source_size(&l)?;
+        if w == 0 || height == 0 {
+            return None;
+        }
+        let data = if f.is_animated() { keyed(l, h, f.stored()?, [w.into(), height.into()])? } else { pair(f.point_px(w.into(), height.into())?) };
+        return component(data, tail);
+    }
+    let (comp, which, tail) = if s.starts_with("comp(") {
+        let (Pick::Name(name), rest) = argument(&s[4..])? else {
+            return None;
+        };
+        let (pick, rest) = argument(rest.strip_prefix(".layer")?)?;
+        (Some(name), Some(pick), rest.strip_prefix('.')?)
+    } else if let Some(rest) = s.strip_prefix("thisComp.layer") {
+        let (pick, rest) = argument(rest)?;
+        (None, Some(pick), rest.strip_prefix('.')?)
+    } else {
+        (None, None, s.strip_prefix("thisLayer.").unwrap_or(s))
+    };
+    let (l, [w, height]) = owner(p, layer, h, comp, which)?;
+    let info = l.header()?;
+    if info.is_three_d() || !matches!(info.layer_type, LayerType::Av | LayerType::Shape | LayerType::Text) {
+        return None;
+    }
+    if tail == "text.sourceText.style.fontSize"
+        && info.layer_type == LayerType::Text
+        && l.text_document_count() == 1
+        && l.source_text_property()?.expression_enabled() != Some(true)
+    {
+        let size = l.text_document()?.font_size;
+        return (size > 0. && size <= 16384.).then(|| scalar(size));
+    }
+    if let Some(args) = tail.strip_prefix("sourceRectAtTime").and_then(|t| t.trim_ascii_start().strip_prefix('(')) {
+        let (args, rest) = args.split_once(')')?;
+        let args = args.split(',').map(str::trim_ascii).collect::<Vec<_>>();
+        let rect = match info.layer_type {
+            LayerType::Text if l.text_document_count() == 1 => {
+                let paragraph = l.text_document()?.text_box.map(|b| [b.x, b.y, b.width, b.height]);
+                text_rect(&args, paragraph, || super::super::measure_text(l))?
+            }
+            LayerType::Av if matches!(args.as_slice(), ["" | "time" | "0"] | ["time" | "0", "false"]) => {
+                let (x, y) = p.layer_source_size(&l)?;
+                [0., 0., x.into(), y.into()]
+            }
+            _ => return None,
+        };
+        return component(Value::Box(rect), rest);
+    }
+    let tr = l.transform(w, height)?;
+    let tail = tail.strip_prefix("transform.").unwrap_or(tail);
+    let (name, tracked, mul, rest) = if let Some(rest) = tail.strip_prefix("position") {
+        ("ADBE Position", tr.position, [1.; 2], rest)
+    } else {
+        ("ADBE Scale", tr.scale_percent, [100.; 2], tail.strip_prefix("scale")?)
+    };
+    let group = l.properties()?;
+    let prop = match group.find(&["ADBE Transform Group", name]) {
+        Some(PropNode::Property(prop)) if prop.expression_enabled() != Some(true) => Some(prop),
+        None => None,
+        _ => return None,
+    };
+    if name == "ADBE Position" && ["ADBE Position_0", "ADBE Position_1"].iter().any(|n| group.find(&["ADBE Transform Group", n]).is_some()) {
+        return None;
+    }
+    let value = match tracked.source {
+        ValueSource::Keyframed => keyed(l, h, prop?, mul)?,
+        ValueSource::Default | ValueSource::Stored => pair([tracked.value[0], tracked.value[1]]),
+        _ => return None,
+    };
+    component(value, rest.strip_prefix(".value").unwrap_or(rest))
+}
+fn keyed(l: Layer<'_, '_>, h: &CompHeader, prop: craft_aep::Property<'_, '_>, mul: [f64; 2]) -> Option<Value> {
+    let info = l.header()?;
+    if prop.time_scale() != Some(h.time_base.timescale) || info.stretch_den == 0 || u32::try_from(info.stretch).ok() != Some(info.stretch_den) {
+        return None;
+    }
+    let start = crate::composition::graph::timing::ticks(info.start, h.time_base.timescale).ok()?;
+    let mut x = vec![];
+    let mut y = vec![];
+    for (t, v) in curves::keys(prop, |v| Some([*v.first()? * mul[0], *v.get(1)? * mul[1]]))? {
+        let at = t.checked_add(start)?;
+        x.push((at, v[0]));
+        y.push((at, v[1]));
+    }
+    Some(Value::Pair([x, y]))
+}
+
+struct Eval<F> {
+    bindings: Vec<(String, Value)>,
+    budget: u8,
+    lookup: F,
+}
+fn arm(s: &str) -> Option<&str> {
+    let s = s.trim_ascii().trim_end_matches(';').trim_ascii_end();
+    let s = if let Some(rest) = s.strip_prefix('{') { rest.strip_suffix('}')? } else { s };
+    let s = s.trim_ascii().trim_end_matches(';');
+    (!s.contains(';')).then_some(s)
+}
+impl<F: FnMut(&str) -> Option<Value>> Eval<F> {
+    fn constant(&mut self, s: &str, d: u8) -> Option<f64> {
+        let Value::Scalar(values) = self.expr(s, d)? else { return None };
+        let x = values.first()?.1;
+        values.iter().all(|k| k.1 == x).then_some(x)
+    }
+    fn select(&mut self, test: &str, left: &str, right: &str, d: u8) -> Option<Value> {
+        for op in ["<=", ">=", "==", "!=", "<", ">"] {
+            if let Some((a, b)) = test.trim_ascii().split_once(op) {
+                let x = self.constant(a, d)?;
+                let y = self.constant(b, d)?;
+                let yes = match op {
+                    "<=" => x <= y,
+                    ">=" => x >= y,
+                    "==" => x == y,
+                    "!=" => x != y,
+                    "<" => x < y,
+                    _ => x > y,
+                };
+                let a = self.expr(left, d)?;
+                let b = self.expr(right, d)?;
+                return Some(if yes { a } else { b });
+            }
+        }
+        None
+    }
+    fn expr(&mut self, s: &str, depth: u8) -> Option<Value> {
+        if depth > 12 {
+            return None;
+        }
+        self.budget = self.budget.checked_sub(1)?;
+        let s = s.trim_ascii();
+        let mut quote = None;
+        let mut level = 0usize;
+        let mut op = None;
+        let mut comma = None;
+        let mut mul = None;
+        let mut conditional = None;
+        let mut colon = None;
+        let mut arg = None;
+        for (i, c) in s.bytes().enumerate() {
+            if let Some(q) = quote {
+                if c == q {
+                    quote = None;
+                }
+                continue;
+            }
+            match c {
+                b'"' | b'\'' => quote = Some(c),
+                b'[' | b'(' => level += 1,
+                b']' | b')' => level = level.checked_sub(1)?,
+                b'?' if level == 0 => {
+                    if conditional.replace(i).is_some() {
+                        return None;
+                    }
+                }
+                b':' if level == 0 => {
+                    if colon.replace(i).is_some() {
+                        return None;
+                    }
+                }
+                b',' if level == 1 && s.starts_with('[') => comma = Some(i),
+                b',' if level == 1 => arg = Some(i),
+                b'+' | b'-' if level == 0 && i > 0 => op = Some((i, c)),
+                b'*' | b'/' if level == 0 => mul = Some((i, c)),
+                _ => {}
+            }
+        }
+        if level != 0 || quote.is_some() {
+            return None;
+        }
+        if let Some(q) = conditional {
+            let k = colon?;
+            if k <= q {
+                return None;
+            }
+            return self.select(&s[..q], &s[q + 1..k], &s[k + 1..], depth + 1);
+        }
+        if let Some((i, c)) = op.or(mul) {
+            return operation(self.expr(&s[..i], depth + 1)?, self.expr(&s[i + 1..], depth + 1)?, c);
+        }
+        if let Some(inner) = s.strip_prefix('(') {
+            return self.expr(inner.strip_suffix(')')?, depth + 1);
+        }
+        if s.starts_with('[') {
+            let i = comma?;
+            let (x, y) = (&s[1..i], s[i + 1..].strip_suffix(']')?);
+            let Value::Scalar(x) = self.expr(x, depth + 1)? else {
+                return None;
+            };
+            let Value::Scalar(y) = self.expr(y, depth + 1)? else {
+                return None;
+            };
+            return Some(Value::Pair([x, y]));
+        }
+        if let Some(i) = arg
+            && (s.starts_with("Math.min(") || s.starts_with("Math.max("))
+            && s.ends_with(')')
+        {
+            let a = self.constant(&s[9..i], depth + 1)?;
+            let b = self.constant(&s[i + 1..s.len() - 1], depth + 1)?;
+            return Some(scalar(if s.starts_with("Math.min") { a.min(b) } else { a.max(b) }));
+        }
+        if let Some(n) = super::decimal(s.as_bytes()) {
+            return Some(scalar(n));
+        }
+        let name = s.split(['.', '[']).next()?;
+        if let Some((_, v)) = self.bindings.iter().find(|(n, _)| n == name) {
+            return component(v.clone(), &s[name.len()..]);
+        }
+        (self.lookup)(s)
+    }
+    fn run(&mut self, s: &str) -> Option<formula::Motion> {
+        if s.len() > 4096 || s.contains("++") || s.contains("--") {
+            return None;
+        }
+        let mut rest = s.trim_ascii().trim_end_matches(';');
+        while !rest.trim_ascii().is_empty() {
+            rest = rest.trim_ascii();
+            if let Some(test) = rest.strip_prefix("if").and_then(|x| x.trim_ascii_start().strip_prefix('(')) {
+                let (cond, arms) = test.split_once(")")?;
+                let (yes, no) = arms.split_once("else")?;
+
+                let Value::Pair([x, y]) = self.select(cond, arm(yes)?, arm(no)?, 0)? else {
+                    return None;
+                };
+                return crate::composition::layers::join_positions(&x, &y);
+            }
+            let (item, next) = rest.split_once(';').unwrap_or((rest, ""));
+            rest = next;
+            if rest.is_empty() {
+                let Value::Pair([x, y]) = self.expr(item, 0)? else {
+                    return None;
+                };
+                return crate::composition::layers::join_positions(&x, &y);
+            }
+            let (lhs, rhs) = item.split_once('=')?;
+            let lhs = lhs.trim_ascii();
+            let name = ["var ", "const ", "let "].iter().find_map(|k| lhs.strip_prefix(k)).unwrap_or(lhs).trim_ascii();
+            if self.bindings.len() > 12
+                || name.is_empty()
+                || name.len() > 64
+                || name.as_bytes()[0].is_ascii_digit()
+                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                || matches!(name, "thisComp" | "thisLayer" | "comp" | "effect" | "transform")
+                || self.bindings.iter().any(|(n, _)| n == name)
+            {
+                return None;
+            }
+            let v = self.expr(rhs, 0)?;
+            self.bindings.push((name.into(), v));
+        }
+        None
+    }
+}
+pub(super) fn resolve<'f, 'a>(
+    p: &Project<'f, 'a>,
+    layer: Layer<'f, 'a>,
+    h: &CompHeader,
+    s: &str,
+    base: [f64; 2],
+    position: bool,
+) -> Option<formula::Motion> {
+    let mut count = 0;
+    let mut eval = Eval {
+        bindings: vec![("value".into(), pair(base))],
+        budget: 64,
+        lookup: |s: &str| {
+            count += 1;
+            if count > 8 {
+                return None;
+            }
+            match s {
+                "thisComp.width" => Some(scalar(h.width.into())),
+                "thisComp.height" => Some(scalar(h.height.into())),
+                _ => source(p, layer, h, s, position),
+            }
+        },
+    };
+    eval.run(s)
+}
+
+// Diagnostic hints only. Never infer a binding from a substring in a quoted
+// selector. A sibling is reported only after resolving the exact text layer.
+fn metric_tags(
+    mut s: &str,
+    position: bool,
+    mut resolve: impl FnMut(Option<&str>, Option<Pick<'_>>) -> Option<&'static str>,
+    out: &mut std::collections::BTreeSet<&'static str>,
+) -> Option<()> {
+    let mut limit = 8;
+    let mut found = false;
+    let mut division = false;
+    let mut translation = false;
+    let mut width = false;
+    let mut height = false;
+    let mut sources = std::collections::BTreeSet::new();
+    let mut last = None;
+    while !s.is_empty() {
+        if let Some(rest) = s.strip_prefix("//") {
+            s = &rest[rest.find(['\n', '\r']).unwrap_or(rest.len())..];
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("/*") {
+            s = rest.split_once("*/")?.1;
+            continue;
+        }
+        let first = s.as_bytes()[0];
+        if matches!(first, b'\'' | b'"' | b'\x60') {
+            let end = s[1..].bytes().position(|c| c == first)?;
+            if s[1..end + 1].contains('\\') {
+                return None;
+            }
+            s = &s[end + 2..];
+            last = Some(first);
+            continue;
+        }
+        if first.is_ascii_whitespace() {
+            s = &s[1..];
+            continue;
+        }
+        let len = s.bytes().take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$')).count();
+        if len == 0 {
+            division |= first == b'/';
+            translation |= matches!(first, b'+' | b'-');
+            last = Some(first);
+            s = &s[s.chars().next()?.len_utf8()..];
+            continue;
+        }
+        let (token, tail) = s.split_at(len);
+        width |= last == Some(b'.') && token == "width";
+        height |= last == Some(b'.') && token == "height";
+        let query = |t: &str| t.trim_ascii_start().strip_prefix("sourceRectAtTime").is_some_and(|x| x.trim_ascii_start().starts_with('('));
+        if token == "sourceRectAtTime" && tail.trim_ascii_start().starts_with('(') {
+            found = true;
+        }
+        let owner = if last == Some(b'.') {
+            None
+        } else if (token == "sourceRectAtTime" && query(s)) || (token == "thisLayer" && tail.strip_prefix('.').is_some_and(query)) {
+            Some((None, None))
+        } else if token == "thisComp" || token == "comp" {
+            (|| {
+                let (comp, rest) = if token == "comp" {
+                    let (Pick::Name(n), rest) = argument(tail)? else {
+                        return None;
+                    };
+                    (Some(n), rest)
+                } else {
+                    (None, tail)
+                };
+                let (pick, rest) = argument(rest.strip_prefix(".layer")?)?;
+                query(rest.strip_prefix('.')?).then_some((comp, Some(pick)))
+            })()
+        } else {
+            None
+        };
+        if let Some((name, pick)) = owner {
+            if limit == 0 {
+                return None;
+            }
+            limit -= 1;
+            if let Some(kind) = resolve(name, pick) {
+                sources.insert(kind);
+            }
+        }
+        last = Some(first);
+        s = tail;
+    }
+    if found {
+        out.insert(if position { "position_rect" } else { "scale_rect" });
+        if width {
+            out.insert(if position { "position_rect_width" } else { "scale_rect_width" });
+        }
+        if height {
+            out.insert(if position { "position_rect_height" } else { "scale_rect_height" });
+        }
+        if division {
+            out.insert(if position { "position_rect_division" } else { "scale_rect_division" });
+        }
+        if translation {
+            out.insert(if position { "position_rect_offset" } else { "scale_rect_offset" });
+        }
+        out.extend(sources);
+    }
+    Some(())
+}
+
+pub(super) fn diagnostics<'f, 'a>(
+    p: &Project<'f, 'a>,
+    layer: Layer<'f, 'a>,
+    h: &CompHeader,
+    position: bool,
+    scan: &mut super::Inspection,
+) -> Option<()> {
+    let name = if position { "ADBE Position" } else { "ADBE Scale" };
+    let PropNode::Property(prop) = layer.properties()?.find(&["ADBE Transform Group", name])? else {
+        return None;
+    };
+    if prop.expression_enabled() != Some(true) {
+        return None;
+    }
+    let raw = prop.chunk().child(b"Utf8")?.bytes()?;
+    if raw.len() > 4096 {
+        return None;
+    }
+    let body = std::str::from_utf8(raw).ok()?;
+    let expanded = super::alias::expand(body);
+    metric_tags(
+        expanded.as_deref().unwrap_or(body),
+        position,
+        |comp, pick| {
+            let (other, _) = owner(p, layer, h, comp, pick)?;
+            let same = std::ptr::eq(layer.chunk().as_chunk()?, other.chunk().as_chunk()?);
+            Some(match (position, same, other.header()?.layer_type) {
+                (true, true, LayerType::Text) => "position_rect_self",
+                (true, false, LayerType::Text) => "position_rect_other_text",
+                (false, true, LayerType::Text) => "scale_rect_self",
+                (false, false, LayerType::Text) => "scale_rect_other_text",
+                (true, _, _) => "position_rect_nontext",
+                (false, _, _) => "scale_rect_nontext",
+            })
+        },
+        &mut scan.fx_channels,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bounded_scale_conditionals_use_both_dimensions() {
+        let mut e = Eval { budget: 64, bindings: vec![("value".into(), pair([100., 100.]))], lookup: |_: &str| None };
+        assert_eq!(e.run("w=200; n=Math.min(100,10000/w); if (n<100) {[n,n];} else {value;}"), Some(vec![(0, [50., 50.])]));
+        assert_eq!(e.run("n>=100 ? value : [25,40]"), Some(vec![(0, [25., 40.])]));
+    }
+    #[test]
+    fn paragraph_and_point_rectangles_use_distinct_extents() {
+        let measured = || Some([-10., -30., 60., 32.]);
+        let paragraph = Some([0., 0., 200., 80.]);
+        assert_eq!(text_rect(&["time", "true"], paragraph, measured), paragraph);
+        assert_eq!(text_rect(&["time", "false"], paragraph, measured), measured());
+        assert_eq!(text_rect(&[""], None, measured), measured());
+        assert_eq!(text_rect(&["0", "true"], None, measured), measured());
+        assert!(text_rect(&[""], None, || None).is_none());
+        assert!(text_rect(&["time+1"], None, measured).is_none());
+        assert!(text_rect(&[""], None, || Some([0., 0., f64::NAN, 15.])).is_none());
+    }
+    #[test]
+    fn vector_width_ratio_and_position_keep_layer_units() {
+        let mut e = Eval {
+            budget: 64,
+            bindings: vec![("value".into(), pair([100., 50.]))],
+            lookup: |s: &str| match s {
+                "sourceRectAtTime()" => Some(Value::Box([-8., -20., 80., 30.])),
+                "thisComp.layer(1).sourceRectAtTime(time,false).width" => Some(scalar(160.)),
+                _ => None,
+            },
+        };
+        assert_eq!(
+            e.run("r=sourceRectAtTime(); [thisComp.layer(1).sourceRectAtTime(time,false).width / r.width * 100, value[1]+r.top]"),
+            Some(vec![(0, [200., 30.])])
+        );
+    }
+    #[test]
+    fn vectors_keep_keys_and_components() {
+        let mut e = Eval {
+            budget: 64,
+            bindings: vec![("value".into(), pair([3., 7.]))],
+            lookup: |s: &str| (s == "thisComp.layer(2).position").then(|| Value::Pair([vec![(0, 5.), (30, 35.)], vec![(0, 8.)]])),
+        };
+        let expr = "var pos=thisComp.layer(2).position; [pos[0],pos[1]] * 2 + value";
+        assert_eq!(e.run(expr), Some(vec![(0, [13., 23.]), (30, [73., 23.])]));
+        assert!(e.run("value / 0").is_none());
+        assert!(e.run("[value[2],8]").is_none());
+    }
+    #[test]
+    fn metrics_resolve_only_unquoted_owner_queries() {
+        let mut tags = std::collections::BTreeSet::new();
+        let src = "R=thisComp.layer(2).sourceRectAtTime(time,false); [10/R.width,R.height] // thisLayer.sourceRectAtTime()";
+        assert!(metric_tags(src, false, |_, pick| (pick == Some(Pick::Index(2))).then_some("other"), &mut tags).is_some());
+        assert!(tags.contains("other") && tags.contains("scale_rect_division") && tags.contains("scale_rect_height"));
+        tags.clear();
+        assert!(metric_tags("effect('sourceRectAtTime().width')(1)", true, |_, _| Some("bad"), &mut tags).is_some());
+        assert!(tags.is_empty());
+    }
+}

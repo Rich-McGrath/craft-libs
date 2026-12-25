@@ -224,7 +224,9 @@ fn visit(
             continue;
         }
         let first = out.len();
-        if info.layer_type != LayerType::Av {
+        // Only an explicitly selected partial leaf can be a solid. Normal
+        // composition traversal still requires an actual nested composition.
+        if info.layer_type != LayerType::Av || scope.path.is_some_and(|path| path.len() == depth + 1) {
             let mut value = layers::convert(p, layer, &h, duration, scope.path.is_some(), scope.dependent)?;
             value.composition = id;
             out.push(value);
@@ -358,6 +360,7 @@ fn visit(
             }
         }
         if scope.path.is_some() {
+            layers::color::project(p, comps, id, layer, &h, &mut out[first..]);
             let tags = super::matte::effect_channels(p, layer, false);
             for item in &mut out[first..] {
                 item.literal.fx_channels.extend(&tags);

@@ -4,6 +4,8 @@
 mod alias;
 #[path = "numeric.rs"]
 mod numeric;
+#[path = "vector_expr.rs"]
+mod vector_expr;
 use super::{
     curves, formula,
     literal::{Inspection, Remap, decimal},
@@ -70,16 +72,40 @@ fn exactly<T>(mut iter: impl Iterator<Item = T>) -> Option<T> {
     iter.next().is_none().then_some(v)
 }
 
-fn field<'f, 'a>(
+/// An unset layer name inherits the source's displayed name. Index
+/// selectors still address the precise layer, including hidden layers.
+fn selected_layer<'f, 'a>(p: &Project<'f, 'a>, c: &craft_aep::Comp<'f, 'a>, which: Pick<'_>) -> Result<Layer<'f, 'a>, &'static str> {
+    if let Pick::Index(i) = which {
+        return c.layers().nth(i.checked_sub(1).ok_or("color_layer_index")?).ok_or("color_layer_index");
+    }
+    let mut sources = std::collections::HashMap::new();
+    for item in p.all_items() {
+        if let Some(id) = item.id() {
+            sources.entry(id).and_modify(|v| *v = None).or_insert(Some(item));
+        }
+    }
+    let mut selected = None;
+    for (i, l) in c.layers().enumerate() {
+        let name = l.name().or_else(|| {
+            let id = l.header()?.source_id?;
+            sources.get(&id)?.as_ref()?.display_name()
+        });
+        if which.matches(i + 1, name.as_deref()) && selected.replace(l).is_some() {
+            return Err("color_layer_ambiguous");
+        }
+    }
+    selected.ok_or("color_layer_missing")
+}
+fn owner<'f, 'a>(
     p: &Project<'f, 'a>,
     layer: Layer<'f, 'a>,
     h: &CompHeader,
-    r: Reference<'_>,
-) -> Option<(Layer<'f, 'a>, craft_aep::EffectParam<'f, 'a>)> {
-    let clock = h.time_base.timescale;
-    let owner = if let Some(which) = r.layer {
+    composition: Option<&str>,
+    pick: Option<Pick<'_>>,
+) -> Option<(Layer<'f, 'a>, [u32; 2])> {
+    if let Some(which) = pick {
         let comps = p.all_items().into_iter().filter_map(|i| i.comp());
-        let c = exactly(comps.filter(|c| match r.composition {
+        let c = exactly(comps.filter(|c| match composition {
             Some(n) => c.name().as_deref() == Some(n),
             None => c.layers().take(128).any(|l| l.chunk().as_chunk().zip(layer.chunk().as_chunk()).is_some_and(|(x, y)| std::ptr::eq(x, y))),
         }))?;
@@ -87,13 +113,23 @@ fn field<'f, 'a>(
             return None;
         }
         let src = c.header()?;
-        if src.time_base.timescale != clock || !formula::zero_clock(&src) {
+        if src.time_base.timescale != h.time_base.timescale || !formula::zero_clock(&src) {
             return None;
         }
-        exactly(c.layers().enumerate().filter_map(|(i, l)| which.matches(i + 1, l.name().as_deref()).then_some(l)))?
+        let target = selected_layer(p, &c, which).ok()?;
+        Some((target, [src.width.into(), src.height.into()]))
     } else {
-        layer
-    };
+        Some((layer, [h.width.into(), h.height.into()]))
+    }
+}
+
+fn field<'f, 'a>(
+    p: &Project<'f, 'a>,
+    layer: Layer<'f, 'a>,
+    h: &CompHeader,
+    r: Reference<'_>,
+) -> Option<(Layer<'f, 'a>, craft_aep::EffectParam<'f, 'a>)> {
+    let (owner, _) = owner(p, layer, h, r.composition, r.layer)?;
     let effects = owner.effects();
     if effects.len() > 128 {
         return None;
@@ -105,6 +141,129 @@ fn field<'f, 'a>(
         return None;
     }
     Some((owner, field.clone()))
+}
+fn clean_color_expression(mut src: &str) -> Option<String> {
+    if src.len() > 4096 {
+        return None;
+    }
+    let mut out = String::new();
+    while !src.is_empty() {
+        if src.starts_with("//") {
+            src = &src[src.find(['\r', '\n']).unwrap_or(src.len())..];
+            out.push(' ');
+        } else if src.starts_with("/*") {
+            src = &src[src[2..].find("*/")? + 4..];
+            out.push(' ');
+        } else {
+            let ch = src.chars().next()?;
+            src = &src[ch.len_utf8()..];
+            out.push(ch);
+            if matches!(ch, '\'' | '"') {
+                let end = src.find(ch)?;
+                let name = &src[..end];
+                if name.contains('\\') {
+                    return None;
+                }
+                out.push_str(name);
+                out.push(ch);
+                src = &src[end + 1..];
+            }
+        }
+    }
+    let body = alias::expand(&out)?;
+    let body = body.trim_ascii().trim_end_matches(';').trim_ascii_end();
+    let mut expression = body;
+    if let Some((declaration, tail)) = body.rsplit_once([';', '\r', '\n'])
+        && let Some((lhs, rhs)) = declaration.split_once('=')
+    {
+        let id = lhs.trim_ascii();
+        let id = ["var ", "let ", "const "].into_iter().find_map(|kw| id.strip_prefix(kw)).unwrap_or(id).trim_ascii();
+        if !id.is_empty()
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !id.as_bytes()[0].is_ascii_digit()
+            && tail.trim_ascii().strip_prefix(id).is_some_and(|s| matches!(s, "" | ".value"))
+        {
+            expression = rhs.trim_ascii();
+        }
+    }
+    Some(expression.to_owned())
+}
+
+type ColorField<'f, 'a> = (Layer<'f, 'a>, craft_aep::EffectParam<'f, 'a>, usize);
+fn color_field<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, r: Reference<'_>) -> Result<ColorField<'f, 'a>, &'static str> {
+    // Uniform color sources have no clock. The timing of other compositions
+    // may differ, but no animated property is accepted on this path.
+    let source = if let Some(which) = r.layer {
+        let mut comps = p.all_items().into_iter().filter_map(|i| i.comp()).filter(|c| match r.composition {
+            Some(n) => c.name().as_deref() == Some(n),
+            None => c.layers().take(128).any(|l| l.chunk().as_chunk().zip(layer.chunk().as_chunk()).is_some_and(|(a, b)| std::ptr::eq(a, b))),
+        });
+        let c = comps.next().ok_or("color_comp_missing")?;
+        if comps.next().is_some() || c.layers().take(129).count() > 128 {
+            return Err("color_comp_ambiguous");
+        }
+        selected_layer(p, &c, which)?
+    } else {
+        layer
+    };
+    let fx = source.effects();
+    if fx.len() > 128 {
+        return Err("color_limit");
+    }
+    let (index, e) = exactly(
+        fx.iter().enumerate().filter(|(i, e)| r.effect.matches(i + 1, e.display_name().as_deref()) || r.effect == Pick::Name(e.match_name())),
+    )
+    .ok_or("color_effect_reference")?;
+    let field = exactly(
+        p.effect_params(e).into_iter().filter(|v| v.index != 0 && (r.param.matches(v.index, Some(&v.name)) || r.param == Pick::Name(&v.match_name))),
+    )
+    .ok_or("color_param_reference")?;
+    if field.kind != craft_aep::ParamKind::Color {
+        return Err("color_param_type");
+    }
+    Ok((source, field, index))
+}
+pub(super) fn linked_color<'f, 'a>(p: &Project<'f, 'a>, mut layer: Layer<'f, 'a>, s: &str) -> Result<ColorField<'f, 'a>, &'static str> {
+    let mut body = clean_color_expression(s).ok_or("color_alias")?;
+    for _ in 0..4 {
+        let (r, tail) = reference(&body).ok_or_else(|| {
+            if body.contains("if(") || body.contains("if ") || body.contains('?') {
+                "color_conditional"
+            } else if body.contains('[') {
+                "color_vector"
+            } else if body.contains("effect(") {
+                "color_path"
+            } else if body.contains("content(") {
+                "color_shape"
+            } else {
+                "color_syntax"
+            }
+        })?;
+        if !tail.is_empty() {
+            return Err("color_modifier");
+        }
+        let result = color_field(p, layer, r)?;
+        let (_, field, _) = &result;
+        if field.is_animated() {
+            return Err("color_keyed");
+        }
+        let Some(prop) = field.stored().filter(|prop| prop.expression_enabled() == Some(true)) else {
+            return Ok(result);
+        };
+        layer = result.0;
+        let expr = prop.expression().ok_or("color_chain")?;
+        body = clean_color_expression(&expr).ok_or("color_chain")?;
+    }
+    Err("color_depth")
+}
+
+#[test]
+fn color_alias_and_direct_assignments_are_bounded() {
+    let s = clean_color_expression("var who=thisComp.layer(2); var source = who.effect(1)(1); source.value; // OK");
+    assert_eq!(s.as_deref(), Some("thisComp.layer(2).effect(1)(1)"));
+    let s = clean_color_expression("effect(\"x // white\")(1);");
+    assert_eq!(s.as_deref(), Some("effect(\"x // white\")(1)"));
+    assert!(clean_color_expression("/* broken").is_none());
 }
 fn read<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader, r: Reference<'_>) -> Option<Track> {
     let clock = h.time_base.timescale;
@@ -312,7 +471,8 @@ pub(super) fn vector_source<'f, 'a>(
         return None;
     }
     let raw = prop.chunk().child(b"Utf8")?.bytes()?;
-    let body = alias::expand(formula::body(raw)?)?;
+    let source = std::str::from_utf8(raw).ok()?.trim_ascii().trim_end_matches(';').trim_ascii_end();
+    let body = alias::expand(source)?;
     let mut v = if let Some((r, "")) = reference(&body) {
         let (owner, field) = field(p, layer, h, r)?;
         if !position || field.kind != craft_aep::ParamKind::Point {
@@ -344,7 +504,8 @@ pub(super) fn vector_source<'f, 'a>(
                 return None;
             }
             read(p, layer, h, r)
-        })?
+        })
+        .or_else(|| vector_expr::resolve(p, layer, h, &body, base, position))?
     };
     if v.is_empty() || v.iter().any(|(_, xy)| xy.iter().any(|a| !a.is_finite() || a.abs() > if position { 100000. } else { 1000. })) {
         return None;
@@ -358,6 +519,9 @@ pub(super) fn vector_source<'f, 'a>(
 pub(super) fn apply<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader, scan: &mut Inspection, spatial_only: bool) {
     if !formula::zero_clock(h) || !(scan.skipped_parent_expression || scan.skipped_animation) {
         return;
+    }
+    for position in [true, false] {
+        let _ = vector_expr::diagnostics(p, layer, h, position, scan);
     }
     if scan.position.is_empty()
         && let Some(track) = vector(p, layer, h, "ADBE Position")
@@ -512,4 +676,45 @@ fn group_opacity_units_need_an_unambiguous_range() {
     assert_eq!(ramp, [(0, 0.), (20, 0.25), (50, 1.)]);
     assert!(opacity_units(&mut [(0, 12.)]).is_none());
     assert!(opacity_units(&mut [(0, f64::NAN)]).is_none());
+}
+
+#[test]
+fn implicit_color_owner_uses_the_source_item_name() -> Result<(), crate::composition::Reason> {
+    use crate::composition::Reason;
+    let Some(dir) = craft_testkit::corpus::pinned(Some("CRAFT_MOGRT_NATIVE"), include_str!("../../tests/it/native.tsv")) else {
+        return Ok(());
+    };
+    let data = std::fs::read(dir.join("Export4/Native27.mogrt")).map_err(|_| Reason::Graph)?;
+    let report = crate::read(data.into(), &crate::Options::default()).map_err(|_| Reason::Graph)?;
+    let Some(crate::Project::Aep { bytes, .. }) = &report.template.project else { return Err(Reason::Graph) };
+    // Clear the layer name only in memory so the source name must resolve.
+    let mut raw = bytes.to_vec();
+    let locate = |input: &[u8]| {
+        let file = craft_aep::parse(input).ok()?;
+        let p = Project::new(&file)?;
+        let (id, comps) = super::graph::index(&p, &report.template)?;
+        let l = comps.get(&id)?.layers().find(|l| p.layer_source(l).and_then(|s| s.comp()).is_some())?;
+        let owner = l.header()?.id;
+        let name = p.layer_source(&l)?.display_name()?;
+        let region = l
+            .chunk()
+            .child(b"Utf8")
+            .and_then(|v| v.bytes())
+            .filter(|v| !v.is_empty())
+            .map(|s| (s.as_ptr() as usize - input.as_ptr() as usize, s.len()));
+        Some((id, owner, name, region))
+    };
+    let (id, owner, name, region) = locate(&raw).ok_or(Reason::Graph)?;
+    if let Some((start, len)) = region {
+        raw[start..start + len].fill(0);
+    }
+    let file = craft_aep::parse(&raw).map_err(|_| Reason::Graph)?;
+    let p = Project::new(&file).ok_or(Reason::Graph)?;
+    let (_, comps) = super::graph::index(&p, &report.template).ok_or(Reason::Graph)?;
+    let comp = comps.get(&id).ok_or(Reason::Graph)?;
+    let layer = selected_layer(&p, comp, Pick::Name(&name)).map_err(|_| Reason::Graph)?;
+    assert!(layer.name().is_none());
+    assert_eq!(layer.header().ok_or(Reason::Graph)?.id, owner);
+    assert!(selected_layer(&p, comp, Pick::Name("Not this layer")).is_err());
+    Ok(())
 }
