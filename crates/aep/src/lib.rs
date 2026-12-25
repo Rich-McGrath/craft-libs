@@ -50,7 +50,7 @@ pub use chunk::{AepFile, Body, Chunk, LIST, NESTED_IDS, Walk};
 pub use effects::{DefinitionSource, Effect, EffectDefinitions, EffectParam, LayerRef, ParamKind, ParamValue, Pard};
 pub use error::AepError;
 pub use footage::{Footage, PsdLayer, SequenceInfo};
-pub use gradient::gradient_status;
+pub use gradient::{gradient_channels, gradient_status, gradient_stops};
 pub use grid::{Grid, grid};
 pub use header::{BlendMode, CompHeader, LayerHeader, LayerType, LightType, Quality, Rational, Renderer};
 pub use index::{Draft, Node, NodeWalk, Nodes, Root, TreeIndex};

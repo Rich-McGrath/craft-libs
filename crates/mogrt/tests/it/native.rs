@@ -420,3 +420,36 @@ fn graphic_projection_keeps_verified_plates_in_source_order() {
     let ids = |x: &craft_mogrt::composition::Composition| x.layers.iter().map(|l| (l.composition, l.id)).collect::<Vec<_>>();
     assert_eq!(ids(&c), ids(&all));
 }
+
+#[test]
+fn original_gradient_calibration_separates_color_and_transparency() {
+    let Some(dir) = corpus::pinned(Some("CRAFT_MOGRT_GRADIENT"), include_str!("gradients.tsv")) else { return };
+    for name in ["Control67", "Prism67", "Alpha67"] {
+        let bytes = std::fs::read(dir.join(format!("{name}.mogrt"))).unwrap();
+        let r = read(bytes.into(), &Options::default()).unwrap();
+        let c = craft_mogrt::composition::graphic_tracks_with_metrics(&r, |_, _, _, _| None).unwrap();
+        let shape = c.layers.iter().find(|l| l.vector_gradient().is_some()).unwrap();
+        let (radial, start, end, rgb) = shape.vector_gradient().unwrap();
+        assert!(!radial);
+        assert_eq!(end[0] - start[0], 1600.);
+        if name == "Control67" {
+            assert_eq!(shape.vector_gradient_status(), Some("gradient_default"));
+            assert_eq!(rgb.len(), 2);
+            continue;
+        }
+        assert_eq!(rgb.len(), 4);
+        assert_eq!(rgb[0].1, [1., 0., 0., 1.]);
+        assert_eq!(rgb[1].1, [0., 1., 0., 1.]);
+        assert_eq!(rgb[3].1, [0., 0., 1., 1.]);
+        assert!((rgb[2].1[1] - 149. / 255.).abs() < 1e-6);
+        let alpha = shape.vector_alpha_stops();
+        assert_eq!(alpha.len(), 4);
+        let positions = if name == "Alpha67" { [0., 0.23, 0.70, 1.] } else { [0., 0.40, 0.65, 1.] };
+        let levels = if name == "Alpha67" { [1., 0.6, 0.25, 0.75] } else { [1.; 4] };
+        for i in 0..4 {
+            assert!((rgb[i].0 - [0., 0.40, 0.65, 1.][i]).abs() < 1e-6);
+            assert!((alpha[i].0 - positions[i]).abs() < 1e-6);
+            assert!((alpha[i].1 - levels[i]).abs() < 1e-6);
+        }
+    }
+}

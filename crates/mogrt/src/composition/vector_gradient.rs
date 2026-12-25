@@ -11,6 +11,10 @@ impl Layer {
         let (radial, start, end, stops, ..) = self.literal.vector_gradient.as_ref()?;
         Some((*radial, *start, *end, stops))
     }
+    /// Authored transparency stops in gradient coordinates, independent of RGB.
+    pub fn vector_alpha_stops(&self) -> &[(f64, f32)] {
+        self.literal.vector_gradient.as_ref().map_or(&[], |g| g.6.as_slice())
+    }
     /// Availability of authored color records for this specific shape.
     pub fn vector_gradient_status(&self) -> Option<&'static str> {
         self.literal.vector_gradient.as_ref().map(|g| g.5)
@@ -255,7 +259,21 @@ pub(in crate::composition) fn read<'f, 'a>(
     };
     tags.insert("gradient_geometry");
     tags.insert(if radial { "gradient_radial" } else { "gradient_linear" });
-    Ok((radial, a, b, default_stops(status), opacity, status))
+    let (colors, alpha) = if status == "gradient_stored" {
+        match craft_aep::gradient_channels(props) {
+            Ok(channels) => {
+                tags.insert("gradient_channels_verified");
+                channels
+            }
+            Err(code) => {
+                tags.insert(code);
+                (vec![], vec![])
+            }
+        }
+    } else {
+        (default_stops(status), vec![])
+    };
+    Ok((radial, a, b, colors, opacity, status, alpha))
 }
 
 #[test]

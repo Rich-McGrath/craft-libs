@@ -511,7 +511,7 @@ impl Remap {
 
 pub type GradientStops = Vec<(f64, [f32; 4])>;
 // Radial, start, end, stops, opacity and provenance of the color record.
-pub type VectorGradient = (bool, [f64; 2], [f64; 2], GradientStops, f64, &'static str);
+pub type VectorGradient = (bool, [f64; 2], [f64; 2], GradientStops, f64, &'static str, Vec<(f64, f32)>);
 
 pub type RadialRamp = ([f32; 4], [f32; 4], [f64; 2], f64);
 

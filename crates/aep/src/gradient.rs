@@ -56,6 +56,182 @@ pub fn gradient_status(group: PropGroup<'_, '_>) -> &'static str {
     }
 }
 
+// Prism67 original SVG -> AE shape conversion, paired with Keyed67. The
+// GCky count alone does not distinguish a static value from a single key.
+use craft_xml::{El, Limits, Options};
+type Read<T> = Result<T, &'static str>;
+const SHAPE: &str = "gradient_schema";
+const LIMIT: usize = 64;
+
+/// Static, straight RGBA stops in source space. Unsupported records are
+/// errors, including driven gradients and non-linear stop midpoints.
+pub fn gradient_stops(group: PropGroup<'_, '_>) -> Result<Vec<(f64, [f32; 4])>, &'static str> {
+    let (color, alpha, positions) = read(group)?;
+    Ok(positions
+        .into_iter()
+        .map(|x| {
+            let [r, g, b, _] = sample(&color, x);
+            let [a] = sample(&alpha, x);
+            (x, [r as f32, g as f32, b as f32, a as f32])
+        })
+        .collect())
+}
+
+/// Authored color and opacity stops, in that order, before interpolation.
+/// Alpha67 independently varies the opacity stop offsets and values.
+pub fn gradient_channels(group: PropGroup<'_, '_>) -> Result<(Vec<(f64, [f32; 4])>, Vec<(f64, f32)>), &'static str> {
+    let (color, alpha, _) = read(group)?;
+    Ok((color.into_iter().map(|(x, c)| (x, c.map(|v| v as f32))).collect(), alpha.into_iter().map(|(x, [v])| (x, v as f32)).collect()))
+}
+
+type Channels = (Vec<(f64, [f64; 4])>, Vec<(f64, [f64; 1])>, Vec<f64>);
+fn read(group: PropGroup<'_, '_>) -> Read<Channels> {
+    let status = gradient_status(group);
+    if status != "gradient_stored" {
+        return Err(status);
+    }
+    let Some(PropNode::Other(node)) = group.get(COLORS) else { return Err(SHAPE) };
+    let mut chunks = node.children();
+    let prop = chunks.next().and_then(crate::Property::from_chunk).ok_or(SHAPE)?;
+    let header = prop.header().filter(|v| v.len() == 124).ok_or(SHAPE)?;
+    if prop.is_animated() || header[68] != 0 || header[120] != 0 || prop.chunk().child(b"Utf8").is_some() {
+        return Err("gradient_driven");
+    }
+    let mut fields = prop.chunk().children();
+    for id in [b"tdsb", b"tdsn", b"tdb4", b"cdat"] {
+        if !fields.next().is_some_and(|c| c.is(id)) {
+            return Err(SHAPE);
+        }
+    }
+    if fields.next().is_some()
+        || prop.dims() != Some(1)
+        || prop.flags() != Some(1)
+        || prop.chunk().child(b"cdat").and_then(|c| c.bytes()) != Some(&[0, 0, 0, 0])
+    {
+        return Err(SHAPE);
+    }
+    let record = chunks.next().filter(|v| v.is_list(b"GCky")).ok_or(SHAPE)?;
+    let mut data = record.children();
+    let xml = data.next().filter(|n| n.is(b"Utf8")).and_then(|n| n.bytes()).ok_or(SHAPE)?;
+    if chunks.next().is_some() || data.next().is_some() {
+        return Err("gradient_duplicate");
+    }
+    decode(xml)
+}
+
+fn children<'a>(el: &'a El, tag: &str) -> Read<Vec<&'a El>> {
+    if el.name != tag || !el.attrs.is_empty() {
+        return Err(SHAPE);
+    }
+    el.children
+        .iter()
+        .map(|n| match n {
+            craft_xml::Node::El(v) => Ok(v),
+            _ => Err(SHAPE),
+        })
+        .collect()
+}
+
+fn leaf<'a>(el: &'a El, tag: &str) -> Read<&'a str> {
+    let [craft_xml::Node::Text(text)] = el.children.as_slice() else { return Err(SHAPE) };
+    if el.name != tag || (!el.attrs.is_empty() && tag != "int") {
+        return Err(SHAPE);
+    }
+    Ok(text)
+}
+
+fn pair<'a>(el: &'a El, name: &str) -> Read<&'a El> {
+    let entries = children(el, "prop.pair")?;
+    let [key, value] = entries.as_slice() else { return Err(SHAPE) };
+    if leaf(key, "key")? != name {
+        return Err(SHAPE);
+    }
+    Ok(value)
+}
+
+fn ramp<const N: usize>(el: &El, key: &str) -> Read<Vec<(f64, [f64; N])>> {
+    let lists = children(el, "prop.list")?;
+    let [list, size] = lists.as_slice() else { return Err(SHAPE) };
+    let size = pair(size, "Stops Size")?;
+    if size.attrs.len() != 2 || size.attr("type") != Some("unsigned") || size.attr("size") != Some("32") {
+        return Err(SHAPE);
+    }
+    let count = leaf(size, "int")?.parse::<usize>().map_err(|_| SHAPE)?;
+    let entries = children(pair(list, "Stops List")?, "prop.list")?;
+    if !(2..=LIMIT).contains(&count) || entries.len() != count {
+        return Err("gradient_count");
+    }
+    let mut stops = Vec::with_capacity(count);
+    let mut last = -1.;
+    for (index, stop) in entries.iter().enumerate() {
+        let props = children(pair(stop, &format!("Stop-{index}"))?, "prop.list")?;
+        let [prop] = props.as_slice() else { return Err(SHAPE) };
+        let array = children(pair(prop, key)?, "array")?;
+        let [kind, values @ ..] = array.as_slice() else { return Err(SHAPE) };
+        let types = children(kind, "array.type")?;
+        if types.len() != 1 || !children(types[0], "float")?.is_empty() || values.len() != N + 2 {
+            return Err(SHAPE);
+        }
+        let nums = values
+            .iter()
+            .map(|v| leaf(v, "float")?.parse::<f64>().ok().filter(|x| (0.0..=1.).contains(x)).ok_or("gradient_range"))
+            .collect::<Read<Vec<_>>>()?;
+        if nums[0] <= last {
+            return Err("gradient_order");
+        }
+        if nums[1] != 0.5 {
+            return Err("gradient_midpoint");
+        }
+        last = nums[0];
+        stops.push((last, nums[2..].try_into().map_err(|_| SHAPE)?));
+    }
+    Ok(stops)
+}
+
+fn sample<const N: usize>(stops: &[(f64, [f64; N])], x: f64) -> [f64; N] {
+    let i = stops.partition_point(|s| s.0 < x);
+    if i == 0 || i == stops.len() {
+        return stops[i.min(stops.len() - 1)].1;
+    }
+    let (l, a) = stops[i - 1];
+    let (r, b) = stops[i];
+    std::array::from_fn(|k| a[k] + (b[k] - a[k]) * ((x - l) / (r - l)))
+}
+
+fn decode(xml: &[u8]) -> Read<Channels> {
+    let options = Options {
+        doctype: craft_xml::Doctype::Reject,
+        drop_blank_text: true,
+        limits: Limits { max_input: 65536, max_depth: 20, max_nodes: 8192, max_elements: 4096, max_attrs: 2, max_attrs_total: 5 },
+        ..Default::default()
+    }
+    .strict();
+    let root = options.parse(xml).map_err(|_| "gradient_xml")?;
+    if root.name != "prop.map" || root.attrs.len() != 1 || root.attr("version") != Some("4") {
+        return Err(SHAPE);
+    }
+    let [craft_xml::Node::El(list)] = root.children.as_slice() else { return Err(SHAPE) };
+    let main = children(list, "prop.list")?;
+    let [data, version] = main.as_slice() else { return Err(SHAPE) };
+    if leaf(pair(version, "Gradient Colors")?, "string")? != "1.0" {
+        return Err(SHAPE);
+    }
+    let parts = children(pair(data, "Gradient Color Data")?, "prop.list")?;
+    let [alpha, color] = parts.as_slice() else { return Err(SHAPE) };
+    let alpha = ramp::<1>(pair(alpha, "Alpha Stops")?, "Stops Alpha")?;
+    let color = ramp::<4>(pair(color, "Color Stops")?, "Stops Color")?;
+    if color.iter().any(|(_, v)| v[3] != 1.) {
+        return Err("gradient_color_alpha");
+    }
+    let mut positions: Vec<_> = alpha.iter().map(|v| v.0).chain(color.iter().map(|v| v.0)).collect();
+    positions.sort_by(f64::total_cmp);
+    positions.dedup();
+    if positions.len() > LIMIT {
+        return Err("gradient_count");
+    }
+    Ok((color, alpha, positions))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,5 +283,71 @@ mod tests {
         assert_eq!(status(vec![name(COLORS), record(), end()]), Some("gradient_stored"));
         assert_eq!(status(vec![name(COLORS), Chunk::list(*b"????", vec![]), end()]), Some("gradient_unknown"));
         assert_eq!(status(vec![name(COLORS), record(), name(COLORS), record(), end()]), Some("gradient_duplicate"));
+    }
+
+    fn xml() -> String {
+        fn kv(key: &str, value: &str) -> String {
+            format!("<prop.pair><key>{key}</key>{value}</prop.pair>")
+        }
+        fn stops(kind: &str, data: &[&[f64]]) -> String {
+            let mut rows = String::new();
+            for (i, row) in data.iter().enumerate() {
+                let nums: String = row.iter().map(|v| format!("<float>{v}</float>")).collect();
+                let arr = format!("<array><array.type><float/></array.type>{nums}</array>");
+                let prop = kv(&format!("Stops {kind}"), &arr);
+                rows += &kv(&format!("Stop-{i}"), &format!("<prop.list>{prop}</prop.list>"));
+            }
+            let body = kv("Stops List", &format!("<prop.list>{rows}</prop.list>"));
+            let count = kv("Stops Size", &format!("<int type='unsigned' size='32'>{}</int>", data.len()));
+            kv(&format!("{kind} Stops"), &format!("<prop.list>{body}{count}</prop.list>"))
+        }
+        let a = stops("Alpha", &[&[0., 0.5, 1.], &[0.25, 0.5, 0.75], &[1., 0.5, 0.]]);
+        let c = stops("Color", &[&[0., 0.5, 1., 0., 0., 1.], &[1., 0.5, 0., 0., 1., 1.]]);
+        let data = kv("Gradient Color Data", &format!("<prop.list>{a}{c}</prop.list>"));
+        let version = kv("Gradient Colors", "<string>1.0</string>");
+        format!("<prop.map version='4'><prop.list>{data}{version}</prop.list></prop.map>")
+    }
+
+    fn group(animated: bool) -> Chunk<'static> {
+        let mut header = vec![0; 124];
+        header[3] = 1;
+        let last = if animated { Chunk::list(*b"list", vec![]) } else { Chunk::data(*b"cdat", vec![0; 4]) };
+        let prop = Chunk::list(
+            *b"tdbs",
+            vec![Chunk::data(*b"tdsb", 1u32.to_be_bytes().to_vec()), Chunk::data(*b"tdsn", vec![]), Chunk::data(*b"tdb4", header), last],
+        );
+        let key = Chunk::list(*b"GCky", vec![Chunk::data(*b"Utf8", xml().into_bytes())]);
+        Chunk::list(*b"tdgp", vec![name(COLORS), Chunk::list(*b"GCst", vec![prop, key]), end()])
+    }
+
+    #[test]
+    fn independent_alpha_and_single_key_rejection() -> Read<()> {
+        let chunk = group(false);
+        let props = PropGroup::from_chunk(&chunk).ok_or(SHAPE)?;
+        let (color, alpha) = gradient_channels(props)?;
+        assert_eq!(color.len(), 2);
+        assert_eq!(alpha.len(), 3);
+        let stops = gradient_stops(props)?;
+        assert_eq!(stops.len(), 3);
+        assert_eq!(stops[1], (0.25, [0.75, 0., 0.25, 0.75]));
+        let keyed = group(true);
+        assert_eq!(gradient_stops(PropGroup::from_chunk(&keyed).ok_or(SHAPE)?), Err("gradient_driven"));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_unverified_gradient_data() {
+        let text = xml();
+        for broken in [
+            text.replace("0.5", "0.2"),
+            text.replace("0.75", "NaN"),
+            text.replace("0.25", "0"),
+            text.replace("Stop-1", "Stop-0"),
+            text.replace("Stops Color", "Stops Alpha"),
+            format!("<!DOCTYPE x>{text}"),
+            text.repeat(2),
+        ] {
+            assert!(decode(broken.as_bytes()).is_err());
+        }
     }
 }
