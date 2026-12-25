@@ -58,6 +58,10 @@ pub enum Reason {
     ParentMissing,
     ParentCycle,
     ParentTransform,
+    ParentTranslation,
+    ParentRotation,
+    ParentProjection,
+    ParentChannels,
     Parent3D,
     ParentDepth,
     ParentAnchor,
@@ -143,6 +147,10 @@ impl Reason {
             Self::ParentMissing => "parent_missing",
             Self::ParentCycle => "parent_cycle",
             Self::ParentTransform => "parent_transform",
+            Self::ParentTranslation => "parent_translation",
+            Self::ParentRotation => "parent_rotation",
+            Self::ParentProjection => "parent_projection",
+            Self::ParentChannels => "parent_channels",
             Self::Parent3D => "parent_3d",
             Self::ParentDepth => "parent_depth",
             Self::ParentAnchor => "parent_anchor",
@@ -208,6 +216,10 @@ impl From<Reason> for DecodeError {
             | ParentMissing
             | ParentCycle
             | ParentTransform
+            | ParentTranslation
+            | ParentRotation
+            | ParentProjection
+            | ParentChannels
             | Parent3D
             | ParentDepth
             | ParentAnchor

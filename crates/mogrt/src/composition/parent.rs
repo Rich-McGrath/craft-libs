@@ -59,9 +59,6 @@ pub(super) fn apply<'f, 'a>(
         if info.is_adjustment() {
             return Err(R::Adjustment);
         }
-        if info.is_auto_oriented() {
-            return Err(R::ParentTransform);
-        }
         let t = l.transform(h.width.into(), h.height.into()).ok_or(R::ParentTransform)?;
         let units = match info.layer_type {
             LayerType::Av if t.anchor_fraction.source != ValueSource::Keyframed && t.anchor_fraction.value[..2] == [0., 0.] => [1., 1.],
@@ -79,8 +76,10 @@ pub(super) fn apply<'f, 'a>(
         let scan = super::super::literal::parent(l, h, true)?;
         let layers::Axes { width, mut widths, mut keys } = layers::axes(l, &t, true)?;
         let mut pos = layers::linear_keys(l, t.position.source, "ADBE Position", |v| Some([*v.first()?, *v.get(1)?])).ok_or(R::TransformPosition)?;
-        if scan.animated != usize::from(!keys.is_empty()) + usize::from(!pos.is_empty()) + extra.animated() {
-            return Err(R::ParentTransform);
+        let channels = if scan.position.is_empty() { layers::position_count(l, clock, &mut pos) } else { usize::from(!pos.is_empty()) };
+        let accounted = usize::from(!keys.is_empty()) + channels + extra.animated();
+        if scan.animated < accounted {
+            return Err(R::ParentChannels);
         }
         if scan.animated > 0 && (info.stretch_den == 0 || u32::try_from(info.stretch).ok() != Some(info.stretch_den)) {
             return Err(R::Timing);
@@ -95,11 +94,10 @@ pub(super) fn apply<'f, 'a>(
         }
         if let Some(first) = scan.position.first() {
             origin = [first.1[0], first.1[1], 0.];
-            pos = scan.position;
+            pos.clone_from(&scan.position);
         }
         for layer in output.iter_mut() {
-            layer.literal.skipped_parent_expression |= scan.skipped_parent_expression;
-            layer.literal.skipped_animation |= scan.skipped_animation;
+            layer.literal.inherit(&scan, scan.animated > accounted, info.is_auto_oriented(), false);
             let m = super::sampled::Motion {
                 anchor,
                 anchors: &extra.anchors,
@@ -118,11 +116,11 @@ pub(super) fn apply<'f, 'a>(
                 m.apply(layer, h.time_base, duration)?;
                 continue;
             }
-            project(layer, anchor, origin, keys.first().map_or(t.scale_percent.value[1], |k| k.1), &keys).ok_or(R::ParentTransform)?;
+            project(layer, anchor, origin, keys.first().map_or(t.scale_percent.value[1], |k| k.1), &keys).ok_or(R::ParentProjection)?;
             if rotation != 0. {
-                rotate(layer, origin, rotation).ok_or(R::ParentTransform)?;
+                rotate(layer, origin, rotation).ok_or(R::ParentRotation)?;
             }
-            translate(layer, origin, &pos).ok_or(R::ParentTransform)?;
+            translate(layer, origin, &pos).ok_or(R::ParentTranslation)?;
         }
         let Some(next) = info.parent_id else { return Ok(()) };
         id = next;

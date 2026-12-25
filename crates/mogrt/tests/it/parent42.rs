@@ -73,6 +73,7 @@ fn unsupported_parent_expression_preserves_authored_keys_and_distinct_visibility
         assert!(!first.omitted_parent_expression());
         assert_eq!(second.omitted_parent_expression(), skip);
         if skip {
+            assert!(second.omitted_channels().contains(&"scale"));
             assert_eq!(text_projection_summary(&report).values().next(), Some(&"projected_without_parent_expression"));
         }
     }
@@ -129,6 +130,7 @@ fn amend(c: &mut Chunk<'static>, source: &Chunk<'static>, case: &str) -> bool {
     h[39] &= !1;
     match case {
         "parent_3d" => h[38] |= 4,
+        "oriented" => h[38] |= 0x40,
         "parent_cycle" => h[132..136].copy_from_slice(&child[0..4]),
         _ => {}
     }
@@ -140,7 +142,7 @@ fn amend(c: &mut Chunk<'static>, source: &Chunk<'static>, case: &str) -> bool {
 fn project_spatial_parenting_and_signed_layer_starts() {
     let Some(dir) = craft_testkit::corpus::pinned(Some("CRAFT_MOGRT_NATIVE"), include_str!("native.tsv")) else { return };
     let original = read(std::fs::read(dir.join("Export4/Native27.mogrt")).unwrap().into(), &Options::default()).unwrap();
-    for case in ["parent_missing", "parent_cycle", "parent_3d", "null", "early", "late"] {
+    for case in ["parent_missing", "parent_cycle", "parent_3d", "null", "oriented", "early", "late"] {
         let mut r = original.clone();
         let Some(Project::Aep { bytes, .. }) = &mut r.template.project else { panic!() };
         let mut f = craft_aep::parse(bytes).unwrap().into_owned();
@@ -157,6 +159,10 @@ fn project_spatial_parenting_and_signed_layer_starts() {
         let tracks = text_tracks(&r).unwrap_or_else(|| panic!("{case} {summary:?}"));
         let l = &tracks.layers[0];
         match case {
+            "oriented" => {
+                assert!(l.omitted_channels().contains(&"orientation"));
+                assert_eq!(l.positions, [(0, [1240., 540.]), (152576, [1170., 540.])]);
+            }
             "null" => assert_eq!(l.positions, [(0, [1240., 540.]), (152576, [1170., 540.])]),
             "late" => {
                 assert_eq!(l.visible_time_range(), Some((30720, 153600)));

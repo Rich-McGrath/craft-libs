@@ -72,6 +72,24 @@ pub(super) fn affine(raw: &[u8]) -> Option<(f64, f64)> {
     None
 }
 
+// Only source-independent categories cross the diagnostic boundary.
+const CHANNELS: [&str; 9] = ["scale", "rotation", "opacity", "anchor", "position", "timing", "effect", "orientation", "unknown"];
+const EFFECT: u16 = 1 << 6;
+
+impl Inspection {
+    /// Omitted animation categories. No source labels or expression data.
+    pub(super) fn omitted_channels(&self) -> Vec<&'static str> {
+        let mut bits = self.omissions;
+        if self.skipped_effects {
+            bits |= EFFECT;
+        }
+        if self.skipped_animation && bits == 0 {
+            bits |= 1 << 8;
+        }
+        CHANNELS.into_iter().enumerate().filter_map(|(i, v)| (bits & (1 << i) != 0).then_some(v)).collect()
+    }
+}
+
 #[derive(Default, Debug)]
 pub(super) struct Inspection {
     pub width: Option<f64>,
@@ -79,6 +97,7 @@ pub(super) struct Inspection {
     pub skipped_matte: bool,
     pub skipped_animation: bool,
     pub skipped_parent_expression: bool,
+    omissions: u16,
     pub visible_time_range: Option<(i32, i32)>,
     pub animated: usize,
     pub position: formula::Motion,
@@ -92,6 +111,22 @@ pub(super) struct Inspection {
     pub rotation_rate: f64,
 }
 
+impl Inspection {
+    pub fn inherit(&mut self, parent: &Self, extra: bool, oriented: bool, effects: bool) {
+        self.skipped_parent_expression |= parent.skipped_parent_expression;
+        self.skipped_animation |= parent.skipped_animation || parent.skipped_effects || extra || oriented || effects;
+        self.omissions |= parent.omissions;
+        if parent.skipped_effects || effects {
+            self.omissions |= EFFECT;
+        }
+        if oriented {
+            self.omissions |= 1 << 7;
+        }
+        if extra || (parent.skipped_animation && parent.omissions == 0) {
+            self.omissions |= 1 << 8;
+        }
+    }
+}
 pub(super) fn scan(layer: Layer<'_, '_>, leaf: bool, partial: bool, dependent: bool, comp: &CompHeader) -> Option<Inspection> {
     let mut reason = R::Expression;
     inspect(layer, leaf, partial, dependent, comp, false, &mut reason)
@@ -343,6 +378,15 @@ fn inspect(
             if !remap && !transform_only && protected_depth.is_none() {
                 return None;
             }
+            let bit = if remap {
+                5
+            } else {
+                ["ADBE Scale", "ADBE Rotate Z", "ADBE Opacity", "ADBE Anchor Point", "ADBE Position"]
+                    .iter()
+                    .position(|name| is_target(name).is_some())
+                    .unwrap_or(8)
+            };
+            result.omissions |= 1 << bit;
             result.skipped_parent_expression = true;
         }
     }

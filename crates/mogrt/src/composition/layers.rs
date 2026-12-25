@@ -76,6 +76,54 @@ pub(super) fn linear_keys<T>(
     super::curves::keys(p, convert)
 }
 
+// Use only two explicit scalar followers with a common clock. A static
+// main channel on its own is never evidence of separated dimensions.
+pub(super) fn position_count(layer: craft_aep::Layer<'_, '_>, clock: u32, pos: &mut super::formula::Motion) -> usize {
+    if !pos.is_empty() {
+        return 1;
+    }
+    let axis = |name| {
+        let PropNode::Property(p) = layer.properties()?.find(&["ADBE Transform Group", name])? else { return None };
+        if p.dims() != Some(1) || p.expression_enabled() == Some(true) {
+            return None;
+        }
+        if p.is_animated() {
+            if p.time_scale() != Some(clock) || clock == 0 {
+                return None;
+            }
+            Some((super::curves::keys(p, |v| v.first().copied())?, 1))
+        } else {
+            let n = *p.static_value()?.first()?;
+            (n.abs() <= 100_000.).then(|| (vec![(0, n)], 0))
+        }
+    };
+    let (Some((x, i)), Some((y, j))) = (axis("ADBE Position_0"), axis("ADBE Position_1")) else { return 0 };
+    if i + j == 0 {
+        return 0;
+    }
+    let Some(track) = join_positions(&x, &y) else { return 0 };
+    *pos = track;
+    i + j
+}
+
+fn join_positions(x: &[(i32, f64)], y: &[(i32, f64)]) -> Option<super::formula::Motion> {
+    let mut times = x.iter().chain(y).map(|k| k.0).collect::<Vec<_>>();
+    times.sort_unstable();
+    times.dedup();
+    if x.is_empty() || y.is_empty() || times.len() > 512 {
+        return None;
+    }
+    let sample = |a: &[(i32, f64)], t: i32| {
+        let i = a.partition_point(|k| k.0 < t);
+        match (a[..i].last(), a.get(i)) {
+            (Some((u, m)), Some((v, n))) => m + (n - m) * (f64::from(t) - f64::from(*u)) / (f64::from(*v) - f64::from(*u)),
+            (Some(k), _) | (_, Some(k)) => k.1,
+            _ => 0.,
+        }
+    };
+    Some(times.into_iter().map(|t| (t, [sample(x, t), sample(y, t)])).collect())
+}
+
 pub(super) struct Axes {
     pub width: Option<f64>,
     pub widths: Vec<(i32, f64)>,
@@ -204,7 +252,13 @@ pub(super) fn convert(
     let mut opacities =
         linear_keys(layer, tr.opacity_percent.source, "ADBE Opacity", |v| v.first().filter(|x| (0.0..=1.).contains(*x)).map(|x| x * 100.))
             .ok_or(R::Animation)?;
-    let accounted = mask_curves + [anchors.len(), keys.len(), positions.len(), rotations.len(), opacities.len()].iter().filter(|n| **n > 0).count();
+    let position_channels = if partial && literal.position.is_empty() {
+        position_count(layer, comp.time_base.timescale, &mut positions)
+    } else {
+        usize::from(!positions.is_empty())
+    };
+    let accounted =
+        mask_curves + position_channels + [anchors.len(), keys.len(), rotations.len(), opacities.len()].iter().filter(|n| **n > 0).count();
     if animated != accounted {
         if !partial || animated < accounted || layer.source_text_property().is_some_and(|p| p.is_animated()) {
             return Err(R::Animation);
@@ -315,4 +369,17 @@ pub(super) fn convert(
         super::graph::anchor_text(&mut result, anchor, &anchors, comp.time_base, duration)?;
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod position_tests {
+    #[test]
+    fn separated_axes_preserve_both_knots_and_hold_their_endpoints() {
+        let x = [(20, 20.), (40, 80.)];
+        let y = [(10, 0.), (30, 40.), (50, 20.)];
+        assert_eq!(super::join_positions(&x, &y).unwrap(), [(10, [20., 0.]), (20, [20., 20.]), (30, [50., 40.]), (40, [80., 30.]), (50, [80., 20.])]);
+        assert!(super::join_positions(&x, &[]).is_none());
+        let huge = (0..513).map(|i| (i, 1.)).collect::<Vec<_>>();
+        assert!(super::join_positions(&x, &huge).is_none());
+    }
 }

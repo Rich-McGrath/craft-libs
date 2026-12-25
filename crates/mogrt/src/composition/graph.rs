@@ -275,20 +275,21 @@ fn visit(
                 v.first().filter(|x| (0.0..=1.).contains(*x)).map(|x| x * 100.)
             })
             .ok_or(R::TransformOpacity)?;
+            let channels = if partial && scan.position.is_empty() {
+                layers::position_count(layer, h.time_base.timescale, &mut positions)
+            } else {
+                usize::from(!positions.is_empty())
+            };
             timing::shift(layer, h.time_base.timescale, window.delay, &mut [&mut widths, &mut keys, &mut authored_fades], &mut positions)?;
-            if scan.animated
-                != usize::from(!keys.is_empty())
-                    + usize::from(!positions.is_empty())
-                    + usize::from(!authored_fades.is_empty())
-                    + usize::from(window.remap)
-                    + extra.animated()
-            {
+            let accounted =
+                usize::from(!keys.is_empty()) + channels + usize::from(!authored_fades.is_empty()) + usize::from(window.remap) + extra.animated();
+            if scan.animated < accounted || (!partial && scan.animated != accounted) {
                 return Err(R::TransformChannels);
             }
             let layers::Axes { width, widths, keys } = layers::expression_axes(&scan, layers::Axes { width, widths, keys });
             let rotation = parent::expression_angles(&scan, &mut extra, t.rotation_degrees.value, &h)?;
             let inherited = scan.opacity.or_else(|| authored_fades.first().map(|k| k.1)).unwrap_or(t.opacity_percent.value);
-            let mut fades = if authored_fades.is_empty() { scan.opacity_keys } else { authored_fades };
+            let mut fades = if authored_fades.is_empty() { scan.opacity_keys.clone() } else { authored_fades };
             if scan.opacity_rate != 0. {
                 if !super::formula::zero_clock(&h) || duration.den <= 0 {
                     return Err(R::ParentExpression);
@@ -311,14 +312,13 @@ fn visit(
             }
             if let Some(first) = scan.position.first() {
                 origin = [first.1[0], first.1[1], 0.];
-                positions = scan.position;
+                positions.clone_from(&scan.position);
             }
             let a = t.anchor_px(nh.width.into(), nh.height.into());
             let child_scope = Scope { duration: window.source, ..scope };
             for mut l in visit(p, comps, child, seen, depth + 1, child_scope)? {
                 window.apply(&mut l)?;
-                l.literal.skipped_parent_expression |= scan.skipped_parent_expression;
-                l.literal.skipped_animation |= scan.skipped_animation || scan.skipped_effects || (partial && !layer.effects().is_empty());
+                l.literal.inherit(&scan, scan.animated > accounted, partial && info.is_auto_oriented(), partial && !layer.effects().is_empty());
                 let m = sampled::Motion {
                     anchor: a,
                     anchors: &extra.anchors,
