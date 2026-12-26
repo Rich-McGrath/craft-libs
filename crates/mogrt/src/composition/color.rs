@@ -26,6 +26,14 @@ impl Layer {
         self.literal.glow_sources
     }
 
+    /// Controller, original color and midtone contributions to flat fill and stroke.
+    pub fn midtone(&self) -> Option<(Source, Color, [f32; 2])> {
+        self.literal.midtone
+    }
+    /// Linked solid overlay RGB. Its opacity belongs to the style.
+    pub fn overlay_source(&self) -> Option<Source> {
+        self.literal.overlay_source
+    }
     /// Exact source identities for unmixed ramp endpoints.
     pub fn ramp_sources(&self) -> [Option<(u32, u32, usize, usize)>; 2] {
         self.literal.ramp_sources
@@ -252,6 +260,10 @@ enum Filter {
     Tritone(Paint, Paint, Paint, f32),
 }
 
+fn mid_weight([r, g, b, _]: Color) -> f32 {
+    let y = if r == g && g == b { r } else { (0.299 * r + 0.587 * g + 0.114 * b).clamp(0., 1.) };
+    1. - (2. * y - 1.).abs()
+}
 fn mix(a: Paint, b: Paint, w: f32) -> Paint {
     if w == 0. {
         return a;
@@ -475,7 +487,7 @@ fn animator_color(ctx: &Context<'_, '_, '_>, animators: craft_aep::PropGroup<'_,
 }
 // aep-format §3.12b, cases 950–960 and 988. The switch is the group
 // itself. An absent child called "enabled" is normal in this layout.
-fn shape_overlay(ctx: &Context<'_, '_, '_>, g: craft_aep::PropGroup<'_, '_>) -> Result<(Color, &'static str), &'static str> {
+fn shape_overlay(ctx: &Context<'_, '_, '_>, g: craft_aep::PropGroup<'_, '_>) -> Result<(Paint, &'static str), &'static str> {
     use craft_aep::PropNode::Property;
     let scalar = |key, default| match g.get(key) {
         None => Some(default),
@@ -501,18 +513,18 @@ fn shape_overlay(ctx: &Context<'_, '_, '_>, g: craft_aep::PropGroup<'_, '_>) -> 
     if prop.is_animated() {
         return Err("shape_overlay_keys");
     }
-    let mut color = if prop.expression_enabled() == Some(true) {
-        ctx.formula_color(&prop.expression().ok_or("shape_overlay_expression")?).map_err(|_| "shape_overlay_expression")?.0
+    let (mut color, source) = if prop.expression_enabled() == Some(true) {
+        ctx.formula_color(&prop.expression().ok_or("shape_overlay_expression")?).map_err(|_| "shape_overlay_expression")?
     } else {
         let values = prop.static_value().ok_or("shape_overlay_unknown")?;
         let [_, r, g, b] = values.as_slice() else { return Err("shape_overlay_unknown") };
-        [(*r / 255.) as f32, (*g / 255.) as f32, (*b / 255.) as f32, 1.]
+        ([(*r / 255.) as f32, (*g / 255.) as f32, (*b / 255.) as f32, 1.], None)
     };
     color[3] = (alpha / 100.) as f32;
     if !color.iter().all(|x| (0.0..=1.).contains(x)) {
         return Err("shape_overlay_range");
     }
-    Ok((color, mode))
+    Ok(((color, source), mode))
 }
 fn text_ramp(g: craft_aep::PropGroup<'_, '_>) -> Result<(literal::GradientStops, [f64; 7]), &'static str> {
     let mut stops = craft_aep::style_gradient_stops(g)?;
@@ -620,8 +632,12 @@ fn style_tags(ctx: &Context<'_, '_, '_>, owner: craft_aep::Layer<'_, '_>, items:
                             continue;
                         }
                         match shape_overlay(ctx, g) {
-                            Ok(result) => {
-                                item.literal.vector_overlay = Some(result);
+                            Ok(((color, source), mode)) => {
+                                item.literal.vector_overlay = Some((color, mode));
+                                item.literal.overlay_source = source;
+                                if source.is_some() {
+                                    item.literal.fx_channels.insert("overlay_direct_link");
+                                }
                                 item.literal.fx_channels.insert("shape_overlay_projected");
                             }
                             Err(tag) => {
@@ -895,6 +911,15 @@ pub(in super::super) fn project<'f, 'a>(
                     (Err(reason), _) => *reason,
                     (Ok(f), Content::Rectangle { fill, stroke, .. }) if direct && item.literal.fx_channels.contains("vector_plate") => {
                         if let Filter::Tritone(a, b, c, w) = f {
+                            let weights = [mid_weight(*fill) * w, mid_weight(*stroke) * w];
+                            item.literal.midtone =
+                                b.1.filter(|_| {
+                                    item.literal.vector_gradient.is_none() && (weights[0] > 0. && fill[3] > 0. || weights[1] > 0. && stroke[3] > 0.)
+                                })
+                                .map(|src| (src, b.0, weights));
+                            if item.literal.midtone.is_some() {
+                                item.literal.fx_channels.insert("tritone_live_mid");
+                            }
                             for (paint, label) in [(a, "tritone_dark_link"), (b, "tritone_mid_link"), (c, "tritone_light_link")] {
                                 if paint.1.is_some_and(|src| (src.0, src.1, src.2) != (id, item.id, slot)) {
                                     item.literal.fx_channels.insert(label);
@@ -1014,6 +1039,8 @@ mod tests {
     use super::{Filter, literal_color};
     #[test]
     fn tritone_preserves_alpha_and_mixes_original() {
+        assert_eq!(mid_weight([0.25; 4]), 0.5);
+        assert_eq!(mid_weight([0.75; 4]), 0.5);
         let source = Some((1, 2, 3, 4));
         let palette = |w| Filter::Tritone(([0., 0., 1., 1.], None), ([1., 0., 0., 1.], source), ([1.; 4], None), w);
         assert_eq!(palette(1.).apply(([0.5; 4], None)).1, source);
