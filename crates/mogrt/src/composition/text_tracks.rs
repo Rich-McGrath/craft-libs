@@ -293,7 +293,7 @@ fn recover(
             let settings = craft_aep::ProjectSettings::read(&file);
             if settings.linearize || settings.blend_linear {
                 for (_, l) in &mut projected {
-                    if l.literal.fx_channels.contains("vector_plate") {
+                    if l.literal.fx_channels.contains("vector_plate") || l.literal.radial.is_some() || l.literal.ramp.is_some() {
                         l.literal.fx_channels.insert("vector_linear_blend");
                     }
                 }
@@ -305,7 +305,7 @@ fn recover(
             if let Channel::FillSource { effect, parameter } = t.channel
                 && layers.iter().any(|l| {
                     let key = Some((t.composition, t.layer, effect, parameter));
-                    l.literal.fill_source == key || l.literal.glow_sources.contains(&key)
+                    l.literal.fill_source == key || l.literal.glow_sources.contains(&key) || l.literal.ramp_sources.contains(&key)
                 })
             {
                 controls.insert(id.clone(), *t);

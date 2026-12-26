@@ -5,7 +5,7 @@ mod alias;
 #[path = "numeric.rs"]
 mod numeric;
 #[path = "vector_expr.rs"]
-mod vector_expr;
+pub(super) mod vector_expr;
 use super::{
     curves, formula,
     literal::{Inspection, Remap, decimal},

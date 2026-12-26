@@ -6,6 +6,149 @@ use craft_aep::{CompHeader, Layer, Project, PropGroup, PropNode};
 type XY = [f64; 2];
 type Track = Vec<(i32, XY)>;
 
+pub(in crate::composition) fn diagnose<'f, 'a>(
+    p: &Project<'f, 'a>,
+    layer: Layer<'f, 'a>,
+    h: &CompHeader,
+    duration: craft_aep::Rational,
+    preview: bool,
+) -> std::collections::BTreeSet<&'static str> {
+    let mut tags = std::collections::BTreeSet::new();
+    tags.insert(if preview { "rect_preview_candidate" } else { "rect_preview_disabled" });
+    if layer.track_matte().is_some() {
+        tags.insert("rect_track_matte");
+    }
+    if !layer.mask_atoms().is_empty() {
+        tags.insert("rect_masked");
+    }
+    let delay = match super::check(layer, duration, h.time_base.timescale, true) {
+        Ok(w) => w.delay,
+        Err(r) => {
+            tags.insert("rect_layer_check");
+            tags.insert(r.code());
+            return tags;
+        }
+    };
+    for index in 0..4 {
+        let Some(owner) = super::group_at(layer, index) else { break };
+        let Some(PropNode::Group(g)) = owner.get("ADBE Vectors Group") else {
+            tags.insert("rect_missing_contents");
+            continue;
+        };
+        if g.get("ADBE Vector Filter - Trim").is_some() {
+            tags.insert("rect_trim");
+        }
+        if let Some(PropNode::Group(dashes)) = g.find(&["ADBE Vector Graphic - Stroke", "ADBE Vector Stroke Dashes"]) {
+            tags.insert("rect_dashes");
+            let entries = dashes.entries();
+            if entries.is_empty() {
+                tags.insert("rect_dash_defaults");
+            }
+            for e in entries.into_iter().take(16) {
+                let name = e.match_name.as_str();
+                let (stored, keys, driven) = if name.contains("Offset") {
+                    ("rect_dash_phase", "rect_dash_phase_keys", "rect_dash_phase_expr")
+                } else if name.contains("Gap") {
+                    ("rect_dash_gap", "rect_dash_gap_keys", "rect_dash_gap_expr")
+                } else if name.contains("Dash") {
+                    ("rect_dash_length", "rect_dash_length_keys", "rect_dash_length_expr")
+                } else {
+                    tags.insert("rect_dash_other");
+                    continue;
+                };
+                if let PropNode::Property(p) = e.node {
+                    if p.static_value().is_some() {
+                        tags.insert(stored);
+                    }
+                    if p.is_animated() {
+                        tags.insert(keys);
+                    }
+                    if p.expression_enabled() == Some(true) {
+                        tags.insert(driven);
+                    }
+                }
+            }
+        }
+        let Some(PropNode::Group(rect)) = g.get("ADBE Vector Shape - Rect") else { continue };
+        let Some(PropNode::Property(size)) = rect.get("ADBE Vector Rect Size") else {
+            tags.insert("rect_absent_size");
+            continue;
+        };
+        if size.expression_enabled() != Some(true) {
+            tags.insert("rect_literal_size");
+            continue;
+        }
+        if let Some(s) = size.expression().filter(|s| s.len() <= 4096) {
+            controllers::vector_expr::trace_rect(p, layer, h, &s, &mut tags);
+        }
+        if let Some(raw) = size.static_value().filter(|v| v.len() >= 2) {
+            let extent = [raw[0], raw[1]];
+            if !small_artwork(extent, [h.width.into(), h.height.into()], 0.) {
+                tags.insert("rect_large_carrier");
+            }
+            let ctx = Context { project: p, layer, h, delay };
+            let mut fallback = vec![];
+            match ctx.track(Some(PropNode::Property(size)), extent, &mut fallback, "rect_fallback") {
+                Ok(_) if !fallback.is_empty() => {
+                    tags.insert("rect_size_fallback");
+                }
+                Ok(_) => {
+                    tags.insert("rect_size_resolved");
+                }
+                Err(r) => {
+                    tags.insert("rect_size_error");
+                    tags.insert(r.code());
+                }
+            }
+        }
+    }
+    tags
+}
+
+// Record supported language features even if the coverage limit later
+// rejects the fallback. Never report identifiers or expression contents.
+pub(super) fn hints(contents: PropGroup<'_, '_>, tags: &mut std::collections::BTreeSet<&'static str>) {
+    for item in contents.entries().into_iter().filter(|v| v.match_name == "ADBE Vector Shape - Rect").take(16) {
+        let PropNode::Group(rect) = item.node else { continue };
+        let Some(PropNode::Property(size)) = rect.get("ADBE Vector Rect Size") else { continue };
+        if size.is_animated() {
+            tags.insert("rectangle_keyed_size");
+        }
+        if size.expression_enabled() != Some(true) {
+            continue;
+        }
+        let Some(s) = size.expression().filter(|s| s.len() <= 4096) else { continue };
+        for (token, tag) in [
+            ("sourceRectAtTime", "rectangle_measure"),
+            ("thisComp", "rectangle_comp"),
+            ("effect(", "rectangle_control"),
+            ("content(", "rectangle_content"),
+            ("width", "rectangle_width"),
+            ("height", "rectangle_height"),
+            ("scale", "rectangle_scale"),
+            ("value", "rectangle_value"),
+            ("Math.", "rectangle_math"),
+            ("ease", "rectangle_ease"),
+            ("linear", "rectangle_linear"),
+            ("time", "rectangle_time"),
+            ("if", "rectangle_if"),
+            ("layer(", "rectangle_layer"),
+            ("comp(", "rectangle_external"),
+            ("key(", "rectangle_key"),
+            ("position", "rectangle_position"),
+            ("sourceText", "rectangle_text"),
+            ("parent", "rectangle_parent"),
+            ("length(", "rectangle_length"),
+            ("size", "rectangle_size"),
+            ("toComp", "rectangle_tocomp"),
+        ] {
+            if s.contains(token) {
+                tags.insert(tag);
+            }
+        }
+    }
+}
+
 /// Do not route simple centered, static rectangles through contour preview.
 pub(in crate::composition) fn animated(owner: PropGroup<'_, '_>) -> bool {
     let moving = |path: &[&str]| match owner.find(path) {
@@ -280,6 +423,16 @@ pub(super) fn project<'f, 'a>(
         literal.fx_channels.extend(fallback);
         literal.fx_channels.insert("vector_rect_approximate");
         literal.skipped_animation = true;
+    } else if let Some(PropNode::Property(size)) = rect.get("ADBE Vector Rect Size")
+        && size.expression_enabled() == Some(true)
+        && size.expression().is_some_and(|s| s.contains("sourceRectAtTime"))
+    {
+        // A text measurement describes the default string. Keep the
+        // bounded-preview qualification through the stored-clock gate.
+        literal.fx_channels.insert("vector_rect_measured");
+        if small_artwork(extent, [h.width.into(), h.height.into()], stroke_width) {
+            literal.fx_channels.insert("vector_rect_approximate");
+        }
     }
     if mask.keys.len() > 1 {
         literal.fx_channels.extend(["vector_plate_motion", "vector_rect_motion"]);

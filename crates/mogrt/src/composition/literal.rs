@@ -527,6 +527,7 @@ pub(super) struct Inspection {
     pub vector_shadow: Option<super::Shadow>,
     pub vector_blend: Option<&'static str>,
     pub width_response: Option<[f64; 17]>,
+    pub ramp_sources: [Option<(u32, u32, usize, usize)>; 2],
     pub glow_sources: [Option<(u32, u32, usize, usize)>; 2],
     pub glow_end: Option<[f32; 4]>,
     pub glow: Option<([f32; 4], f64, f64, f64)>,

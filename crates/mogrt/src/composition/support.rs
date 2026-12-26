@@ -15,6 +15,66 @@ fn report(out: &mut [(Vec<usize>, Layer)], tag: &'static str) {
     }
 }
 
+// Classify the receiver in local coordinates, before any parent motion.
+// A small square bounding box alone does not establish a square path.
+fn local_extent([w, h]: [f64; 2], short_side: f64) -> &'static str {
+    let large = w.max(h);
+    if !(w > 0. && h > 0. && short_side > 0.) {
+        "lost_matte_extent_unknown"
+    } else if large <= short_side / 8. {
+        if w.min(h) >= large * 0.95 { "lost_matte_small_square_bounds" } else { "lost_matte_small_bounds" }
+    } else if large <= short_side {
+        "lost_matte_medium_bounds"
+    } else {
+        "lost_matte_large_bounds"
+    }
+}
+
+fn report_vector_loss(l: &Layer, out: &mut [(Vec<usize>, Layer)], short_side: f64) {
+    for &reason in l.matte_omissions().iter().take(32) {
+        report(out, reason);
+    }
+    let rect = l.literal.fx_channels.contains("vector_rect_preview");
+    report(out, if rect { "lost_matte_rectangle" } else { "lost_matte_path" });
+    if let Content::Rectangle { size, fill, stroke, width } = &l.content {
+        let filled = fill[3] > 0. || l.literal.vector_gradient.is_some();
+        report(
+            out,
+            match (filled, *width > 0. && stroke[3] > 0.) {
+                (true, true) => "lost_matte_fill_stroke",
+                (true, false) => "lost_matte_fill",
+                (false, true) => "lost_matte_stroke",
+                _ => "lost_matte_no_paint",
+            },
+        );
+        let extent = local_extent(*size, short_side);
+        report(out, extent);
+        if rect && filled && extent == "lost_matte_small_square_bounds" {
+            report(out, "lost_matte_small_filled_square");
+        }
+    }
+    for (present, tag) in [
+        (l.literal.vector_gradient.is_some(), "lost_matte_gradient"),
+        (!l.opacities.is_empty(), "lost_matte_opacity_keys"),
+        (l.opacity <= 0., "lost_matte_zero_opacity"),
+        (!l.keys.is_empty() || !l.horizontal_keys().is_empty(), "lost_matte_scale_keys"),
+        (!l.positions.is_empty(), "lost_matte_position_keys"),
+        (l.masks.first().is_some_and(|m| m.keys.len() > 1), "lost_matte_geometry_keys"),
+    ] {
+        if present {
+            report(out, tag);
+        }
+    }
+}
+
+#[test]
+fn local_extent_categories_are_relative_to_the_short_canvas_axis() {
+    assert_eq!(local_extent([32., 33.], 1080.), "lost_matte_small_square_bounds");
+    assert_eq!(local_extent([32., 64.], 1080.), "lost_matte_small_bounds");
+    assert_eq!(local_extent([0., 0.], 1080.), "lost_matte_extent_unknown");
+    assert_eq!(local_extent([160., 160.], 1080.), "lost_matte_medium_bounds");
+}
+
 // A partial text projection already retains the stored parent transform.
 // Keep the same motion on its backdrop when only the spatial formula is
 // missing. Never turn missing opacity, timing, masks or effects into an
@@ -298,6 +358,8 @@ pub(super) fn append<'f, 'a>(p: &Project<'f, 'a>, comps: &graph::Index<'f, 'a>, 
     // multi-path preview consumes one source lookup regardless of how
     // many contours it contributes. Keep the same output layer limit.
     let mut sources = 64usize;
+    let mut rect_diagnostics = 4usize;
+    let mut blur_budget = 64usize;
     let mut budget = 64usize;
     for cid in ids {
         let comp = &comps[&cid];
@@ -313,6 +375,31 @@ pub(super) fn append<'f, 'a>(p: &Project<'f, 'a>, comps: &graph::Index<'f, 'a>, 
             previous = Some(h.id);
             if !h.is_enabled() || h.is_guide() || h.is_null_object() {
                 continue;
+            }
+            if blur_budget > 0
+                && h.is_effects_enabled()
+                && (!solo || h.is_solo())
+                && matches!(h.layer_type, LayerType::Shape | LayerType::Text | LayerType::Av)
+            {
+                blur_budget -= 1;
+                for fx in l.effects().iter().filter(|fx| fx.enabled() == Some(true)).take(32) {
+                    let tags = match fx.match_name() {
+                        "ADBE Gaussian Blur 2" | "ADBE Gaussian Blur" => ["text_blur_gaussian", "vector_blur_gaussian", "av_blur_gaussian"],
+                        "ADBE Box Blur2" | "ADBE Box Blur" => ["text_blur_box", "vector_blur_box", "av_blur_box"],
+                        "ADBE Fast Blur" => ["text_blur_fast", "vector_blur_fast", "av_blur_fast"],
+                        "ADBE Directional Blur" => ["text_blur_directional", "vector_blur_directional", "av_blur_directional"],
+                        "ADBE Motion Blur" | "ADBE Motion Blur 2" => ["text_blur_motion", "vector_blur_motion", "av_blur_motion"],
+                        _ => continue,
+                    };
+                    report(
+                        out,
+                        match h.layer_type {
+                            LayerType::Text => tags[0],
+                            LayerType::Shape => tags[1],
+                            _ => tags[2],
+                        },
+                    );
+                }
             }
             if h.layer_type == LayerType::Shape && (!solo || h.is_solo()) && !h.is_adjustment() {
                 if !super::layers::controls_only(l) {
@@ -405,6 +492,15 @@ pub(super) fn append<'f, 'a>(p: &Project<'f, 'a>, comps: &graph::Index<'f, 'a>, 
                         } else {
                             super::layers::preview_shape(source)
                         };
+                        if rectangles
+                            && rect_diagnostics > 0
+                            && let Some(h) = comp.header()
+                        {
+                            rect_diagnostics -= 1;
+                            for tag in super::layers::vector_rect::diagnose(p, source, &h, duration, preview) {
+                                report(out, tag);
+                            }
+                        }
                         if (1..=16).contains(&groups.len()) && preview {
                             let nested = super::layers::preview_groups(source);
                             for tag in nested.tags {
@@ -580,6 +676,10 @@ pub(super) fn append<'f, 'a>(p: &Project<'f, 'a>, comps: &graph::Index<'f, 'a>, 
                     let mut layers = match graph::flatten(p, comps, root, scope) {
                         Ok(v) => v,
                         Err(e) => {
+                            if shape_group.is_some() {
+                                report(out, "contour_flatten_failed");
+                                report(out, e.code());
+                            }
                             if grid {
                                 report(out, "grid_projection_failed");
                                 report(out, e.code());
@@ -750,6 +850,8 @@ pub(super) fn append<'f, 'a>(p: &Project<'f, 'a>, comps: &graph::Index<'f, 'a>, 
                         }
                         if l.omitted_matte() {
                             report(out, "vector_coverage_matte");
+                            let short = comp.header().map_or(0., |h| f64::from(h.width.min(h.height)));
+                            report_vector_loss(&l, out, short);
                         }
                         if l.literal.fx_channels.contains("solid_parent_opacity_unresolved") {
                             report(out, "vector_coverage_opacity");

@@ -66,7 +66,7 @@ const LIMIT: usize = 64;
 /// Static, straight RGBA stops in source space. Unsupported records are
 /// errors, including driven gradients and non-linear stop midpoints.
 pub fn gradient_stops(group: PropGroup<'_, '_>) -> Result<Vec<(f64, [f32; 4])>, &'static str> {
-    merged(read(group)?)
+    merged(read(group, false)?)
 }
 fn merged((color, alpha, positions): Channels) -> Read<Vec<(f64, [f32; 4])>> {
     Ok(positions
@@ -82,18 +82,28 @@ fn merged((color, alpha, positions): Channels) -> Read<Vec<(f64, [f32; 4])>> {
 /// Authored color and opacity stops, in that order, before interpolation.
 /// Alpha67 independently varies the opacity stop offsets and values.
 pub fn gradient_channels(group: PropGroup<'_, '_>) -> Result<(Vec<(f64, [f32; 4])>, Vec<(f64, f32)>), &'static str> {
-    let (color, alpha, _) = read(group)?;
-    Ok((color.into_iter().map(|(x, c)| (x, c.map(|v| v as f32))).collect(), alpha.into_iter().map(|(x, [v])| (x, v as f32)).collect()))
+    read(group, false).map(split_channels)
+}
+
+/// Preview only. Approximate asymmetric shape midpoints with the sampled
+/// Mid69 overlay curve. Color and opacity retain independent coordinates.
+/// Interpolated samples are unsuitable for binding editable stop indices.
+pub fn gradient_preview_channels(group: PropGroup<'_, '_>) -> Result<(Vec<(f64, [f32; 4])>, Vec<(f64, f32)>), &'static str> {
+    read(group, true).map(split_channels)
+}
+
+fn split_channels((color, alpha, _): Channels) -> (Vec<(f64, [f32; 4])>, Vec<(f64, f32)>) {
+    (color.into_iter().map(|(x, c)| (x, c.map(|v| v as f32))).collect(), alpha.into_iter().map(|(x, [v])| (x, v as f32)).collect())
 }
 
 type Channels = (Vec<(f64, [f64; 4])>, Vec<(f64, [f64; 1])>, Vec<f64>);
-fn read(group: PropGroup<'_, '_>) -> Read<Channels> {
+fn read(group: PropGroup<'_, '_>, sample_midpoints: bool) -> Read<Channels> {
     let status = gradient_status(group);
     if status != "gradient_stored" {
         return Err(status);
     }
     let Some(PropNode::Other(node)) = group.get(COLORS) else { return Err(SHAPE) };
-    record(node, false)
+    record(node, sample_midpoints)
 }
 
 /// Linear gradient records used by an enabled Gradient Overlay layer
@@ -346,6 +356,9 @@ mod tests {
     }
 
     fn group(animated: bool) -> Chunk<'static> {
+        group_with_xml(animated, xml())
+    }
+    fn group_with_xml(animated: bool, body: String) -> Chunk<'static> {
         let mut header = vec![0; 124];
         header[3] = 1;
         let last = if animated { Chunk::list(*b"list", vec![]) } else { Chunk::data(*b"cdat", vec![0; 4]) };
@@ -353,7 +366,7 @@ mod tests {
             *b"tdbs",
             vec![Chunk::data(*b"tdsb", 1u32.to_be_bytes().to_vec()), Chunk::data(*b"tdsn", vec![]), Chunk::data(*b"tdb4", header), last],
         );
-        let key = Chunk::list(*b"GCky", vec![Chunk::data(*b"Utf8", xml().into_bytes())]);
+        let key = Chunk::list(*b"GCky", vec![Chunk::data(*b"Utf8", body.into_bytes())]);
         Chunk::list(*b"tdgp", vec![name(COLORS), Chunk::list(*b"GCst", vec![prop, key]), end()])
     }
 
@@ -369,6 +382,26 @@ mod tests {
         assert_eq!(stops[1], (0.25, [0.75, 0., 0.25, 0.75]));
         let keyed = group(true);
         assert_eq!(gradient_stops(PropGroup::from_chunk(&keyed).ok_or(SHAPE)?), Err("gradient_driven"));
+        Ok(())
+    }
+
+    #[test]
+    fn shape_midpoint_samples_are_preview_only() -> Read<()> {
+        let body = xml().replace("0.5", "0.2");
+        let chunk = group_with_xml(false, body.clone());
+        let props = PropGroup::from_chunk(&chunk).ok_or(SHAPE)?;
+        assert_eq!(gradient_channels(props), Err("gradient_midpoint"));
+        assert_eq!(gradient_stops(props), Err("gradient_midpoint"));
+        let (colors, alpha) = gradient_preview_channels(props)?;
+        assert_eq!(colors.len(), 17);
+        assert_eq!(alpha.len(), 33);
+        assert_eq!(alpha[16], (0.25, 0.75));
+        assert_eq!(colors[8].0, 0.5);
+        assert!(colors[8].1[2] > 0.8 && colors[8].1[2] < 0.9);
+        let keyed = group_with_xml(true, body);
+        assert_eq!(gradient_preview_channels(PropGroup::from_chunk(&keyed).ok_or(SHAPE)?), Err("gradient_driven"));
+        let invalid = group_with_xml(false, xml().replace("0.5", "0"));
+        assert_eq!(gradient_preview_channels(PropGroup::from_chunk(&invalid).ok_or(SHAPE)?), Err("gradient_midpoint"));
         Ok(())
     }
 

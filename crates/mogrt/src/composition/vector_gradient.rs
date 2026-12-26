@@ -265,6 +265,18 @@ pub(in crate::composition) fn read<'f, 'a>(
                 tags.insert("gradient_channels_verified");
                 channels
             }
+            // Only the partial shape projection uses this reader. Never
+            // assign authored control indices to sampled midpoint segments.
+            Err("gradient_midpoint") => match craft_aep::gradient_preview_channels(props) {
+                Ok(channels) => {
+                    tags.insert("gradient_midpoint_preview");
+                    channels
+                }
+                Err(code) => {
+                    tags.insert(code);
+                    (vec![], vec![])
+                }
+            },
             Err(code) => {
                 tags.insert(code);
                 (vec![], vec![])

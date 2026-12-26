@@ -415,6 +415,9 @@ impl<'f, 'a> PreviewGroups<'f, 'a> {
         };
         let rect_only = shape.items.iter().any(|v| matches!(v, ShapeItem::Rect { .. }))
             && !shape.items.iter().any(|v| matches!(v, ShapeItem::Path { .. } | ShapeItem::Other { .. } | ShapeItem::GradientFill { .. }));
+        if rect_only {
+            vector_rect::hints(contents, &mut self.tags);
+        }
         if !(matches!(shape.position.source, ValueSource::Default | ValueSource::Stored)
             || rect_only && shape.position.source == ValueSource::Keyframed)
         {

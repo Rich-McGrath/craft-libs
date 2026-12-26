@@ -26,6 +26,10 @@ impl Layer {
         self.literal.glow_sources
     }
 
+    /// Exact source identities for unmixed ramp endpoints.
+    pub fn ramp_sources(&self) -> [Option<(u32, u32, usize, usize)>; 2] {
+        self.literal.ramp_sources
+    }
     /// Center and edge colors, layer-local center and radius in pixels.
     pub fn solid_radial(&self) -> Option<literal::RadialRamp> {
         self.literal.radial
@@ -58,8 +62,8 @@ fn literal_color(s: &str) -> Option<Color> {
 }
 
 enum Ramp {
-    Linear(Color, Color, f64, f64),
-    Radial(Color, Color, [f64; 2], f64),
+    Linear(Paint, Paint, f64, f64),
+    Radial(Paint, Paint, [f64; 2], f64),
 }
 fn radial_radius(a: [f64; 2], b: [f64; 2]) -> Option<f64> {
     let radius = (b[0] - a[0]).hypot(b[1] - a[1]);
@@ -154,8 +158,8 @@ impl Context<'_, '_, '_> {
         };
         let a = point().ok_or("solid_ramp_point")?;
         let b = point().ok_or("solid_ramp_point")?;
-        let first = self.paint(colors.next().ok_or("solid_ramp_fields")?)?.0;
-        let last = self.paint(colors.next().ok_or("solid_ramp_fields")?)?.0;
+        let first = self.paint(colors.next().ok_or("solid_ramp_fields")?)?;
+        let last = self.paint(colors.next().ok_or("solid_ramp_fields")?)?;
         let menu = menus.next().ok_or("solid_ramp_menu")?;
         if points.next().is_some() || colors.next().is_some() || menus.next().is_some() {
             return Err("solid_ramp_fields");
@@ -190,8 +194,8 @@ impl Context<'_, '_, '_> {
         if blend > 0. {
             tags.insert("solid_ramp_blend");
         }
-        let first = mix((first, None), (original, None), blend).0;
-        let last = mix((last, None), (original, None), blend).0;
+        let first = mix(first, (original, None), blend);
+        let last = mix(last, (original, None), blend);
         if radial {
             return Ok(Ramp::Radial(first, last, a, radial_radius(a, b).ok_or("solid_ramp_bounds")?));
         }
@@ -220,6 +224,21 @@ impl Context<'_, '_, '_> {
         Ok(Filter::Fill(self.paint(c)?, weight as f32))
     }
 
+    // AEP calibration 718 stores highlights, midtones, shadows, then
+    // Blend With Original in percent. Only use the complete typed set.
+    fn tritone(&self, fields: &[EffectParam<'_, '_>]) -> Result<Filter, &'static str> {
+        let get = |index| fields.iter().find(|f| f.index == index && f.match_name == format!("ADBE Tritone-{index:04}")).ok_or("tritone_fields");
+        let color = |i| {
+            let field = get(i)?;
+            if field.kind != ParamKind::Color {
+                return Err("tritone_type");
+            }
+            self.paint(field)
+        };
+        let blend = number(get(4)?).filter(|n| (0.0..=100.).contains(n)).ok_or("tritone_blend")?;
+        Ok(Filter::Tritone(color(3)?, color(2)?, color(1)?, 1. - (blend / 100.) as f32))
+    }
+
     fn tint(&self, fields: &[EffectParam<'_, '_>]) -> Result<Filter, &'static str> {
         let get = |i| fields.iter().find(|x| x.index == i).ok_or("tint_fields");
         let amount = number(get(3)?).filter(|n| (0.0..=100.).contains(n)).ok_or("tint_amount")?;
@@ -230,6 +249,7 @@ impl Context<'_, '_, '_> {
 enum Filter {
     Fill(Paint, f32),
     Tint(Paint, Paint, f32),
+    Tritone(Paint, Paint, Paint, f32),
 }
 
 fn mix(a: Paint, b: Paint, w: f32) -> Paint {
@@ -247,6 +267,12 @@ impl Filter {
     fn apply(&self, src: Paint) -> Paint {
         match *self {
             Self::Fill(col, w) => mix(src, col, w),
+            Self::Tritone(dark, mid, light, w) => {
+                let [r, g, b, _] = src.0;
+                let y = if r == g && g == b { r } else { (0.299 * r + 0.587 * g + 0.114 * b).clamp(0., 1.) };
+                let (a, b, t) = if y < 0.5 { (dark, mid, y * 2.) } else { (mid, light, y * 2. - 1.) };
+                mix(src, mix(a, b, t), w)
+            }
             Self::Tint(a, b, w) => {
                 let [r, g, bv, _] = src.0;
                 // Exact endpoints for black and white. Luma between them
@@ -831,12 +857,14 @@ pub(in super::super) fn project<'f, 'a>(
                 };
                 match ramp {
                     Ok(Ramp::Radial(a, b, center, radius)) => {
-                        item.literal.radial = Some((a, b, center, radius));
+                        item.literal.radial = Some((a.0, b.0, center, radius));
+                        item.literal.ramp_sources = [a.1, b.1];
                         item.literal.skipped_effects = false;
                         item.literal.fx_channels.insert("solid_radial_ramp");
                     }
                     Ok(Ramp::Linear(a, b, angle, offset)) => {
-                        item.literal.ramp = Some((a, b, angle, offset));
+                        item.literal.ramp = Some((a.0, b.0, angle, offset));
+                        item.literal.ramp_sources = [a.1, b.1];
                         item.literal.skipped_effects = false;
                         item.literal.fx_channels.insert("solid_linear_ramp");
                     }
@@ -845,6 +873,29 @@ pub(in super::super) fn project<'f, 'a>(
                         item.literal.skipped_animation = true;
                     }
                 }
+            }
+            continue;
+        }
+        if fx.match_name() == "ADBE Tritone" {
+            let ctx = Context { p, owner, comps, slot, id };
+            let filter = ctx.tritone(&p.effect_params(fx));
+            for item in items.iter_mut() {
+                let direct = item.composition == id && owner.header().is_some_and(|h| h.id == item.id);
+                let tag = match (&filter, &mut item.content) {
+                    (Err(reason), _) => *reason,
+                    (Ok(f), Content::Rectangle { fill, stroke, .. }) if direct && item.literal.fx_channels.contains("vector_plate") => {
+                        (*fill, item.literal.fill_source) = f.apply((*fill, item.literal.fill_source));
+                        *stroke = f.apply((*stroke, None)).0;
+                        if let Some(grad) = &mut item.literal.vector_gradient {
+                            for (_, c) in &mut grad.3 {
+                                *c = f.apply((*c, None)).0;
+                            }
+                        }
+                        "tritone_preview"
+                    }
+                    _ => "tritone_composite",
+                };
+                item.literal.fx_channels.insert(tag);
             }
             continue;
         }
@@ -916,6 +967,7 @@ pub(in super::super) fn project<'f, 'a>(
                     match f {
                         Filter::Fill(..) => "fill_projected",
                         Filter::Tint(..) => "tint_projected",
+                        Filter::Tritone(..) => "tritone_preview",
                     }
                 }
                 Err(reason) => {
@@ -931,6 +983,16 @@ pub(in super::super) fn project<'f, 'a>(
 #[cfg(test)]
 mod tests {
     use super::{Filter, literal_color};
+    #[test]
+    fn tritone_preserves_alpha_and_mixes_original() {
+        let source = Some((1, 2, 3, 4));
+        let palette = |w| Filter::Tritone(([0., 0., 1., 1.], None), ([1., 0., 0., 1.], source), ([1.; 4], None), w);
+        assert_eq!(palette(1.).apply(([0.5; 4], None)).1, source);
+        let f = palette(0.75);
+        assert_eq!(f.apply(([0.5, 0.5, 0.5, 0.25], None)).0, [0.875, 0.125, 0.125, 0.25]);
+        assert_eq!(f.apply(([0., 0., 0., 0.5], None)).0, [0., 0., 0.75, 0.5]);
+        assert_eq!(f.apply(([1.; 4], None)).0, [1.; 4]);
+    }
     #[test]
     fn literal_colors_reject_suffixes_and_preserve_transparency() {
         assert_eq!(literal_color(" [0, 1, 0.25]; "), Some([0., 1., 0.25, 1.]));

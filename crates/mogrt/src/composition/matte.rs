@@ -546,6 +546,7 @@ struct Rectangle {
     omitted: Vec<&'static str>,
     parent: Option<Box<Layer>>,
     inner: Option<(i32, Box<Rectangle>)>,
+    siblings: Vec<Rectangle>,
     visible: Option<(i32, i32)>,
     center: XY,
     size: XY,
@@ -742,6 +743,7 @@ impl Rectangle {
             graph::timing::shift(l, clock, window.delay, &mut [], &mut scales).ok()?;
         }
         let mut inner = None;
+        let mut siblings = vec![];
         *stage = "matte_anchor";
         let (size, center, alpha) = match info.layer_type {
             LayerType::Shape => {
@@ -770,11 +772,21 @@ impl Rectangle {
                     if !allow_nested {
                         return None;
                     }
-                    let child = Self::single_child(p, &comp, h, window.source)?;
-                    if !child.additional.is_empty() || child.motions.iter().any(|m| !m.path.is_empty()) {
+                    let mut nested = Trace { stop: "matte_child_layout", ..Default::default() };
+                    let Some(mut children) = Self::children(p, &comp, h, window.source, &mut nested) else {
+                        trace.details.push(nested.stop);
+                        trace.details.extend(nested.details);
                         return None;
+                    };
+                    *stage = "matte_child_motion";
+                    for child in &children {
+                        if !child.additional.is_empty() || child.motions.iter().any(|m| !m.path.is_empty()) {
+                            return None;
+                        }
+                        omitted.extend_from_slice(&child.omitted);
                     }
-                    omitted.extend_from_slice(&child.omitted);
+                    let child = children.pop()?;
+                    siblings = children;
                     inner = Some((window.delay, Box::new(child)));
                     1.
                 } else {
@@ -812,6 +824,7 @@ impl Rectangle {
             omitted,
             parent,
             inner,
+            siblings,
             visible: window.visible,
             center,
             size,
@@ -825,8 +838,18 @@ impl Rectangle {
             opacity,
             inverted,
         };
+        // Duplicate the viewport, not the source contents. Each mask samples
+        // one child through the same outer transform and clipping rectangle.
+        if !r.siblings.is_empty() {
+            r.additional.resize(r.siblings.len(), (r.size, r.center));
+            r.omitted.push("matte_child_union");
+        }
         *stage = "matte_formula";
-        r.expressions(scan, f64::from(alpha), h)?;
+        let hints = scan.omitted_channels();
+        if r.expressions(scan, f64::from(alpha), h).is_none() {
+            trace.details.extend(hints.into_iter().take(24));
+            return None;
+        }
         Some(r)
     }
     fn expressions(&mut self, scan: super::literal::Inspection, alpha: f64, h: &CompHeader) -> Option<()> {
@@ -867,9 +890,9 @@ impl Rectangle {
         }
         Some(())
     }
-    // A precomposition is a raster viewport. Admit a single visible child
+    // A precomposition is a raster viewport. Admit a bounded stack of normal layers
     // and never recurse into a second precomposition, even for cyclic input.
-    fn single_child<'f, 'a>(p: &Project<'f, 'a>, comp: &Comp<'f, 'a>, parent: &CompHeader, duration: Rational) -> Option<Self> {
+    fn children<'f, 'a>(p: &Project<'f, 'a>, comp: &Comp<'f, 'a>, parent: &CompHeader, duration: Rational, trace: &mut Trace) -> Option<Vec<Self>> {
         let h = comp.header()?;
         if h.time_base != parent.time_base
             || h.pixel_aspect.num <= 0
@@ -878,20 +901,29 @@ impl Rectangle {
         {
             return None;
         }
-        let mut child = None;
+        let mut children = vec![];
         for (idx, l) in comp.layers().enumerate() {
             let info = l.header()?;
             if idx >= 128 || info.is_solo() {
                 return None;
             }
             if info.is_enabled() && !info.is_guide() {
-                if child.is_some() || info.blend_mode != craft_aep::BlendMode::Normal || info.is_auto_oriented() {
+                if children.len() >= 4 {
+                    trace.stop = "matte_child_limit";
                     return None;
                 }
-                child = Some(l);
+                if info.blend_mode != craft_aep::BlendMode::Normal || info.is_auto_oriented() {
+                    return None;
+                }
+                children.push(Self::read(p, comp, l, &h, duration, MatteMode::Alpha, (false, trace))?);
             }
         }
-        Self::read(p, comp, child?, &h, duration, MatteMode::Alpha, (false, &mut Trace::default()))
+        (!children.is_empty()).then_some(children)
+    }
+    fn active_child(&self) -> Option<(&i32, &Self)> {
+        let (delay, child) = self.inner.as_ref()?;
+        let selected = if self.part == 0 { child.as_ref() } else { self.siblings.get(self.part - 1)? };
+        Some((delay, selected))
     }
     fn alpha(&self, t: i32) -> Option<f64> {
         if self.visible.is_some_and(|(a, b)| t < a || t >= b) {
@@ -900,7 +932,7 @@ impl Rectangle {
         let blend = |x: f64, y: f64, f: f64| x + (y - x) * f;
         let group = self.motions.get(self.part).map_or(1., |m| sample(&m.opacity, 1., t, blend));
         let a = group * sample(&self.opacities, self.opacity, t, blend);
-        if let Some((delay, child)) = &self.inner {
+        if let Some((delay, child)) = self.active_child() {
             return Some(a * child.alpha(t.checked_sub(*delay)?)?);
         }
         Some(a)
@@ -939,7 +971,7 @@ impl Rectangle {
                 add(*t)?;
             }
         }
-        if let Some((d, child)) = &self.inner {
+        if let Some((d, child)) = self.active_child() {
             child.times(*d, out)?;
         }
         Some(())
@@ -1068,7 +1100,7 @@ impl Rectangle {
             }
         }
         let mut corners = [[0., 0.], [size[0], 0.], size, [0., size[1]]];
-        if let Some((delay, child)) = &self.inner {
+        if let Some((delay, child)) = self.active_child() {
             let at = t.checked_sub(*delay)?;
             let position = sample(&child.positions, child.position, at, pair);
             let points = child.vertices([0.; 2], position, [1.; 2], 0., at)?;
@@ -1128,6 +1160,43 @@ impl Rectangle {
     }
 }
 #[test]
+fn nested_union_samples_the_selected_child() {
+    let make = || Rectangle {
+        motions: vec![],
+        part: 0,
+        additional: vec![],
+        omitted: vec![],
+        parent: None,
+        inner: None,
+        siblings: vec![],
+        visible: None,
+        center: [0., 0.],
+        size: [100., 60.],
+        scale: [1., 1.],
+        rotation: 0.,
+        opacity: 1.,
+        inverted: false,
+        position: [0., 0.],
+        positions: vec![],
+        rotations: vec![],
+        scales: vec![],
+        opacities: vec![],
+    };
+    let mut plate = make();
+    let mut first = make();
+    first.position = [50., 30.];
+    plate.inner = Some((10, Box::new(first)));
+    let mut second = make();
+    second.positions = vec![(0, [0., 30.]), (10, [20., 30.])];
+    second.opacities = vec![(0, 0.), (10, 1.)];
+    plate.siblings.push(second);
+    assert_eq!(plate.alpha(15), Some(1.));
+    assert!(plate.local_corners(15).is_some_and(|p| p[2] == [50., 30.]));
+    plate.part = 1;
+    assert_eq!(plate.alpha(15), Some(0.5));
+    assert!(plate.local_corners(15).is_some_and(|p| p[2] == [10., 30.]));
+}
+#[test]
 fn matte_corners_follow_relative_position_and_scale() {
     let rect = Rectangle {
         motions: vec![],
@@ -1136,6 +1205,7 @@ fn matte_corners_follow_relative_position_and_scale() {
         omitted: vec![],
         parent: None,
         inner: None,
+        siblings: vec![],
         visible: None,
         center: [0., 0.],
         size: [100., 60.],
@@ -1211,6 +1281,7 @@ fn trimmed_alpha_matte_preserves_opacity_curve_and_exclusive_out() -> Result<(),
         omitted: vec![],
         parent: None,
         inner: None,
+        siblings: vec![],
         visible: Some((20, 81)),
         center: [0., 0.],
         size: [100., 60.],
