@@ -66,7 +66,9 @@ const LIMIT: usize = 64;
 /// Static, straight RGBA stops in source space. Unsupported records are
 /// errors, including driven gradients and non-linear stop midpoints.
 pub fn gradient_stops(group: PropGroup<'_, '_>) -> Result<Vec<(f64, [f32; 4])>, &'static str> {
-    let (color, alpha, positions) = read(group)?;
+    merged(read(group)?)
+}
+fn merged((color, alpha, positions): Channels) -> Read<Vec<(f64, [f32; 4])>> {
     Ok(positions
         .into_iter()
         .map(|x| {
@@ -91,6 +93,23 @@ fn read(group: PropGroup<'_, '_>) -> Read<Channels> {
         return Err(status);
     }
     let Some(PropNode::Other(node)) = group.get(COLORS) else { return Err(SHAPE) };
+    record(node, false)
+}
+
+/// Linear gradient records used by an enabled Gradient Overlay layer
+/// style. Accept only the static schema verified for shape paint.
+pub fn style_gradient_stops(group: PropGroup<'_, '_>) -> Result<Vec<(f64, [f32; 4])>, &'static str> {
+    if group.flags() != Some(1) {
+        return Err("style_ramp_off");
+    }
+    let mut entries = group.entries().into_iter().filter(|e| e.match_name == "gradientFill/gradient");
+    let Some(PropNode::Other(node)) = entries.next().map(|e| e.node) else { return Err(SHAPE) };
+    if entries.next().is_some() || !node.is_list(b"GCst") {
+        return Err(SHAPE);
+    }
+    merged(record(node, true)?)
+}
+fn record(node: crate::Node<'_, '_>, style: bool) -> Read<Channels> {
     let mut chunks = node.children();
     let prop = chunks.next().and_then(crate::Property::from_chunk).ok_or(SHAPE)?;
     let header = prop.header().filter(|v| v.len() == 124).ok_or(SHAPE)?;
@@ -116,7 +135,7 @@ fn read(group: PropGroup<'_, '_>) -> Read<Channels> {
     if chunks.next().is_some() || data.next().is_some() {
         return Err("gradient_duplicate");
     }
-    decode(xml)
+    if style { decode_style(xml, true) } else { decode(xml) }
 }
 
 fn children<'a>(el: &'a El, tag: &str) -> Read<Vec<&'a El>> {
@@ -149,7 +168,7 @@ fn pair<'a>(el: &'a El, name: &str) -> Read<&'a El> {
     Ok(value)
 }
 
-fn ramp<const N: usize>(el: &El, key: &str) -> Read<Vec<(f64, [f64; N])>> {
+fn ramp<const N: usize>(el: &El, key: &str, style: bool) -> Read<Vec<(f64, [f64; N])>> {
     let lists = children(el, "prop.list")?;
     let [list, size] = lists.as_slice() else { return Err(SHAPE) };
     let size = pair(size, "Stops Size")?;
@@ -161,7 +180,8 @@ fn ramp<const N: usize>(el: &El, key: &str) -> Read<Vec<(f64, [f64; N])>> {
     if !(2..=LIMIT).contains(&count) || entries.len() != count {
         return Err("gradient_count");
     }
-    let mut stops = Vec::with_capacity(count);
+    let mut stops: Vec<(f64, [f64; N])> = Vec::with_capacity(count);
+    let mut midpoint: f64 = 0.5;
     let mut last = -1.;
     for (index, stop) in entries.iter().enumerate() {
         let props = children(pair(stop, &format!("Stop-{index}"))?, "prop.list")?;
@@ -179,11 +199,25 @@ fn ramp<const N: usize>(el: &El, key: &str) -> Read<Vec<(f64, [f64; N])>> {
         if nums[0] <= last {
             return Err("gradient_order");
         }
-        if nums[1] != 0.5 {
+        if nums[1] != 0.5 && (!style || !(0.01..=0.99).contains(&nums[1])) {
             return Err("gradient_midpoint");
         }
+        let end: [f64; N] = nums[2..].try_into().map_err(|_| SHAPE)?;
+        // Mid69: at 10%, 20%, 40% the new color contributes
+        // 71, 128 and 203 out of 255. Approximate with bounded segments.
+        if midpoint != 0.5
+            && let Some(&(_, start)) = stops.last()
+        {
+            let power = 0.5f64.ln() / midpoint.max(1. - midpoint).ln();
+            for j in 1..16 {
+                let t = j as f64 / 16.;
+                let k = if midpoint < 0.5 { 1. - (1. - t).powf(power) } else { t.powf(power) };
+                stops.push((last + (nums[0] - last) * t, std::array::from_fn(|i| start[i] + (end[i] - start[i]) * k)));
+            }
+        }
+        midpoint = nums[1];
         last = nums[0];
-        stops.push((last, nums[2..].try_into().map_err(|_| SHAPE)?));
+        stops.push((last, end));
     }
     Ok(stops)
 }
@@ -199,6 +233,9 @@ fn sample<const N: usize>(stops: &[(f64, [f64; N])], x: f64) -> [f64; N] {
 }
 
 fn decode(xml: &[u8]) -> Read<Channels> {
+    decode_style(xml, false)
+}
+fn decode_style(xml: &[u8], style: bool) -> Read<Channels> {
     let options = Options {
         doctype: craft_xml::Doctype::Reject,
         drop_blank_text: true,
@@ -218,8 +255,8 @@ fn decode(xml: &[u8]) -> Read<Channels> {
     }
     let parts = children(pair(data, "Gradient Color Data")?, "prop.list")?;
     let [alpha, color] = parts.as_slice() else { return Err(SHAPE) };
-    let alpha = ramp::<1>(pair(alpha, "Alpha Stops")?, "Stops Alpha")?;
-    let color = ramp::<4>(pair(color, "Color Stops")?, "Stops Color")?;
+    let alpha = ramp::<1>(pair(alpha, "Alpha Stops")?, "Stops Alpha", style)?;
+    let color = ramp::<4>(pair(color, "Color Stops")?, "Stops Color", style)?;
     if color.iter().any(|(_, v)| v[3] != 1.) {
         return Err("gradient_color_alpha");
     }
@@ -332,6 +369,17 @@ mod tests {
         assert_eq!(stops[1], (0.25, [0.75, 0., 0.25, 0.75]));
         let keyed = group(true);
         assert_eq!(gradient_stops(PropGroup::from_chunk(&keyed).ok_or(SHAPE)?), Err("gradient_driven"));
+        Ok(())
+    }
+
+    #[test]
+    fn asymmetric_style_midpoint() -> Read<()> {
+        let data = xml().replace("0.5", "0.2");
+        let (colors, _, _) = decode_style(data.as_bytes(), true)?;
+        for (x, want) in [(0.1, 71.), (0.2, 128.), (0.4, 203.)] {
+            assert!((sample(&colors, x)[2] * 255. - want).abs() < 2.);
+        }
+        assert!(decode_style(xml().replace("0.5", "0").as_bytes(), true).is_err());
         Ok(())
     }
 

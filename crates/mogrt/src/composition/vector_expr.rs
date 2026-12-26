@@ -429,9 +429,38 @@ pub(super) fn resolve<'f, 'a>(
     base: [f64; 2],
     position: bool,
 ) -> Option<formula::Motion> {
+    resolve_motion(p, layer, h, s, base, position, &[])
+}
+
+fn animated_pair(keys: &[(i32, [f64; 2])]) -> Option<Value> {
+    if keys.is_empty() || keys.len() > 512 || keys.windows(2).any(|w| w[0].0 >= w[1].0) {
+        return None;
+    }
+    Some(Value::Pair(std::array::from_fn(|i| keys.iter().map(|(t, v)| (*t, v[i])).collect())))
+}
+
+#[test]
+fn local_position_preserves_animated_size_components() -> Result<(), &'static str> {
+    let v = animated_pair(&[(0, [40., 80.]), (60, [80., 10.])]).ok_or("bad base")?;
+    let mut eval = Eval { bindings: vec![("value".into(), v)], budget: 64, lookup: |_: &str| None };
+    assert_eq!(eval.run("[value[0]*2,value[1]+5]"), Some(vec![(0, [80., 85.]), (60, [160., 15.])]));
+    assert!(animated_pair(&[(12, [0., 1.]), (12, [2., 3.])]).is_none());
+    Ok(())
+}
+
+pub(super) fn resolve_motion<'f, 'a>(
+    p: &Project<'f, 'a>,
+    layer: Layer<'f, 'a>,
+    h: &CompHeader,
+    s: &str,
+    base: [f64; 2],
+    position: bool,
+    keys: &[(i32, [f64; 2])],
+) -> Option<formula::Motion> {
     let mut count = 0;
+    let value = if keys.is_empty() { pair(base) } else { animated_pair(keys)? };
     let mut eval = Eval {
-        bindings: vec![("value".into(), pair(base))],
+        bindings: vec![("value".into(), value)],
         budget: 64,
         lookup: |s: &str| {
             count += 1;

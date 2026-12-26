@@ -222,7 +222,12 @@ impl Layer {
         self.literal.vector_blend
     }
 }
+type RampView<'a> = (&'a [(f64, [f32; 4])], [f64; 7]);
 impl Layer {
+    /// Static encoded stops with angle, scale, opacity, blend mode, X/Y offsets and gradient type.
+    pub fn style_ramp(&self) -> Option<RampView<'_>> {
+        self.literal.style_ramp.as_ref().map(|v| (v.0.as_slice(), v.1))
+    }
     /// Layer-local enabled Color Overlay, in display RGB and unit opacity.
     pub fn vector_overlay(&self) -> Option<([f32; 4], &'static str)> {
         self.literal.vector_overlay
@@ -394,7 +399,7 @@ impl<'f, 'a> PreviewGroups<'f, 'a> {
             *x += shift;
         }
         let offset = shape.position.value;
-        if shape.items.iter().any(|i| matches!(i, ShapeItem::Path { .. })) {
+        if shape.items.iter().any(|i| matches!(i, ShapeItem::Path { .. } | ShapeItem::Rect { .. })) {
             if depth != 0 {
                 self.tags.insert("vector_subgroup_path");
             }
@@ -554,6 +559,7 @@ fn vector_plate<'f, 'a>(
     if masks.len() >= 16 || !matches!(g.position.source, ValueSource::Default | ValueSource::Stored) {
         return Err(R::Transform);
     }
+    let mut rect = None;
     let mut shapes = None;
     let selected_path = selected.map_or(0, |s| s.1);
     let mut path_index = 0;
@@ -563,6 +569,26 @@ fn vector_plate<'f, 'a>(
     let mut gradient = None;
     for (index, item) in g.items.iter().enumerate() {
         match item {
+            ShapeItem::Rect { size: Some(v), .. }
+                if preview && v.source == ValueSource::Stored && v.value.iter().all(|n| (0.01..=16384.).contains(n)) =>
+            {
+                if path_index == selected_path {
+                    let pos = g
+                        .details
+                        .iter()
+                        .find_map(|d| match d {
+                            craft_aep::ShapeDetail::RectPosition { item_index, position }
+                                if *item_index == index && matches!(position.source, ValueSource::Stored | ValueSource::Default) =>
+                            {
+                                Some(position.value)
+                            }
+                            _ => None,
+                        })
+                        .ok_or(R::Shape)?;
+                    rect = Some((v.value, pos));
+                }
+                path_index += 1;
+            }
             ShapeItem::Path { paths, .. } if selected.is_some() || shapes.is_none() => {
                 if path_index == selected_path {
                     shapes = Some(paths);
@@ -610,6 +636,27 @@ fn vector_plate<'f, 'a>(
         literal.fx_channels.insert("vector_native_stroke");
     }
     let (stroke, width) = stroke_style.unwrap_or(([0.; 4], 0.));
+    if let Some(([w, h], [x, y])) = rect {
+        let [x, y] = [x + g.position.value[0], y + g.position.value[1]];
+        if ![x, y].iter().all(|v| v.abs() < 80000.) {
+            return Err(R::Shape);
+        }
+        let vertices = [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]].map(|[u, v]| [x + u * w / 2., y + v * h / 2., 0., 0., 0., 0.]);
+        masks.insert(
+            0,
+            super::masks::Mask {
+                mode: "add",
+                inverted: false,
+                opacity: 1.,
+                feather: 0.,
+                expansion: 0.,
+                keys: vec![(0, vertices.to_vec())],
+                edges: vec![],
+            },
+        );
+        literal.fx_channels.extend(["vector_plate", "vector_rect_preview"]);
+        return Ok(Content::Rectangle { size: [w, h], fill, stroke, width });
+    }
     let paths = shapes.ok_or(R::Shape)?;
     if !(1..=256).contains(&paths.len()) {
         return Err(R::Mask);
@@ -844,6 +891,7 @@ pub(super) fn preview_shape(layer: craft_aep::Layer<'_, '_>) -> bool {
                     && matches!(
                         e.match_name(),
                         "ADBE Geometry2"
+                            | "ADBE Fill"
                             | "ADBE Transform"
                             | "ADBE Drop Shadow"
                             | "ADBE Color Control"
@@ -1068,6 +1116,9 @@ pub(super) fn convert(
     };
     if !anchors.is_empty() || anchor[..2] != [0., 0.] {
         super::graph::anchor_text(&mut result, anchor, &anchors, comp.time_base, duration)?;
+    }
+    if partial && h.layer_type == LayerType::Text {
+        super::character::project(layer, comp, window.delay, &mut result.literal);
     }
     if result.literal.fx_channels.contains("vector_base_geometry") {
         super::geometry::apply(project, layer, comp, window.delay, &mut result, duration)?;

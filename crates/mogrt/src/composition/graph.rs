@@ -237,9 +237,13 @@ fn visit(
             if partial {
                 window = window.with_remap(layer, h.time_base.timescale)?;
             }
-            if !layer.mask_atoms().is_empty() {
+            let nested_masks = if layer.mask_atoms().is_empty() {
+                vec![]
+            } else if partial {
+                super::masks::read(layer, &h, window.delay)?.0
+            } else {
                 return Err(R::Mask);
-            }
+            };
             let child = info.source_id.ok_or(R::Source)?;
             let nested = comps.get(&child).ok_or(R::Source)?;
             let nh = nested.header().ok_or(R::Graph)?;
@@ -333,6 +337,9 @@ fn visit(
             let child_scope = Scope { duration: window.source, ..scope };
             for mut l in visit(p, comps, child, seen, depth + 1, child_scope)? {
                 window.apply(&mut l)?;
+                if !nested_masks.is_empty() {
+                    attach_nested(&mut l, &nested_masks, [h.width, h.height], [nh.width, nh.height])?;
+                }
                 // A path layer may inherit a keyed controller evaluated on
                 // its own precomposition clock. Retain stored fades when
                 // that formula cannot be projected in partial mode.
@@ -423,6 +430,70 @@ fn visit(
         }
     }
     Ok(out)
+}
+
+// A precomp mask is in its source canvas before the precomp transform.
+// Pull it back through the child's static transform. Never flatten an
+// additive group over an existing group: that would uncover hidden pixels.
+fn attach_nested(l: &mut Layer, masks: &[super::masks::Mask], canvas: [u16; 2], source: [u16; 2]) -> Result<(), R> {
+    if !l.positions.is_empty()
+        || !l.keys.is_empty()
+        || !l.rotations.is_empty()
+        || !l.horizontal_keys().is_empty()
+        || l.scale.abs() < 0.01
+        || l.horizontal_scale().is_some_and(|v| v != l.scale)
+        || masks.len() + l.masks.len() > 16
+        || canvas.contains(&0)
+    {
+        return Err(R::Mask);
+    }
+    let prior = l.masks.len() > usize::from(l.literal.fx_channels.contains("vector_plate"));
+    if prior && (masks.len() != 1 || masks[0].mode != "add") {
+        return Err(R::Mask);
+    }
+    for mut mask in masks.iter().cloned() {
+        if prior {
+            mask.mode = "intersect";
+        }
+        let ratios = [f64::from(source[0]) / f64::from(canvas[0]), f64::from(source[1]) / f64::from(canvas[1])];
+        for (_, path) in &mut mask.keys {
+            for v in path {
+                inverse_vertex(v, ratios, l.position, l.rotation, l.scale)?;
+            }
+        }
+        let scale = 100. / l.scale.abs();
+        mask.feather *= scale;
+        mask.expansion *= scale;
+        for (_, [_, f, e]) in &mut mask.edges {
+            *f *= scale;
+            *e *= scale;
+        }
+        l.masks.push(mask);
+    }
+    l.literal.fx_channels.insert("nested_mask_projected");
+    Ok(())
+}
+fn inverse_vertex(v: &mut [f64; 6], ratio: [f64; 2], position: [f64; 2], angle: f64, scale: f64) -> Result<(), R> {
+    let (s, c) = angle.to_radians().sin_cos();
+    for i in [0, 2, 4] {
+        let x = v[i] * ratio[0] - if i == 0 { position[0] } else { 0. };
+        let y = v[i + 1] * ratio[1] - if i == 0 { position[1] } else { 0. };
+        v[i] = (c * x + s * y) * 100. / scale;
+        v[i + 1] = (c * y - s * x) * 100. / scale;
+    }
+    if v.iter().any(|x| !x.is_finite() || x.abs() > 100000.) {
+        return Err(R::Mask);
+    }
+    Ok(())
+}
+#[test]
+fn nested_mask_unwinds_child_transform_without_moving_handles() -> Result<(), R> {
+    let mut v = [24., 28., 4., 2., -2., 6.];
+    inverse_vertex(&mut v, [0.5, 1.], [10., 20.], 90., 200.)?;
+    for (x, expected) in v.into_iter().zip([4., -1., 1., -1., 3., 0.5]) {
+        assert!((x - expected).abs() < 1e-9);
+    }
+    Ok(())
 }
 
 // Only a single visible path is being recovered here. Two concurrent

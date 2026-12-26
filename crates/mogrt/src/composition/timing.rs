@@ -167,12 +167,16 @@ impl Window {
                 .chain(&mut l.literal.width_keys)
                 .chain(&mut l.opacities)
                 .chain(&mut l.rotations)
+                .chain(l.literal.characters.iter_mut().flatten().flatten())
                 .map(|k| &mut k.0)
                 .chain(l.positions.iter_mut().map(|k| &mut k.0))
                 .chain(l.masks.iter_mut().flat_map(|m| m.keys.iter_mut().map(|k| &mut k.0).chain(m.edges.iter_mut().map(|k| &mut k.0))))
             {
                 *t = self.map(*t)?;
             }
+        }
+        for track in l.literal.characters.iter_mut().flatten() {
+            clip(track, blend)?;
         }
         clip(&mut l.keys, blend)?;
         clip(&mut l.literal.width_keys, blend)?;
@@ -436,6 +440,11 @@ impl Warp {
     fn apply(&self, l: &mut Layer) -> Result<(), R> {
         for curve in [&mut l.keys, &mut l.literal.width_keys, &mut l.rotations, &mut l.opacities] {
             self.retime(curve, |a, b, f| blend(*a, *b, f), 512)?;
+        }
+        for track in l.literal.characters.iter_mut().flatten() {
+            if track.len() > 1 {
+                self.retime(track, |a, b, f| blend(*a, *b, f), 512)?;
+            }
         }
         self.retime(&mut l.positions, |a, b, f| point(*a, *b, f), 512)?;
         let mut budget = 8192usize;

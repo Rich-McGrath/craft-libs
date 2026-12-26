@@ -984,7 +984,7 @@ switch group per style, `<style>/enabled` (`dropShadow`, `innerShadow`, `outerGl
 | Gradient Overlay Offset | 2 components as shown, class (4, 6) | 977 | V (stored), H (unit) |
 | keys | the plain 48-byte records (D.2), `tdb4@5` 1 -> 0, `@68` 1 | 976 | V |
 | expressions | as on effect parameters: `tdb4@120` 1, the text before `tdum` | read-back test s1 (`export-tests\styles\s1`) | V |
-| gradients | `<style>/gradient` is a `GCst` list, not decoded | - | ? |
+| gradients | `gradientFill/gradient` can use the static `GCst` schema. A 0.2 midpoint in the original Mid69 shape rendered 71, 128 and 203 green at 10%, 20% and 40% of a red to green span. Style interpolation approximates this curve with 16 segments per asymmetric interval. The mirrored curve and transfer to layer styles remain estimates. | Mid69 | H |
 
 At 32 bpc After Effects renders the modes 6, 7, 11, 12, 16-22 and 25 of a style as Normal (978);
 at 16 bpc as their formulas. API: `effectcraft_aep::style_map` (table shared by importer and exporter).

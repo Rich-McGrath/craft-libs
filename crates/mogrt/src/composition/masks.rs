@@ -3,7 +3,7 @@
 use super::Reason;
 use craft_aep::{CompHeader, Interpolation, Layer, MaskMode, ShapePath, ValueSource};
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Mask {
     pub mode: &'static str,
     pub inverted: bool,

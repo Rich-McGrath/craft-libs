@@ -736,6 +736,168 @@ fn opacity_layer_reference_never_selects_another_property() {
     assert!(opacity_expression("fake.layer(1).opacity").is_none());
 }
 
+// Bind only local authored keys. Interpolated samples are deliberately not
+// key ordinals. Never rewrite selector text, member keys, or comments.
+fn shape_symbols(mut src: &str, times: &[f64], values: &[[f64; 2]], mut clock: impl FnMut(&str) -> Option<String>) -> Option<String> {
+    if src.len() > 4096 || times.len() > 512 || !src.is_ascii() {
+        return None;
+    }
+    let mut out = String::new();
+    while !src.is_empty() {
+        if out.len() > 4096 || src.starts_with("//") || src.starts_with("/*") {
+            return None;
+        }
+        let first = src.as_bytes()[0];
+        if matches!(first, b'"' | b'\'') {
+            let i = src[1..].find(first as char)? + 2;
+            if src[..i].contains('\\') {
+                return None;
+            }
+            out.push_str(&src[..i]);
+            src = &src[i..];
+            continue;
+        }
+        let n = src.bytes().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'$')).count();
+        if n == 0 {
+            out.push(first as char);
+            src = &src[1..];
+            continue;
+        }
+        let (word, tail) = src.split_at(n);
+        src = tail;
+        if out.trim_ascii_end().ends_with('.') {
+            out.push_str(word);
+            continue;
+        }
+        match word {
+            "numKeys" | "thisProperty.numKeys" => out.push_str(&times.len().to_string()),
+            "key" | "thisProperty.key" => {
+                let (k, tail) = src.trim_ascii_start().strip_prefix('(')?.split_once(')')?;
+                let i = match k.trim_ascii() {
+                    "numKeys" | "thisProperty.numKeys" => times.len(),
+                    n => n.parse::<usize>().ok()?,
+                }
+                .checked_sub(1)?;
+                let tail = tail.trim_ascii_start().strip_prefix('.')?;
+                if let Some(rest) = tail.strip_prefix("time") {
+                    out.push_str(&times.get(i)?.to_string());
+                    src = rest;
+                } else {
+                    let rest = tail.strip_prefix("value")?;
+                    let [x, y] = *values.get(i)?;
+                    if let Some(r) = rest.strip_prefix("[0]") {
+                        out.push_str(&x.to_string());
+                        src = r;
+                    } else if let Some(r) = rest.strip_prefix("[1]") {
+                        out.push_str(&y.to_string());
+                        src = r;
+                    } else {
+                        out.push_str(&format!("[{x},{y}]"));
+                        src = rest;
+                    }
+                }
+                if src.starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '$')) {
+                    return None;
+                }
+            }
+            "inPoint"
+            | "outPoint"
+            | "startTime"
+            | "thisLayer.inPoint"
+            | "thisLayer.outPoint"
+            | "thisLayer.startTime"
+            | "thisComp.duration"
+            | "thisComp.frameDuration" => out.push_str(&clock(word)?),
+            _ => out.push_str(word),
+        }
+    }
+    (out.len() <= 4096).then_some(out)
+}
+
+fn shape_body(src: &str, prop: craft_aep::Property<'_, '_>, layer: Layer<'_, '_>, h: &CompHeader, delay: i32, vector: bool) -> Option<String> {
+    if !formula::zero_clock(h) || h.time_base.timescale == 0 {
+        return None;
+    }
+    let mut times = Vec::new();
+    let mut values = Vec::new();
+    if prop.is_animated() && (src.contains("key") || src.contains("numKeys")) {
+        let list = prop.keys()?;
+        if list.len() > 512 || prop.time_scale() != Some(h.time_base.timescale) {
+            return None;
+        }
+        for key in list.keyframes() {
+            times.push(f64::from(key.time_units()?.checked_add(delay)?) / f64::from(h.time_base.timescale));
+            if vector {
+                let v = key.value()?;
+                let xy = [*v.first()?, *v.get(1)?];
+                if !xy.iter().all(|x| x.abs() <= 100000.) {
+                    return None;
+                }
+                values.push(xy);
+            }
+        }
+        if times.len() != list.len() || times.windows(2).any(|k| k[0] >= k[1]) {
+            return None;
+        }
+    }
+    let header = layer.header()?;
+    shape_symbols(src, &times, &values, |word| formula::clock_symbols(word, &header, h))
+}
+
+/// Resolve an expression on a shape's size or local position. The supplied
+/// pre-expression samples have already been shifted to composition time.
+pub(super) fn shape_vector<'f, 'a>(
+    p: &Project<'f, 'a>,
+    layer: Layer<'f, 'a>,
+    h: &CompHeader,
+    prop: craft_aep::Property<'f, 'a>,
+    base: [f64; 2],
+    delay: i32,
+    keys: &[(i32, [f64; 2])],
+) -> Option<formula::Motion> {
+    if prop.expression_enabled() != Some(true) || !matches!(prop.dims(), Some(2 | 3)) || keys.len() > 512 || prop.is_animated() == keys.is_empty() {
+        return None;
+    }
+    let raw = prop.chunk().child(b"Utf8")?.bytes()?;
+    if raw.len() > 4096 {
+        return None;
+    }
+    let src = std::str::from_utf8(raw).ok()?.trim_ascii().trim_end_matches(';').trim_ascii_end();
+    let expanded = alias::expand(src)?;
+    let body = shape_body(&expanded, prop, layer, h, delay, true)?;
+    let result = if !keys.is_empty() && body.contains("value") {
+        vector_expr::resolve_motion(p, layer, h, &body, base, true, keys)?
+    } else {
+        let mut calls = 0;
+        formula::position(&body, base, h)
+            .or_else(|| {
+                numeric::pair(&body, (h.time_base.timescale, h.time_base.frame_duration, i32::try_from(h.duration_units).ok()?), base, |r| {
+                    calls += 1;
+                    if calls > 8 {
+                        return None;
+                    }
+                    read(p, layer, h, r)
+                })
+            })
+            .or_else(|| vector_expr::resolve(p, layer, h, &body, base, true))?
+    };
+    (!result.is_empty() && result.len() <= 512 && result.iter().all(|(_, xy)| xy.iter().all(|v| v.abs() <= 100000.))).then_some(result)
+}
+
+#[test]
+fn local_shape_keys_respect_authored_indices_and_quoted_names() {
+    let bind = |s: &str| shape_symbols(s, &[0.25, 1.5], &[[10., 20.], [80., 90.]], |name| (name == "inPoint").then(|| "0.125".to_string()));
+    assert_eq!(
+        bind("linear(time,key(1).time,key(numKeys).time,key(1).value,key(2).value)").as_deref(),
+        Some("linear(time,0.25,1.5,[10,20],[80,90])")
+    );
+    assert_eq!(bind("effect('inPoint') + inPoint + key(1).value[1]").as_deref(), Some("effect('inPoint') + 0.125 + 20"));
+    assert_eq!(bind("other.key(1).time").as_deref(), Some("other.key(1).time"));
+    for s in ["key(0).time", "key(3).time", "key(i).time", "key(1).time2", "key(1).speed"] {
+        assert!(bind(s).is_none());
+    }
+}
+
 pub(super) fn group_opacity<'f, 'a>(
     p: &Project<'f, 'a>,
     layer: Layer<'f, 'a>,
@@ -790,7 +952,7 @@ pub(super) fn group_opacity<'f, 'a>(
         }
     }
     let expanded = alias::expand(src)?;
-    let expr = super::literal::key_symbols(&expanded, prop, layer, h)?;
+    let expr = shape_body(&expanded, prop, layer, h, delay, false).or_else(|| super::literal::key_symbols(&expanded, prop, layer, h))?;
     for k in base.iter_mut().flatten() {
         k.1 *= 100.;
     }

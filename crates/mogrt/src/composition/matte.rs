@@ -179,7 +179,10 @@ fn vector_curve<'f, 'a>(
             let normalized = formula::clock_symbols(body, &l.header()?, h)?;
             formula::position(&normalized, base, h)
         });
-        if let Some(result) = parsed.or_else(|| super::controllers::vector_source(project, l, h, p, base, true)) {
+        if let Some(result) = parsed
+            .or_else(|| super::controllers::vector_source(project, l, h, p, base, true))
+            .or_else(|| super::controllers::shape_vector(project, l, h, p, base, delay, &keys))
+        {
             keys = result
         } else {
             if raw.len() > 65536 {
@@ -263,7 +266,11 @@ fn plates<'f, 'a>(
                     }
                 }
             }
-            if transform.entries().iter().any(|e| e.match_name != "ADBE Vector Position") {
+            if transform.entries().iter().any(|e| match e.match_name.as_str() {
+                "ADBE Vector Position" => false,
+                "ADBE Vector Group Opacity" => motion.opacity.is_empty(),
+                _ => true,
+            }) {
                 for tag in ["approximate_matte_bounds", "group_transform"] {
                     if !omitted.contains(&tag) {
                         omitted.push(tag);
@@ -305,6 +312,11 @@ fn plates<'f, 'a>(
         motion.sizes = vector_curve(rect.get("ADBE Vector Rect Size"), size.value, (project, l), h, delay, omitted, "size_expression")?;
         motion.offset =
             vector_curve(rect.get("ADBE Vector Rect Position"), position.value, (project, l), h, delay, omitted, "rect_position_expression")?;
+        // Animated reveals can start at zero area. Use a nonempty sample for the
+        // static bounds check while retaining every zero-size sample in the curve.
+        if let Some((_, bounds)) = motion.sizes.iter().find(|(_, xy)| xy.iter().all(|v| *v >= 0.01)) {
+            size.value = *bounds;
+        }
         if size.source == ValueSource::Keyframed && !motion.sizes.is_empty() {
             size.source = ValueSource::Stored;
         }
@@ -1137,6 +1149,21 @@ fn matte_corners_follow_relative_position_and_scale() {
         scales: vec![],
         opacities: vec![],
     };
+    let motion = PlateMotion {
+        sizes: vec![(0, [0., 40.]), (10, [80., 40.])],
+        group: vec![(0, [0., 0.]), (10, [20., 0.])],
+        opacity: vec![(0, 0.), (10, 1.)],
+        ..Default::default()
+    };
+    let mut plates = rect;
+    plates.part = 1;
+    plates.motions = vec![PlateMotion::default(), motion];
+    assert!(plates.local_corners(5).is_some_and(|p| p[0] == [-10., -20.] && p[2] == [30., 20.]));
+    assert_eq!(plates.alpha(5), Some(0.5));
+    plates.part = 0;
+    assert_eq!(plates.alpha(5), Some(1.));
+    assert!(plates.local_corners(5).is_some_and(|p| p[0] == [-50., -30.]));
+    let rect = plates;
     let pts = rect.vertices([50., 20.], [100., 50.], [2., 3.], 0., 0);
     assert!(pts.is_some_and(|p| p[0][..2] == [0., 0.] && p[2][..2] == [50., 20.]));
     assert!(rect.vertices([0.; 2], [0.; 2], [0., 1.], 0., 0).is_none());

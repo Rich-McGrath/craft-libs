@@ -59,7 +59,7 @@ fn full_canvas<'f, 'a>(comps: &graph::Index<'f, 'a>, root: u32, path: &[u32], gr
         if layer.track_matte().is_some() {
             return Err("nested_matte");
         }
-        if !layer.mask_atoms().is_empty() {
+        if !layer.mask_atoms().is_empty() && crate::composition::masks::read(layer, &h, 0).is_err() {
             return Err("nested_masks");
         }
         if !super::layers::controls_only(layer) {
@@ -228,7 +228,7 @@ fn preview_contours(groups: &[craft_aep::ShapeGroup], out: &mut [(Vec<usize>, La
 
     for (index, g) in groups.iter().enumerate() {
         use craft_aep::ShapeItem;
-        let count = g.items.iter().filter(|v| matches!(v, ShapeItem::Path { .. })).count();
+        let count = g.items.iter().filter(|v| matches!(v, ShapeItem::Path { .. } | ShapeItem::Rect { .. })).count();
         if count > 1 {
             report(out, "vector_multiple_paths");
         }
@@ -610,7 +610,7 @@ pub(super) fn append<'f, 'a>(p: &Project<'f, 'a>, comps: &graph::Index<'f, 'a>, 
                             || l.omitted_matte()
                             || !l.matte_omissions().is_empty()
                             || l.literal.skipped_effects
-                            || !l.masks.is_empty()
+                            || (!l.masks.is_empty() && !l.literal.fx_channels.contains("nested_mask_projected"))
                         {
                             report(out, "grid_projection_unverified");
                             continue;

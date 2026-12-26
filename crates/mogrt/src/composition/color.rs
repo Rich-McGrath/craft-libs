@@ -488,6 +488,52 @@ fn shape_overlay(ctx: &Context<'_, '_, '_>, g: craft_aep::PropGroup<'_, '_>) -> 
     }
     Ok((color, mode))
 }
+fn text_ramp(g: craft_aep::PropGroup<'_, '_>) -> Result<(literal::GradientStops, [f64; 7]), &'static str> {
+    let mut stops = craft_aep::style_gradient_stops(g)?;
+    let read = |key, default| match g.get(key) {
+        None => Ok(default),
+        Some(craft_aep::PropNode::Property(p)) if !p.is_animated() && p.expression_enabled() != Some(true) => {
+            p.static_value().and_then(|v| v.first().copied()).filter(|x| x.is_finite()).ok_or("style_ramp_unknown")
+        }
+        _ => Err("style_ramp_dynamic"),
+    };
+    let kind = read("gradientFill/type", 1.)?;
+    if !matches!(kind, 1. | 2. | 4.) {
+        return Err("style_ramp_type");
+    }
+    let mode = read("gradientFill/mode2", 1.)?;
+    if !matches!(mode, 1. | 5. | 11. | 13. | 16. | 17. | 18. | 29.) {
+        return Err("style_ramp_blend");
+    }
+    if read("gradientFill/align", 1.)? != 1. {
+        return Err("style_ramp_canvas");
+    }
+    let [x, y] = match g.get("gradientFill/offset") {
+        None => [0., 0.],
+        Some(craft_aep::PropNode::Property(p)) if !p.is_animated() && p.expression_enabled() != Some(true) => {
+            let v = p.static_value().ok_or("style_ramp_offset")?;
+            let [x, y] = v.as_slice() else { return Err("style_ramp_offset") };
+            if !(x.abs() <= 1000. && y.abs() <= 1000.) {
+                return Err("style_ramp_offset");
+            }
+            [*x, *y]
+        }
+        _ => return Err("style_ramp_offset"),
+    };
+    let angle = read("gradientFill/angle", 90.)?;
+    let scale = read("gradientFill/scale", 100.)?;
+    let opacity = read("gradientFill/opacity", 100.)?;
+    if read("gradientFill/reverse", 0.)? == 1. {
+        stops.reverse();
+        for (at, _) in &mut stops {
+            *at = 1. - *at;
+        }
+    }
+    if !(1.0..=1000.).contains(&scale) || !(0.0..=100.).contains(&opacity) {
+        return Err("style_ramp_range");
+    }
+    Ok((stops, [angle, scale, opacity, mode, x, y, kind]))
+}
 fn style_tags(ctx: &Context<'_, '_, '_>, owner: craft_aep::Layer<'_, '_>, items: &mut [Layer]) {
     use craft_aep::PropNode::{Group, Property};
     let Some(root) = owner.properties() else { return };
@@ -552,6 +598,29 @@ fn style_tags(ctx: &Context<'_, '_, '_>, owner: craft_aep::Layer<'_, '_>, items:
             }
             "gradientFill" => {
                 if let Group(g) = entry.node {
+                    if styles.flags() == Some(1) && entry.match_name == "gradientFill/enabled" && g.flags() == Some(1) {
+                        tags.insert("style_ramp_active");
+                        for item in items.iter_mut() {
+                            item.literal.fx_channels.insert(if item.composition != ctx.id || owner.header().is_none_or(|o| o.id != item.id) {
+                                "style_ramp_parent"
+                            } else if matches!(item.content, Content::Text { .. }) {
+                                match text_ramp(g) {
+                                    Ok(r) => {
+                                        item.literal.style_ramp = Some(r);
+                                        tags.insert("style_ramp_applied");
+                                    }
+                                    Err(tag) => {
+                                        tags.insert(tag);
+                                    }
+                                }
+                                "style_ramp_text"
+                            } else {
+                                "style_ramp_shape"
+                            });
+                        }
+                    } else {
+                        tags.insert("style_ramp_inactive");
+                    }
                     for e in g.entries().into_iter().take(32) {
                         tags.insert(match e.match_name.as_str() {
                             "gradientFill/gradient" => "overlay_gradient_record",
@@ -810,6 +879,19 @@ pub(in super::super) fn project<'f, 'a>(
         for item in items.iter_mut() {
             let fill = match &mut item.content {
                 Content::Text { fill, .. } => fill,
+                Content::Rectangle { fill, stroke, .. } if item.literal.fx_channels.contains("vector_rect_preview") => {
+                    if let Ok(f) = &filter {
+                        let alpha = stroke[3];
+                        if alpha > 0. {
+                            *stroke = f.apply((*stroke, None)).0;
+                            stroke[3] = alpha;
+                        }
+                    }
+                    if fill[3] == 0. {
+                        continue;
+                    }
+                    fill
+                }
                 Content::Rectangle { fill, .. }
                     if item.composition == id && owner.header().is_some_and(|h| h.id == item.id && h.layer_type == craft_aep::LayerType::Av) =>
                 {

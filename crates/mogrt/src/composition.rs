@@ -1,6 +1,7 @@
 //! Decode the native subset of an embedded AEP. Local evidence: T1 (shadow),
 //! T3 (text), T4 (rectangle with uniform scale). See README for limitations.
 mod bindings;
+mod character;
 mod controllers;
 mod curves;
 mod dependent;
