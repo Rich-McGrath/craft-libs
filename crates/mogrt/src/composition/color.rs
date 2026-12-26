@@ -30,6 +30,11 @@ impl Layer {
     pub fn midtone(&self) -> Option<(Source, Color, [f32; 2])> {
         self.literal.midtone
     }
+    /// Contribution of the linked Tritone midtone to each projected RGB
+    /// stop, including generated half-luma breaks. Independent of opacity.
+    pub fn midtone_weights(&self) -> &[f32] {
+        &self.literal.gradient_weights
+    }
     /// Linked solid overlay RGB. Its opacity belongs to the style.
     pub fn overlay_source(&self) -> Option<Source> {
         self.literal.overlay_source
@@ -49,6 +54,9 @@ impl Layer {
     }
     /// Source composition, layer, zero-based effect slot and stored
     /// parameter index of a directly linked, unmixed text fill.
+    pub fn stroke_source(&self) -> Option<Source> {
+        self.literal.stroke_source
+    }
     pub fn fill_source(&self) -> Option<(u32, u32, usize, usize)> {
         self.literal.fill_source
     }
@@ -283,21 +291,22 @@ impl Filter {
     // Encoded RGB and luma vary linearly between shape stops. Tritone is
     // piecewise linear with a break at half luma. Transforming endpoints
     // alone drops the middle palette color on black-to-white gradients.
-    fn map_stops(&self, stops: &mut literal::GradientStops) {
-        if let Self::Tritone(_, mid, _, w) = *self
-            && w > 0.
-            && stops.len() < 64
-        {
+    fn map_stops(&self, stops: &mut literal::GradientStops) -> Vec<f32> {
+        let Self::Tritone(_, mid, _, w) = *self else { return Vec::new() };
+        let mut weights = Vec::with_capacity(stops.len());
+        if w > 0. && stops.len() < 64 {
             let mut mapped = Vec::with_capacity(stops.len());
             for pair in stops.windows(2) {
                 let ((p, a), (q, b)) = (pair[0], pair[1]);
                 mapped.push((p, self.apply((a, None)).0));
+                weights.push(mid_weight(a) * w);
                 let (lo, hi) = (luma(a), luma(b));
                 if p < q && lo.min(hi) < 0.5 && lo.max(hi) > 0.5 {
                     let u = (0.5 - lo) / (hi - lo);
                     let at = p + (q - p) * f64::from(u);
                     let src = std::array::from_fn(|i| a[i] * (1. - u) + b[i] * u);
                     mapped.push((at, mix((src, None), mid, w).0));
+                    weights.push(w);
                 }
             }
             // Keep every authored stop if extra breaks would exceed the
@@ -306,13 +315,17 @@ impl Filter {
                 && mapped.len() < 64
             {
                 mapped.push((p, self.apply((c, None)).0));
+                weights.push(mid_weight(c) * w);
                 *stops = mapped;
-                return;
+                return weights;
             }
+            weights.clear();
         }
         for (_, c) in stops {
+            weights.push(mid_weight(*c) * w);
             *c = self.apply((*c, None)).0;
         }
+        weights
     }
 
     fn apply(&self, src: Paint) -> Paint {
@@ -610,6 +623,39 @@ fn text_ramp(g: craft_aep::PropGroup<'_, '_>) -> Result<(literal::GradientStops,
     }
     Ok((stops, [angle, scale, opacity, mode, x, y, kind]))
 }
+// Static local drop shadows only. Layer-style angles describe the light,
+// while the graphic layer stores the direction of the cast shadow.
+fn local_shadow(g: craft_aep::PropGroup<'_, '_>) -> Option<super::Shadow> {
+    use craft_aep::PropNode::Property;
+    let values = |key| match g.get(key)? {
+        Property(p) if !p.is_animated() && p.expression_enabled() != Some(true) => p.static_value(),
+        _ => None,
+    };
+    let scalar = |key| match values(key)?.as_slice() {
+        [n] if n.is_finite() => Some(*n),
+        _ => None,
+    };
+    if scalar("dropShadow/useGlobalAngle")? != 0. || scalar("dropShadow/chokeMatte")? != 0. || !matches!(scalar("dropShadow/mode2")?, 1. | 5.) {
+        return None;
+    }
+    let raw = values("dropShadow/color")?;
+    let [_, r, g, b] = raw.as_slice() else {
+        return None;
+    };
+    let color = [(*r / 255.) as f32, (*g / 255.) as f32, (*b / 255.) as f32, 1.];
+    let opacity = scalar("dropShadow/opacity")?;
+    let direction = (270. - scalar("dropShadow/localLightingAngle")?).rem_euclid(360.);
+    let distance = scalar("dropShadow/distance")?;
+    let softness = scalar("dropShadow/blur")?;
+    if !color.iter().all(|x| (0.0..=1.).contains(x))
+        || !(0.0..=100.).contains(&opacity)
+        || !(0.0..=1000.).contains(&distance)
+        || !(0.0..=1000.).contains(&softness)
+    {
+        return None;
+    }
+    Some(super::Shadow { color, opacity, direction, distance, softness, only: false, motion: Default::default() })
+}
 fn style_tags(ctx: &Context<'_, '_, '_>, owner: craft_aep::Layer<'_, '_>, items: &mut [Layer]) {
     use craft_aep::PropNode::{Group, Property};
     let Some(root) = owner.properties() else { return };
@@ -723,7 +769,22 @@ fn style_tags(ctx: &Context<'_, '_, '_>, owner: craft_aep::Layer<'_, '_>, items:
                 }
                 "style_gradient_overlay"
             }
-            "dropShadow" => "style_shadow",
+            "dropShadow" => {
+                if styles.flags() == Some(1)
+                    && entry.match_name == "dropShadow/enabled"
+                    && let Group(group) = entry.node
+                    && group.flags() == Some(1)
+                    && let [item] = items
+                    && item.composition == ctx.id
+                    && let Content::Text { shadow, .. } = &mut item.content
+                    && shadow.is_none()
+                    && let Some(s) = local_shadow(group)
+                {
+                    *shadow = Some(s);
+                    tags.insert("style_shadow_projected");
+                }
+                "style_shadow"
+            }
             "outerGlow" | "innerGlow" => "style_glow",
             "frameFX" => "style_stroke",
             _ => continue,
@@ -950,13 +1011,17 @@ pub(in super::super) fn project<'f, 'a>(
                     (Ok(f), Content::Rectangle { fill, stroke, .. }) if direct && item.literal.fx_channels.contains("vector_plate") => {
                         if let Filter::Tritone(a, b, c, w) = f {
                             let weights = [mid_weight(*fill) * w, mid_weight(*stroke) * w];
-                            item.literal.midtone =
-                                b.1.filter(|_| {
-                                    item.literal.vector_gradient.is_none() && (weights[0] > 0. && fill[3] > 0. || weights[1] > 0. && stroke[3] > 0.)
-                                })
-                                .map(|src| (src, b.0, weights));
+                            // Measure the source luma before replacing any RGB,
+                            // including on the budget fallback without extra stops.
+                            let gradient = item.literal.vector_gradient.as_mut().map(|g| f.map_stops(&mut g.3));
+                            let fill_linked = gradient.as_ref().map_or(weights[0] > 0. && fill[3] > 0., |v| v.iter().any(|&x| x > 0.));
+                            item.literal.midtone = b.1.filter(|_| fill_linked || weights[1] > 0. && stroke[3] > 0.).map(|src| (src, b.0, weights));
+                            item.literal.gradient_weights = gradient.filter(|_| item.literal.midtone.is_some()).unwrap_or_default();
                             if item.literal.midtone.is_some() {
                                 item.literal.fx_channels.insert("tritone_live_mid");
+                                if !item.literal.gradient_weights.is_empty() && fill_linked {
+                                    item.literal.fx_channels.insert("tritone_gradient_mid");
+                                }
                             }
                             for (paint, label) in [(a, "tritone_dark_link"), (b, "tritone_mid_link"), (c, "tritone_light_link")] {
                                 if paint.1.is_some_and(|src| (src.0, src.1, src.2) != (id, item.id, slot)) {
@@ -974,12 +1039,9 @@ pub(in super::super) fn project<'f, 'a>(
                         if item.literal.fill_source.is_some() {
                             item.literal.fx_channels.insert("tritone_fill_endpoint");
                         }
-                        if f.apply((*stroke, None)).1.is_some() {
+                        (*stroke, item.literal.stroke_source) = f.apply((*stroke, item.literal.stroke_source));
+                        if item.literal.stroke_source.is_some() && stroke[3] > 0. {
                             item.literal.fx_channels.insert("tritone_stroke_endpoint");
-                        }
-                        *stroke = f.apply((*stroke, None)).0;
-                        if let Some(grad) = &mut item.literal.vector_gradient {
-                            f.map_stops(&mut grad.3);
                         }
                         "tritone_preview"
                     }
@@ -1006,6 +1068,16 @@ pub(in super::super) fn project<'f, 'a>(
             let tag = if alone {
                 match ctx.single_shadow(items, &fields) {
                     Ok(()) => "shadow_projected",
+                    Err(code) => code,
+                }
+            } else if matches!(items, [Layer { content: Content::Text { shadow: None, .. }, .. }])
+                && effects.iter().filter(|e| e.enabled() != Some(false) && e.match_name() == "ADBE Drop Shadow").count() == 1
+                && fields.iter().any(|f| f.index == 6 && !expression(f) && matches!(f.value(), Some(V::Bool(false))))
+            {
+                // A partial preview can retain a single local drop shadow.
+                // Filters after it may still change the combined result.
+                match ctx.single_shadow(items, &fields) {
+                    Ok(()) => "shadow_stack_projected",
                     Err(code) => code,
                 }
             } else {
@@ -1077,14 +1149,34 @@ mod tests {
     fn tritone_preserves_midtones_on_rising_and_falling_gradient_segments() {
         let f = Filter::Tritone(([0., 0., 1., 1.], None), ([1.; 4], None), ([1., 0., 0., 1.], None), 0.5);
         let mut stops = vec![(0., [0.; 4]), (0.25, [1.; 4]), (1., [0.; 4])];
-        f.map_stops(&mut stops);
+        assert_eq!(f.map_stops(&mut stops), [0., 0.5, 0., 0.5, 0.]);
         assert_eq!(stops.len(), 5);
         assert_eq!(stops[1], (0.125, [0.75, 0.75, 0.75, 0.5]));
         assert_eq!(stops[3], (0.625, stops[1].1));
         let mut dense = (0..63).map(|i| (i as f64 / 62., [(i % 2) as f32; 4])).collect();
-        f.map_stops(&mut dense);
+        assert_eq!(f.map_stops(&mut dense), vec![0.; 63]);
         assert_eq!(dense.len(), 63);
         assert_eq!(dense[0].1, [0., 0., 0.5, 0.]);
+    }
+
+    #[test]
+    fn gradient_midtone_delta_matches_reapplying_the_filter() {
+        let source = Some((2, 3, 4, 5));
+        let filter = |mid| Filter::Tritone(([0.; 4], None), (mid, source), ([1.; 4], None), 0.75);
+        let old = [0.2, 0.5, 0.9, 1.];
+        let new = [0.6, 0.3, 0.2, 1.];
+        let mut initial = vec![(0., [0.1, 0.2, 0.3, 0.]), (0.75, [0.75; 4]), (1., [0.5; 4])];
+        let mut edited = initial.clone();
+        let weights = filter(old).map_stops(&mut initial);
+        assert_eq!(weights, filter(new).map_stops(&mut edited));
+        assert_eq!(weights.len(), 4);
+        for (((p, before), (q, after)), weight) in initial.iter().zip(&edited).zip(weights) {
+            assert_eq!(p, q);
+            assert_eq!(before[3], after[3]);
+            for i in 0..3 {
+                assert!((before[i] + weight * (new[i] - old[i]) - after[i]).abs() < 1e-6);
+            }
+        }
     }
 
     #[test]

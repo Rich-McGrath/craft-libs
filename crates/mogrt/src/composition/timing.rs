@@ -145,7 +145,7 @@ impl Window {
         i32::try_from(n / d).ok().and_then(|t| t.checked_add(self.delay)).ok_or(R::Timing)
     }
 
-    pub fn apply(&self, l: &mut Layer) -> Result<(), R> {
+    pub fn apply(&self, l: &mut Layer, frame: u32) -> Result<(), R> {
         if let crate::composition::Content::Text { shadow: Some(shadow), .. } = &mut l.content {
             for keys in &mut shadow.motion {
                 if let Some(warp) = &self.warp {
@@ -159,7 +159,7 @@ impl Window {
             }
         }
         if let Some(warp) = &self.warp {
-            warp.apply(l)?;
+            warp.apply(l, frame)?;
         } else if self.delay != 0 || self.scale.0 != self.scale.1 {
             for t in l
                 .keys
@@ -437,7 +437,7 @@ impl Warp {
         }
         range.ok_or(R::TimingWindow)
     }
-    fn apply(&self, l: &mut Layer) -> Result<(), R> {
+    fn apply(&self, l: &mut Layer, frame: u32) -> Result<(), R> {
         for curve in [&mut l.keys, &mut l.literal.width_keys, &mut l.rotations, &mut l.opacities] {
             self.retime(curve, |a, b, f| blend(*a, *b, f), 512)?;
         }
@@ -447,23 +447,84 @@ impl Warp {
             }
         }
         self.retime(&mut l.positions, |a, b, f| point(*a, *b, f), 512)?;
+        // Authored remaps may have more subframe intersections than the
+        // serialized key limit. Sample paired masks on the parent clock then.
+        let sampled = Warp(self.0.clone(), self.1.or(Some(frame)));
         let mut budget = 8192usize;
         for mask in &mut l.masks {
             let n = mask.keys.first().ok_or(R::Mask)?.1.len().max(1);
-            self.retime(
-                &mut mask.keys,
-                |a, b, f| a.iter().zip(b).map(|(u, v)| std::array::from_fn(|i| blend(u[i], v[i], f))).collect(),
-                256.min(budget / n),
-            )?;
-            self.retime(&mut mask.edges, |u, v, f| std::array::from_fn(|i| blend(u[i], v[i], f)), 256.min(budget / n))?;
+            let paired = mask.keys.len() > 1 && mask.keys.iter().map(|p| p.0).eq(mask.edges.iter().map(|p| p.0));
+            let limit = if paired && n <= 16 { 512 } else { 256.min(budget / n) };
+            let clock = if paired && n <= 16 { &sampled } else { self };
+            clock.retime(&mut mask.keys, |a, b, f| a.iter().zip(b).map(|(u, v)| std::array::from_fn(|i| blend(u[i], v[i], f))).collect(), limit)?;
+            clock.retime(&mut mask.edges, |u, v, f| std::array::from_fn(|i| blend(u[i], v[i], f)), limit)?;
+            if paired && n <= 16 {
+                compact_motion(&mut mask.keys, &mut mask.edges);
+            }
             budget = budget.checked_sub(mask.keys.len() * n).ok_or(R::Mask)?;
         }
         Ok(())
     }
 }
 
+// Preserve the common opacity/geometry clock. Check every discarded sample
+// against the final chord, so small errors cannot accumulate over long holds.
+pub(in crate::composition) fn compact_motion(keys: &mut Vec<(i32, Vec<[f64; 6]>)>, edges: &mut Vec<(i32, [f64; 3])>) {
+    if keys.len() < 3 || !keys.iter().map(|p| p.0).eq(edges.iter().map(|p| p.0)) {
+        return;
+    }
+    let mut keep = vec![false; keys.len()];
+    let mut todo = vec![(0, keys.len() - 1)];
+    let mut budget = 1_000_000usize;
+    while let Some((a, b)) = todo.pop() {
+        keep[a] = true;
+        keep[b] = true;
+        let span = f64::from(keys[b].0) - f64::from(keys[a].0);
+        if span <= 0. {
+            return;
+        }
+        let mut worst = 1.;
+        let mut split = None;
+        for i in a + 1..b {
+            let n = keys[i].1.len();
+            if n != keys[a].1.len() || n != keys[b].1.len() || budget < n * 6 + 3 {
+                return;
+            }
+            budget -= n * 6 + 3;
+            let f = (f64::from(keys[i].0) - f64::from(keys[a].0)) / span;
+            let components = |j: usize| keys[j].1.iter().flatten().chain(edges[j].1.iter());
+            for (k, ((&x, &y), &z)) in components(a).zip(components(b)).zip(components(i)).enumerate() {
+                let tolerance = if k == n * 6 { 1e-8 } else { 0.001 };
+                let error = (blend(x, y, f) - z).abs() / tolerance;
+                if !error.is_finite() {
+                    return;
+                }
+                if error > worst {
+                    worst = error;
+                    split = Some(i);
+                }
+            }
+        }
+        if let Some(i) = split {
+            todo.extend([(a, i), (i, b)]);
+        }
+    }
+    let mut flags = keep.iter();
+    keys.retain(|_| flags.next() == Some(&true));
+    let mut flags = keep.iter();
+    edges.retain(|_| flags.next() == Some(&true));
+}
+
 #[cfg(test)]
 mod warp_tests {
+    #[test]
+    fn dense_matte_preserves_both_turns_and_opacity_flashes() {
+        let mut keys = (0..=450).map(|i| (i, vec![[f64::from(i.min(450 - i)); 6]; 4])).collect();
+        let mut edges = (0..=450).map(|i| (i, [f64::from(i != 120), 0., 0.])).collect();
+        compact_motion(&mut keys, &mut edges);
+        assert_eq!(keys.iter().map(|v| v.0).collect::<Vec<_>>(), [0, 119, 120, 121, 225, 450]);
+        assert!(edges.iter().map(|v| v.0).eq(keys.iter().map(|v| v.0)));
+    }
     use super::*;
     #[test]
     fn dense_numeric_warp_samples_every_frame_without_exceeding_the_budget() -> Result<(), R> {

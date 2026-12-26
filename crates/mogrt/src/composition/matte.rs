@@ -5,6 +5,7 @@ use craft_aep::{Comp, CompHeader, LayerType, MatteMode, Project, Rational, Value
 
 #[derive(Default)]
 struct Trace {
+    rectangle_receiver: bool,
     depth: u8,
     stop: &'static str,
     details: Vec<&'static str>,
@@ -33,6 +34,7 @@ pub(super) fn apply<'f, 'a>(
     h: &CompHeader,
     duration: Rational,
     out: &mut [Layer],
+    resolve_matte: bool,
 ) -> Result<(), Reason> {
     let matte = layer.track_matte().ok_or(Reason::Matte)?;
     let mut previous = None;
@@ -49,7 +51,11 @@ pub(super) fn apply<'f, 'a>(
         }
         previous = Some(candidate);
     }
-    let mut trace = Trace { stop: "missing_source", ..Default::default() };
+    let rectangle_receiver = resolve_matte
+        && matte.mode == MatteMode::AlphaInverted
+        && !out.is_empty()
+        && out.iter().all(|l| l.literal.fx_channels.contains("vector_rect_preview"));
+    let mut trace = Trace { rectangle_receiver, stop: "missing_source", ..Default::default() };
     let mut rect = selected.and_then(|v| Rectangle::read(p, comp, v, h, duration, matte.mode, (true, &mut trace)));
     let omissions = if let Some(r) = &rect {
         let mut tags = r.omitted.clone();
@@ -201,7 +207,12 @@ impl PlateMotion {
     }
 }
 
-fn plate_transform<'f, 'a>(h: &CompHeader, delay: i32, group: craft_aep::PropGroup<'f, 'a>) -> Result<Option<PlateTransform>, &'static str> {
+fn plate_transform<'f, 'a>(
+    h: &CompHeader,
+    delay: i32,
+    group: craft_aep::PropGroup<'f, 'a>,
+    context: Option<(&Project<'f, 'a>, craft_aep::Layer<'f, 'a>)>,
+) -> Result<Option<PlateTransform>, &'static str> {
     use craft_aep::PropNode;
     let vector = |name, limit: f64, reason| -> Result<super::formula::Motion, &'static str> {
         let Some(node) = group.get(name) else { return Ok(vec![]) };
@@ -223,7 +234,10 @@ fn plate_transform<'f, 'a>(h: &CompHeader, delay: i32, group: craft_aep::PropGro
             vec![]
         };
         let base = if prop.is_animated() { keys.first().ok_or(reason)?.1 } else { prop.static_value().and_then(|v| xy(&v)).ok_or(reason)? };
-        if keys.is_empty() {
+        if prop.expression_enabled() == Some(true) {
+            let (project, layer) = context.ok_or(reason)?;
+            keys = resolved_geometry(project, layer, h, prop, base, delay, &keys)?;
+        } else if keys.is_empty() {
             keys.push((0, base));
         }
         if !valid_matte_position(&keys) || keys.iter().any(|(_, v)| v.iter().any(|n| n.abs() > limit)) {
@@ -250,6 +264,72 @@ fn plate_transform<'f, 'a>(h: &CompHeader, delay: i32, group: craft_aep::PropGro
         return Ok(None);
     }
     Ok(Some(PlateTransform { anchor, scale, rotation }))
+}
+fn resolved_geometry<'f, 'a>(
+    p: &Project<'f, 'a>,
+    l: craft_aep::Layer<'f, 'a>,
+    h: &CompHeader,
+    prop: craft_aep::Property<'f, 'a>,
+    base: XY,
+    delay: i32,
+    keys: &[(i32, XY)],
+) -> Result<super::formula::Motion, &'static str> {
+    if !matches!(prop.dims(), Some(2 | 3)) {
+        return Err("matte_geometry_dimensions");
+    }
+    if let Some(track) = super::controllers::shape_vector(p, l, h, prop, base, delay, keys) {
+        return Ok(track);
+    }
+    super::controllers::vector_expr::rectangle_formula(p, l, h, prop, base, keys)
+}
+
+// Resolve the pivot with its own rectangle as a unit. Never change the
+// stored mask if any participating dimension or transform is unknown.
+fn resolve_plate<'f, 'a>(
+    (p, l, h, delay): (&Project<'f, 'a>, craft_aep::Layer<'f, 'a>, &CompHeader, i32),
+    group: craft_aep::PropGroup<'f, 'a>,
+    rect: craft_aep::PropGroup<'f, 'a>,
+    [origin, size, offset]: [XY; 3],
+    motion: &PlateMotion,
+) -> Result<PlateMotion, &'static str> {
+    let mut result = motion.clone();
+    result.transform = plate_transform(h, delay, group, Some((p, l)))?;
+    for (node, base, curve, bounds) in [
+        (group.get("ADBE Vector Position"), origin, &mut result.group, false),
+        (rect.get("ADBE Vector Rect Size"), size, &mut result.sizes, true),
+        (rect.get("ADBE Vector Rect Position"), offset, &mut result.offset, false),
+    ] {
+        let Some(craft_aep::PropNode::Property(prop)) = node else { continue };
+        if prop.expression_enabled() != Some(true) {
+            continue;
+        }
+        let mut input = if prop.is_animated() {
+            if prop.time_scale() != Some(h.time_base.timescale) {
+                return Err("matte_geometry_time");
+            }
+            super::curves::keys(prop, |v| Some([*v.first()?, *v.get(1)?])).ok_or("matte_geometry_keys")?
+        } else {
+            vec![]
+        };
+        for (t, _) in &mut input {
+            *t = t.checked_add(delay).ok_or("matte_geometry_time")?;
+        }
+        let mut track = resolved_geometry(p, l, h, prop, base, delay, &input)?;
+        if !valid_matte_position(&track) {
+            return Err("matte_geometry_range");
+        }
+        for (_, xy) in &mut track {
+            if bounds {
+                if xy.iter().any(|v| !(0.0..=16384.).contains(v)) {
+                    return Err("matte_geometry_size");
+                }
+            } else {
+                *xy = [xy[0] - base[0], xy[1] - base[1]];
+            }
+        }
+        *curve = track;
+    }
+    Ok(result)
 }
 fn vector_curve<'f, 'a>(
     node: Option<craft_aep::PropNode<'f, 'a>>,
@@ -322,7 +402,7 @@ fn plates<'f, 'a>(
     project: &Project<'f, 'a>,
     l: craft_aep::Layer<'f, 'a>,
     h: &CompHeader,
-    (delay, stage): (i32, &mut &'static str),
+    (delay, stage, rectangle_receiver): (i32, &mut &'static str, bool),
     motions: &mut Vec<PlateMotion>,
     additional: &mut Vec<(XY, XY)>,
     omitted: &mut Vec<&'static str>,
@@ -356,7 +436,7 @@ fn plates<'f, 'a>(
             // Keep stored geometry as a unit when an expression can change
             // the pivot independently of the unresolved rectangle bounds.
             if !transform.entries().iter().any(|e| matches!(e.node,PropNode::Property(p) if p.expression_enabled()==Some(true))) {
-                match plate_transform(h, delay, transform) {
+                match plate_transform(h, delay, transform, None) {
                     Ok(Some(tr)) => {
                         if !omitted.contains(&"matte_group_transform_projected") {
                             omitted.push("matte_group_transform_projected");
@@ -451,6 +531,21 @@ fn plates<'f, 'a>(
         *stage = "plate_rect_offset";
         motion.offset =
             vector_curve(rect.get("ADBE Vector Rect Position"), position.value, (project, l), h, delay, omitted, "rect_position_expression")?;
+        if rectangle_receiver
+            && let Some(PropNode::Group(group)) = v.get("ADBE Vector Transform Group")
+            && matches!(group.get("ADBE Vector Anchor"),Some(PropNode::Property(anchor)) if anchor.expression_enabled()==Some(true))
+        {
+            let tag = match resolve_plate((project, l, h, delay), group, rect, [shape.position.value, size.value, position.value], &motion) {
+                Ok(resolved) => {
+                    motion = resolved;
+                    "matte_geometry_projected"
+                }
+                Err(tag) => tag,
+            };
+            if !omitted.contains(&tag) {
+                omitted.push(tag);
+            }
+        }
         // Animated reveals can start at zero area. Use a nonempty sample for the
         // static bounds check while retaining every zero-size sample in the curve.
         if let Some((_, bounds)) = motion.sizes.iter().find(|(_, xy)| xy.iter().all(|v| *v >= 0.01)) {
@@ -1006,7 +1101,8 @@ impl Rectangle {
             LayerType::Shape => {
                 *stage = "matte_plates";
                 let mut blocked = "plate_unknown";
-                let Some((size, mut center, alpha)) = plates(p, l, h, (window.delay, &mut blocked), &mut motions, &mut additional, &mut omitted)
+                let Some((size, mut center, alpha)) =
+                    plates(p, l, h, (window.delay, &mut blocked, trace.rectangle_receiver), &mut motions, &mut additional, &mut omitted)
                 else {
                     trace.details.push(blocked);
                     shape_features(l, &mut trace.details);
@@ -1039,7 +1135,12 @@ impl Rectangle {
                         return None;
                     }
                     *stage = "matte_child_rejected";
-                    let mut nested = Trace { depth: trace.depth + 1, stop: "matte_child_layout", ..Default::default() };
+                    let mut nested = Trace {
+                        rectangle_receiver: trace.rectangle_receiver,
+                        depth: trace.depth + 1,
+                        stop: "matte_child_layout",
+                        ..Default::default()
+                    };
                     let Some(mut children) = Self::children(p, &comp, h, window.source, inverted, &mut nested) else {
                         trace.details.push(nested.stop);
                         trace.details.extend(nested.details);
@@ -1475,6 +1576,9 @@ impl Rectangle {
                 let mut samples = mask.keys.into_iter().zip(mask.edges).map(|((t, v), (_, e))| (t, (v, e))).collect();
                 compact_holds(&mut samples);
                 (mask.keys, mask.edges) = samples.into_iter().map(|(t, (v, e))| ((t, v), (t, e))).unzip();
+                if self.omitted.contains(&"matte_geometry_projected") {
+                    super::graph::timing::compact_motion(&mut mask.keys, &mut mask.edges);
+                }
             }
             for (_, vertices) in &mask.keys {
                 if vertices.len() > budget {
@@ -2071,7 +2175,10 @@ fn single_plate_precomp_uses_child_bounds_and_outer_scale() -> Result<(), Reason
             .ok_or(Reason::Graph)?;
         let h = p.all_items().into_iter().find_map(|v| v.comp()?.header()).ok_or(Reason::Graph)?;
         let mut stage = "";
-        assert_eq!(plates(&p, shape, &h, (0, &mut stage), &mut Vec::new(), &mut Vec::new(), &mut Vec::new()), Some(([480., 180.], [0., 0.], 1.)));
+        assert_eq!(
+            plates(&p, shape, &h, (0, &mut stage, false), &mut Vec::new(), &mut Vec::new(), &mut Vec::new()),
+            Some(([480., 180.], [0., 0.], 1.))
+        );
         let mut groups = shape.shape_groups();
         let g = groups.first_mut().ok_or(Reason::Graph)?;
         g.position = craft_aep::Tracked { value: [110., -5.], source: ValueSource::Stored };

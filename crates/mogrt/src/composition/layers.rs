@@ -559,6 +559,22 @@ fn nested_contours_keep_their_own_paint_and_bound_recursion() -> Result<(), R> {
     Ok(())
 }
 
+// Resolve a direct, static color expression through its exact composition,
+// layer and effect slot. Never infer a source from a coincident RGB value.
+type VectorPaint = ([f32; 4], (u32, u32, usize, usize));
+fn vector_color<'f, 'a>(p: &Project<'f, 'a>, layer: craft_aep::Layer<'f, 'a>, expr: &str) -> Option<VectorPaint> {
+    let (owner, field, slot) = super::controllers::linked_color(p, layer, expr).ok()?;
+    let id = p.all_items().into_iter().find_map(|item| {
+        item.comp()?
+            .layers()
+            .take(128)
+            .any(|l| l.chunk().as_chunk().zip(owner.chunk().as_chunk()).is_some_and(|(a, b)| std::ptr::eq(a, b)))
+            .then(|| item.id())
+            .flatten()
+    })?;
+    Some((color::static_color(&field)?, (id, owner.header()?.id, slot, field.index)))
+}
+
 pub(super) fn vector_stroke<'f, 'a>(
     p: &Project<'f, 'a>,
     layer: craft_aep::Layer<'f, 'a>,
@@ -583,8 +599,10 @@ pub(super) fn vector_stroke<'f, 'a>(
             [1.; 4]
         }
         Some(PropNode::Property(c)) if !c.is_animated() && c.expression_enabled() == Some(true) => {
-            let (_, field, _) = super::controllers::linked_color(p, layer, &c.expression()?).ok()?;
-            color::static_color(&field)?
+            let (paint, key) = vector_color(p, layer, &c.expression()?)?;
+            literal.stroke_source = Some(key);
+            literal.fx_channels.insert("vector_stroke_link");
+            paint
         }
         Some(PropNode::Property(c)) if !c.is_animated() => {
             let c = stroke.color.as_ref()?;
@@ -730,7 +748,21 @@ fn vector_plate<'f, 'a>(
             ShapeItem::RoundCorners { .. } if preview => {
                 literal.fx_channels.insert("vector_filter_preview");
             }
-            ShapeItem::Fill { color: Some(c), .. } if c.source == ValueSource::Stored && fill.is_none() => fill = rgba(c.value),
+            ShapeItem::Fill { color: Some(c), .. } if c.source == ValueSource::Stored && fill.is_none() => {
+                fill = rgba(c.value);
+                if let Some(PropNode::Property(prop)) = group.find(&["ADBE Vectors Group", "ADBE Vector Graphic - Fill", "ADBE Vector Fill Color"])
+                    && prop.expression_enabled() == Some(true)
+                    && !prop.is_animated()
+                {
+                    if let Some((paint, key)) = prop.expression().and_then(|s| vector_color(p, layer, &s)) {
+                        fill = Some(paint);
+                        literal.fill_source = Some(key);
+                        literal.fx_channels.insert("vector_fill_link");
+                    } else {
+                        literal.fx_channels.insert("vector_fill_unresolved");
+                    }
+                }
+            }
             ShapeItem::Stroke { stroke, .. } if stroke_style.is_none() => {
                 stroke_style = vector_stroke(p, layer, h, group, stroke, literal);
                 if stroke_style.is_none() {

@@ -195,7 +195,19 @@ pub(super) fn routes(comps: &Index<'_, '_>, root: u32, target: &super::Target) -
 
 pub(super) fn flatten(p: &craft_aep::Project<'_, '_>, comps: &Index<'_, '_>, root: u32, scope: Scope) -> Result<Vec<Layer>, R> {
     let mut seen = HashSet::new();
-    visit(p, comps, root, &mut seen, 0, scope)
+    // A dense expression can exceed a nested mask's retiming or vertex
+    // budget. Retry only that preview path with the stored plate transform.
+    match visit(p, comps, root, &mut seen, 0, scope, true) {
+        Err(R::TimingRemap | R::Mask) if scope.path.is_some() => {
+            seen.clear();
+            let mut layers = visit(p, comps, root, &mut seen, 0, scope, false)?;
+            for l in &mut layers {
+                l.literal.fx_channels.insert("matte_stored_timing_fallback");
+            }
+            Ok(layers)
+        }
+        result => result,
+    }
 }
 
 fn visit(
@@ -205,6 +217,7 @@ fn visit(
     seen: &mut HashSet<u32>,
     depth: usize,
     scope: Scope,
+    resolve_matte: bool,
 ) -> Result<Vec<Layer>, R> {
     // Reject repeated instances too: one author binding must not silently
     // edit just one copy of a shared composition.
@@ -335,8 +348,8 @@ fn visit(
             }
             let a = t.anchor_px(nh.width.into(), nh.height.into());
             let child_scope = Scope { duration: window.source, ..scope };
-            for mut l in visit(p, comps, child, seen, depth + 1, child_scope)? {
-                window.apply(&mut l)?;
+            for mut l in visit(p, comps, child, seen, depth + 1, child_scope, resolve_matte)? {
+                window.apply(&mut l, h.time_base.frame_duration)?;
                 if !nested_masks.is_empty() {
                     attach_nested(&mut l, &nested_masks, [h.width, h.height], [nh.width, nh.height], h.time_base.frame_duration)?;
                 }
@@ -423,7 +436,7 @@ fn visit(
             parent::apply(p, comp, &h, duration, info.id, pid, &mut out[first..])?;
         }
         if scope.path.is_some() && layer.track_matte().is_some() {
-            super::matte::apply(p, comp, layer, &h, duration, &mut out[first..])?;
+            super::matte::apply(p, comp, layer, &h, duration, &mut out[first..], resolve_matte)?;
         }
         if out.len() > 64 {
             return Err(R::LayerLimit);

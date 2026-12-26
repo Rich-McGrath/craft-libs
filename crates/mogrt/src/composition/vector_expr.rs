@@ -523,9 +523,25 @@ struct MatteWalk {
     // are consumed separately. Never share results across source clocks.
     resolved: std::collections::HashMap<(usize, bool, bool), Value>,
     visited: Vec<(u32, bool)>,
+    // Only an explicitly requested rectangle geometry pass can follow
+    // content properties past their ordinary, nonrecursive reader.
+    geometry: Option<Vec<usize>>,
     remaining: usize,
 }
 impl MatteWalk {
+    fn with_shape<T>(&mut self, id: usize, resolve: impl FnOnce(&mut Self) -> Result<T, &'static str>) -> Result<T, &'static str> {
+        let path = self.geometry.as_mut().ok_or("matte_shape_formula")?;
+        if path.contains(&id) {
+            return Err("matte_geometry_cycle");
+        }
+        if path.len() >= 3 {
+            return Err("matte_geometry_depth");
+        }
+        path.push(id);
+        let result = resolve(self);
+        self.geometry.as_mut().ok_or("matte_geometry_path")?.pop();
+        result
+    }
     fn read(&mut self) -> Result<(), &'static str> {
         self.remaining = self.remaining.checked_sub(1).ok_or("matte_ref_budget")?;
         Ok(())
@@ -582,7 +598,7 @@ fn matte_source<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeade
             if name.is_some() {
                 return Err("matte_shape_external_clock");
             }
-            return matte_shape(p, layer, h, pick, tail);
+            return matte_shape(p, layer, h, pick, tail, walk);
         }
         let tail = tail.strip_prefix("transform.").unwrap_or(tail);
         for (prefix, scale) in [("position", false), ("scale", true)] {
@@ -645,7 +661,14 @@ fn shape_field<'a>(kind: &str, tail: &'a str) -> Result<(&'static str, &'a str, 
     Ok((name, rest, scalar))
 }
 
-fn matte_shape<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader, pick: Option<Pick<'_>>, tail: &str) -> Result<Value, &'static str> {
+fn matte_shape<'f, 'a>(
+    p: &Project<'f, 'a>,
+    layer: Layer<'f, 'a>,
+    h: &CompHeader,
+    pick: Option<Pick<'_>>,
+    tail: &str,
+    walk: &mut MatteWalk,
+) -> Result<Value, &'static str> {
     let (path, mut member) = content_path(tail)?;
     let (target, _) = owner(p, layer, h, None, pick).ok_or("matte_shape_owner")?;
     let header = target.header().ok_or("matte_shape_header")?;
@@ -737,9 +760,11 @@ fn matte_shape<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader
         prop.static_value().and_then(|v| xy(&v)).ok_or("matte_shape_base")?
     };
     if prop.expression_enabled() == Some(true) {
-        // shape_vector only uses the ordinary typed readers, with no
-        // route back to this content resolver or the matte walk.
-        keys = super::shape_vector(p, target, h, prop, base, delay, &keys).ok_or("matte_shape_formula")?;
+        keys = if let Some(resolved) = super::shape_vector(p, target, h, prop, base, delay, &keys) {
+            resolved
+        } else {
+            geometry_formula(p, target, h, prop, base, &keys, walk)?
+        };
     } else if keys.is_empty() {
         keys.push((0, base));
     }
@@ -747,6 +772,69 @@ fn matte_shape<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader
         return Err("matte_shape_size");
     }
     matte_track(&keys, true, suffix)
+}
+
+pub(in crate::composition) fn rectangle_formula<'f, 'a>(
+    p: &Project<'f, 'a>,
+    layer: Layer<'f, 'a>,
+    h: &CompHeader,
+    prop: craft_aep::Property<'f, 'a>,
+    base: [f64; 2],
+    keys: &[(i32, [f64; 2])],
+) -> Result<formula::Motion, &'static str> {
+    let mut walk = MatteWalk { remaining: 32, geometry: Some(Vec::new()), ..Default::default() };
+    geometry_formula(p, layer, h, prop, base, keys, &mut walk)
+}
+
+fn geometry_formula<'f, 'a>(
+    p: &Project<'f, 'a>,
+    layer: Layer<'f, 'a>,
+    h: &CompHeader,
+    prop: craft_aep::Property<'f, 'a>,
+    base: [f64; 2],
+    keys: &[(i32, [f64; 2])],
+    walk: &mut MatteWalk,
+) -> Result<formula::Motion, &'static str> {
+    if walk.geometry.is_none() {
+        return Err("matte_shape_formula");
+    }
+    if !formula::zero_clock(h) || prop.expression_enabled() != Some(true) || prop.is_animated() == keys.is_empty() {
+        return Err("matte_geometry_clock");
+    }
+    let id = std::ptr::from_ref(prop.chunk().as_chunk().ok_or("matte_geometry_source")?).addr();
+    let raw = prop.expression().filter(|s| s.len() <= 4096).ok_or("matte_geometry_body")?;
+    let body = super::alias::expand(&raw).ok_or("matte_geometry_alias")?;
+    let value = if keys.is_empty() { pair(base) } else { animated_pair(keys).ok_or("matte_geometry_keys")? };
+    walk.with_shape(id, |walk| {
+        let mut failure = "matte_geometry_formula";
+        let mut eval = Eval {
+            budget: 64,
+            bindings: vec![("value".into(), value)],
+            lookup: |s: &str| match matte_source(p, layer, h, s, walk) {
+                Ok(v) => Some(v),
+                Err(tag) => {
+                    failure = tag;
+                    None
+                }
+            },
+        };
+        let result = eval.run(&statements(&body));
+        result.ok_or(failure)
+    })
+}
+
+#[test]
+fn rectangle_formulas_are_local_bounded_and_cycle_checked() -> Result<(), &'static str> {
+    let mut walk = MatteWalk::default();
+    assert_eq!(walk.with_shape(1, |_| Ok(())), Err("matte_shape_formula"));
+    walk.geometry = Some(Vec::new());
+    assert_eq!(walk.with_shape(1, |w| w.with_shape(2, |w| w.with_shape(1, |_| Ok(())))), Err("matte_geometry_cycle"));
+    assert_eq!(walk.with_shape(1, |w| w.with_shape(2, |w| w.with_shape(3, |w| w.with_shape(4, |_| Ok(()))))), Err("matte_geometry_depth"));
+    let size = walk.with_shape(1, |w| w.with_shape(2, |_| Ok(pair([200., 40.]))))?;
+    let mut eval = Eval { budget: 64, bindings: vec![("size".into(), size)], lookup: |_: &str| None };
+    assert_eq!(eval.run("[size[0]/2,-size[1]/2]"), Some(vec![(0, [100., -20.])]));
+    assert_eq!(walk.geometry, Some(vec![]));
+    Ok(())
 }
 
 #[test]
