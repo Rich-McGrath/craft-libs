@@ -499,6 +499,432 @@ pub(super) fn resolve<'f, 'a>(
     resolve_motion(p, layer, h, s, base, position, &[])
 }
 
+fn matte_track(keys: &[(i32, [f64; 2])], same_clock: bool, suffix: &str) -> Result<Value, &'static str> {
+    let first = keys.first().ok_or("matte_pos_no_samples")?.1;
+    if keys.len() > 512 || keys.windows(2).any(|k| k[0].0 >= k[1].0) || keys.iter().any(|k| k.1.iter().any(|x| !x.is_finite() || x.abs() > 100_000.))
+    {
+        return Err("matte_pos_invalid_samples");
+    }
+    let value = if keys.iter().all(|k| k.1 == first) {
+        pair(first)
+    } else if same_clock {
+        animated_pair(keys).ok_or("matte_pos_invalid_samples")?
+    } else {
+        return Err("matte_pos_cross_clock");
+    };
+    component(value, suffix.strip_prefix(".value").unwrap_or(suffix)).ok_or("matte_pos_component")
+}
+
+// All nested formulas share one lookup budget. A layer's position can
+// depend on its own scale, so include the channel in the active path.
+struct MatteWalk {
+    visited: Vec<(u32, bool)>,
+    remaining: usize,
+}
+impl MatteWalk {
+    fn read(&mut self) -> Result<(), &'static str> {
+        self.remaining = self.remaining.checked_sub(1).ok_or("matte_ref_budget")?;
+        Ok(())
+    }
+    fn enter<T>(&mut self, id: u32, scale: bool, f: impl FnOnce(&mut Self) -> Result<T, &'static str>) -> Result<T, &'static str> {
+        if self.visited.contains(&(id, scale)) {
+            return Err("matte_ref_cycle");
+        }
+        if self.visited.len() >= 5 {
+            return Err("matte_ref_depth");
+        }
+        self.visited.push((id, scale));
+        let result = f(self);
+        self.visited.pop();
+        result
+    }
+}
+
+fn matte_source<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader, s: &str, walk: &mut MatteWalk) -> Result<Value, &'static str> {
+    walk.read()?;
+    if let Some((name, pick, tail)) = selector(s) {
+        let tail = tail.strip_prefix("transform.").unwrap_or(tail);
+        for (prefix, scale) in [("position", false), ("scale", true)] {
+            if let Some(suffix) = tail.strip_prefix(prefix) {
+                return matte_channel(p, layer, h, (name, pick, suffix, scale), walk);
+            }
+        }
+    }
+    match s {
+        "thisComp.width" => Ok(scalar(h.width.into())),
+        "thisComp.height" => Ok(scalar(h.height.into())),
+        _ => source(p, layer, h, s, true, true).or_else(|| matte_reference(p, layer, h, s)).ok_or(if s.contains("sourceRectAtTime") {
+            "matte_pos_leader_bounds"
+        } else if s.contains("effect(") {
+            "matte_pos_leader_control"
+        } else if s.contains("scale") {
+            "matte_scale_selector"
+        } else if s.contains("position") {
+            "matte_pos_leader_position"
+        } else {
+            "matte_pos_leader_unknown"
+        }),
+    }
+}
+
+fn matte_channel<'f, 'a>(
+    p: &Project<'f, 'a>,
+    layer: Layer<'f, 'a>,
+    h: &CompHeader,
+    (name, pick, suffix, scale): (Option<&str>, Option<Pick<'_>>, &str, bool),
+    walk: &mut MatteWalk,
+) -> Result<Value, &'static str> {
+    let caller = layer.chunk().as_chunk().ok_or("matte_pos_caller")?;
+    let contains = |c: &craft_aep::Comp<'f, 'a>| c.layers().take(128).any(|l| l.chunk().as_chunk().is_some_and(|x| std::ptr::eq(x, caller)));
+    let comp = super::exactly(p.all_items().into_iter().filter_map(|item| item.comp()).filter(|c| match name {
+        Some(n) => c.name().as_deref() == Some(n),
+        None => contains(c),
+    }))
+    .ok_or("matte_pos_composition")?;
+    if comp.layers().take(129).count() > 128 {
+        return Err("matte_pos_layer_limit");
+    }
+    let same = contains(&comp);
+    if !walk.visited.is_empty() && !same {
+        return Err("matte_pos_sibling_clock");
+    }
+    let src = comp.header().ok_or("matte_pos_header")?;
+    if !formula::zero_clock(&src) || src.time_base != h.time_base {
+        return Err("matte_pos_clock");
+    }
+    let target = if let Some(pick) = pick {
+        super::selected_layer(p, &comp, pick).map_err(|reason| match reason {
+            "color_layer_ambiguous" => "matte_pos_ambiguous",
+            _ => "matte_pos_missing",
+        })?
+    } else {
+        layer
+    };
+    if !scale && walk.visited.is_empty() && std::ptr::eq(target.chunk().as_chunk().ok_or("matte_pos_target")?, caller) {
+        return Err("matte_pos_self");
+    }
+    let info = target.header().ok_or("matte_pos_target")?;
+    if info.is_three_d() || !matches!(info.layer_type, LayerType::Av | LayerType::Shape | LayerType::Text) {
+        return Err("matte_pos_dimension");
+    }
+    walk.enter(info.id, scale, |walk| matte_target(p, target, &src, (same, suffix, scale), walk))
+}
+
+fn matte_target<'f, 'a>(
+    p: &Project<'f, 'a>,
+    target: Layer<'f, 'a>,
+    src: &CompHeader,
+    (same, suffix, scale): (bool, &str, bool),
+    walk: &mut MatteWalk,
+) -> Result<Value, &'static str> {
+    let info = target.header().ok_or("matte_pos_target")?;
+    let props = target.properties().ok_or("matte_pos_properties")?;
+    let axes = ["ADBE Position_0", "ADBE Position_1"].map(|name| props.find(&["ADBE Transform Group", name]));
+    let tr = target.transform(src.width.into(), src.height.into()).ok_or("matte_pos_transform")?;
+    let channel = if scale { tr.scale_percent } else { tr.position };
+    let base = [channel.value[0], channel.value[1]];
+    let prop = match props.find(&["ADBE Transform Group", if scale { "ADBE Scale" } else { "ADBE Position" }]) {
+        Some(PropNode::Property(v)) => Some(v),
+        None => None,
+        _ => return Err("matte_pos_property"),
+    };
+    let active = prop.is_some_and(|p| p.expression_enabled() == Some(true));
+    let mut keys = match channel.source {
+        ValueSource::Default | ValueSource::Stored => vec![],
+        ValueSource::Keyframed => {
+            let prop = prop.ok_or("matte_pos_missing_keys")?;
+            if prop.time_scale() != Some(src.time_base.timescale)
+                || info.stretch_den == 0
+                || u32::try_from(info.stretch).ok() != Some(info.stretch_den)
+            {
+                return Err("matte_pos_key_clock");
+            }
+            let unit = if scale { 100. } else { 1. };
+            let track = curves::keys(prop, |v| Some([*v.first()? * unit, *v.get(1)? * unit])).ok_or(if scale {
+                "matte_scale_keys"
+            } else {
+                "matte_pos_keys"
+            })?;
+            if track.is_empty() {
+                return Err("matte_pos_missing_keys");
+            }
+            track
+        }
+        _ => return Err(if scale { "matte_scale_unreadable" } else { "matte_pos_unreadable" }),
+    };
+    if !scale && axes.iter().any(Option::is_some) {
+        let [Some(PropNode::Property(x)), Some(PropNode::Property(y))] = axes else {
+            return Err("matte_pos_split_missing");
+        };
+        if [x, y].iter().any(|p| p.dims() != Some(1)) {
+            return Err("matte_pos_split_dimension");
+        }
+        if [x, y].iter().any(|p| p.expression_enabled() == Some(true)) {
+            return Err("matte_pos_split_formula");
+        }
+        let followers = usize::from(x.is_animated()) + usize::from(y.is_animated());
+        if active {
+            if [x, y].iter().any(|p| p.chunk().child(b"cdat").is_some() && p.static_value().is_none()) {
+                return Err("matte_pos_leader_axis_record");
+            }
+            validate_leader(followers, [x, y].map(|p| p.static_value().and_then(|v| v.first().copied())))?;
+        } else if followers == 0 {
+            let scalar = |p: craft_aep::Property<'_, '_>| p.static_value().and_then(|v| v.first().copied()).ok_or("matte_pos_split_static");
+            let point = [scalar(x)?, scalar(y)?];
+            if keys.iter().any(|k| k.1 != point) {
+                return Err("matte_pos_split_conflict");
+            }
+            return matte_track(&[(0, point)], same, suffix);
+        } else {
+            if info.stretch_den == 0 || u32::try_from(info.stretch).ok() != Some(info.stretch_den) {
+                return Err("matte_pos_split_clock");
+            }
+            // position_count verifies the common axis clock, joins independent
+            // time grids and refuses a conflict with the spatial leader.
+            let expected = followers + usize::from(!keys.is_empty());
+            if crate::composition::layers::position_count(target, src.time_base.timescale, &mut keys) != expected {
+                return Err("matte_pos_split_join");
+            }
+        }
+    }
+    if !keys.is_empty() {
+        let start = crate::composition::graph::timing::ticks(info.start, src.time_base.timescale).map_err(|_| "matte_pos_key_clock")?;
+        shift_position(&mut keys, start)?;
+    }
+    if let Some(prop) = prop.filter(|v| v.expression_enabled() == Some(true)) {
+        if !matches!(prop.dims(), Some(2 | 3)) || !base.iter().all(|n| n.abs() <= 100_000.) {
+            return Err("matte_pos_leader_input");
+        }
+        let raw = prop.expression().filter(|s| !s.trim_ascii().is_empty() && s.len() <= 4096).ok_or(if scale {
+            "matte_scale_body"
+        } else {
+            "matte_pos_leader_body"
+        })?;
+        let body = super::alias::expand(&raw).ok_or(if scale { "matte_scale_alias" } else { "matte_pos_leader_alias" })?;
+        let value = if keys.is_empty() { pair(base) } else { animated_pair(&keys).ok_or("matte_pos_leader_keys")? };
+        let mut reason = if scale { "matte_scale_syntax" } else { "matte_pos_leader_syntax" };
+        let mut eval = Eval {
+            bindings: vec![("value".into(), value)],
+            budget: 64,
+            lookup: |s: &str| match matte_source(p, target, src, s, walk) {
+                Ok(v) => Some(v),
+                Err(code) => {
+                    reason = if scale {
+                        match code {
+                            "matte_pos_leader_bounds" => "matte_scale_bounds",
+                            "matte_pos_leader_control" => "matte_scale_control",
+                            "matte_pos_leader_unknown" => "matte_scale_reference",
+                            _ => code,
+                        }
+                    } else {
+                        code
+                    };
+                    None
+                }
+            },
+        };
+        let literal = if keys.is_empty() || !body.contains("value") { formula::position(&body, base, src) } else { None };
+        keys = literal.or_else(|| eval.run(&statements(&body))).ok_or(reason)?;
+    } else if keys.is_empty() {
+        keys.push((0, base));
+    }
+    if scale && keys.iter().any(|(_, xy)| xy.iter().any(|n| !n.is_finite() || n.abs() > 1000.)) {
+        return Err("matte_scale_range");
+    }
+    matte_track(&keys, same, suffix).map_err(|reason| match (scale, reason) {
+        (true, "matte_pos_component") => "matte_scale_component",
+        (true, "matte_pos_cross_clock") => "matte_scale_cross_clock",
+        _ => reason,
+    })
+}
+
+#[test]
+fn matte_walk_bounds_shared_references_and_separates_scale_from_position() -> Result<(), &'static str> {
+    let mut walk = MatteWalk { visited: vec![], remaining: 16 };
+    let result = walk.enter(1, false, |walk| walk.enter(1, true, |walk| walk.enter(2, false, |walk| walk.enter(1, false, |_| Ok(())))));
+    assert_eq!(result, Err("matte_ref_cycle"));
+    assert!(walk.visited.is_empty());
+    fn chain(walk: &mut MatteWalk, depth: u32) -> Result<(), &'static str> {
+        if depth == 0 {
+            return Ok(());
+        }
+        walk.enter(depth, false, |walk| chain(walk, depth - 1))
+    }
+    chain(&mut walk, 5)?;
+    assert_eq!(chain(&mut walk, 6), Err("matte_ref_depth"));
+    for _ in 0..16 {
+        walk.enter(3, true, |walk| walk.read())?;
+    }
+    assert_eq!(walk.read(), Err("matte_ref_budget"));
+    assert!(walk.visited.is_empty());
+    Ok(())
+}
+
+fn validate_leader(followers: usize, values: [Option<f64>; 2]) -> Result<(), &'static str> {
+    if followers != 0 {
+        return Err("matte_pos_leader_axis_keys");
+    }
+    // The enabled leader owns 'value'. Empty, inactive followers may
+    // have no cdat at all; never synthesize coordinates from them.
+    if values.into_iter().flatten().any(|n| !n.is_finite() || n.abs() > 100_000.) {
+        return Err("matte_pos_leader_axis_invalid");
+    }
+    Ok(())
+}
+
+#[test]
+fn matte_leader_formula_keeps_its_own_base_and_sibling_time_grid() -> Result<(), &'static str> {
+    validate_leader(0, [None, Some(20.)])?;
+    assert!(validate_leader(1, [None, None]).is_err());
+    assert!(validate_leader(0, [Some(f64::NAN), None]).is_err());
+    let mut eval = Eval {
+        bindings: vec![("value".into(), pair([30., 50.]))],
+        budget: 64,
+        lookup: |s: &str| {
+            if s != "thisComp.layer(2).position" {
+                return None;
+            }
+            matte_track(&[(0, [1., 5.]), (20, [3., 8.])], true, "").ok()
+        },
+    };
+    assert_eq!(eval.run("value+thisComp.layer(2).position"), Some(vec![(0, [31., 55.]), (20, [33., 58.])]));
+    assert!(eval.run("value+thisComp.layer(3).position").is_none());
+    Ok(())
+}
+
+fn shift_position(keys: &mut [(i32, [f64; 2])], start: i32) -> Result<(), &'static str> {
+    for (t, _) in keys {
+        *t = t.checked_add(start).ok_or("matte_pos_key_clock")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn split_matte_position_joins_independent_axes_before_applying_start() -> Result<(), &'static str> {
+    let mut keys = crate::composition::layers::join_positions(&[(0, 5.), (10, 15.)], &[(0, 1.), (5, 11.)]).ok_or("missing pair")?;
+    shift_position(&mut keys, 20)?;
+    assert_eq!(keys, [(20, [5., 1.]), (25, [10., 11.]), (30, [15., 11.])]);
+    assert_eq!(matte_track(&keys, true, "[0]"), Ok(Value::Scalar(vec![(20, 5.), (25, 10.), (30, 15.)])));
+    assert_eq!(matte_track(&keys, false, ""), Err("matte_pos_cross_clock"));
+    assert_eq!(shift_position(&mut keys, i32::MAX), Err("matte_pos_key_clock"));
+    Ok(())
+}
+
+#[test]
+fn matte_position_references_port_only_constant_pairs_between_clocks() {
+    let fixed = [(0, [8., 20.]), (30, [8., 20.])];
+    let motion = [(0, [8., 20.]), (30, [30., 40.])];
+    assert_eq!(matte_track(&fixed, false, ""), Ok(pair([8., 20.])));
+    assert_eq!(matte_track(&fixed, false, ".value[1]"), Ok(scalar(20.)));
+    assert_eq!(matte_track(&motion, false, ""), Err("matte_pos_cross_clock"));
+    assert_eq!(matte_track(&motion, true, ".x"), Ok(Value::Scalar(vec![(0, 8.), (30, 30.)])));
+    assert_eq!(matte_track(&motion, true, ".valueAtTime(2)"), Err("matte_pos_component"));
+    assert_eq!(matte_track(&[(0, [0.; 2]), (0, [1.; 2])], true, ""), Err("matte_pos_invalid_samples"));
+}
+
+fn matte_reference<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader, token: &str) -> Option<Value> {
+    let (comp, pick, tail) = selector(token)?;
+    let (target, [w, height]) = owner(p, layer, h, comp, pick)?;
+    let info = target.header()?;
+    if info.is_three_d() {
+        return None;
+    }
+    if matches!(tail, "width" | "height") && info.layer_type == LayerType::Av {
+        let (x, y) = p.layer_source_size(&target)?;
+        return (x > 0 && y > 0).then(|| scalar(if tail == "width" { x.into() } else { y.into() }));
+    }
+    let tail = tail.strip_prefix("transform.").unwrap_or(tail);
+    let tr = target.transform(w, height)?;
+    let props = target.properties()?;
+    if let Some(rest) = tail.strip_prefix("anchorPoint") {
+        if !matches!(tr.anchor_fraction.source, ValueSource::Default | ValueSource::Stored) {
+            return None;
+        }
+        match props.find(&["ADBE Transform Group", "ADBE Anchor Point"]) {
+            None => (),
+            Some(PropNode::Property(a)) if !a.is_animated() && a.expression_enabled() != Some(true) => (),
+            _ => return None,
+        }
+        let a = match info.layer_type {
+            LayerType::Av => {
+                let (x, y) = p.layer_source_size(&target)?;
+                tr.anchor_px(x.into(), y.into())
+            }
+            LayerType::Text | LayerType::Shape => tr.text_anchor_px(),
+            _ => return None,
+        };
+        return component(pair([a[0], a[1]]), rest.strip_prefix(".value").unwrap_or(rest));
+    }
+    None
+}
+
+pub(in crate::composition) fn matte_position<'f, 'a>(
+    p: &Project<'f, 'a>,
+    layer: Layer<'f, 'a>,
+    h: &CompHeader,
+    src: &str,
+    base: [f64; 2],
+    tags: &mut Vec<&'static str>,
+) -> Option<formula::Motion> {
+    if src.len() > 4096 || !formula::zero_clock(h) {
+        return None;
+    }
+    let body = super::alias::expand(src)?;
+    let mut walk = MatteWalk { visited: Vec::new(), remaining: 16 };
+    let mut eval = Eval {
+        bindings: vec![("value".into(), pair(base))],
+        budget: 64,
+        lookup: |s: &str| {
+            let result = match matte_source(p, layer, h, s, &mut walk) {
+                Ok(value) => Some(value),
+                Err(reason) => {
+                    if !tags.contains(&reason) {
+                        tags.push(reason);
+                    }
+                    None
+                }
+            };
+            if result.is_none() {
+                let tag = if s.contains("anchorPoint") {
+                    "matte_ref_anchor"
+                } else if s.contains("position") {
+                    "matte_ref_position"
+                } else if s.contains("scale") {
+                    "matte_ref_scale"
+                } else if s.contains("effect(") {
+                    "matte_ref_control"
+                } else if s.contains("layer(") {
+                    "matte_ref_layer"
+                } else if s.contains("time") {
+                    "matte_ref_clock"
+                } else {
+                    "matte_ref_other"
+                };
+                if !tags.contains(&tag) {
+                    tags.push(tag);
+                }
+            }
+            result
+        },
+    };
+    eval.run(&statements(&body))
+}
+
+#[test]
+fn matte_position_combines_anchor_and_referenced_width() {
+    let mut eval = Eval {
+        bindings: vec![("value".into(), pair([160., 120.]))],
+        budget: 64,
+        lookup: |s: &str| match s {
+            "thisLayer.anchorPoint" => Some(pair([25., 10.])),
+            "thisLayer.width" => Some(scalar(160.)),
+            _ => None,
+        },
+    };
+    assert_eq!(eval.run(&statements("a=thisLayer.anchorPoint\nw=thisLayer.width; value-a+[w/2,0]")), Some(vec![(0, [215., 110.])]));
+    assert!(eval.run("value+unknownLayer.position").is_none());
+}
+
 // Only failure categories leave this bounded evaluator, never selectors,
 // measurements, identifiers or expression text.
 pub(in crate::composition) fn trace_rect<'f, 'a>(

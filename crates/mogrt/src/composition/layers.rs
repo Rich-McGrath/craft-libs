@@ -559,7 +559,7 @@ fn nested_contours_keep_their_own_paint_and_bound_recursion() -> Result<(), R> {
     Ok(())
 }
 
-fn vector_stroke<'f, 'a>(
+pub(super) fn vector_stroke<'f, 'a>(
     p: &Project<'f, 'a>,
     layer: craft_aep::Layer<'f, 'a>,
     h: &CompHeader,

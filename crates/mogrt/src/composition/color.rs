@@ -1036,7 +1036,7 @@ pub(in super::super) fn project<'f, 'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Filter, literal_color};
+    use super::{Filter, literal_color, mid_weight};
     #[test]
     fn tritone_preserves_alpha_and_mixes_original() {
         assert_eq!(mid_weight([0.25; 4]), 0.5);

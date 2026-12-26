@@ -140,6 +140,7 @@ fn active_effects(layer: craft_aep::Layer<'_, '_>) -> bool {
 #[derive(Default)]
 struct PlateMotion {
     path: Vec<craft_aep::PathVertex>,
+    outline: Option<f64>,
     opacity: Vec<(i32, f64)>,
     sizes: super::formula::Motion,
     group: super::formula::Motion,
@@ -216,20 +217,23 @@ fn plates<'f, 'a>(
     project: &Project<'f, 'a>,
     l: craft_aep::Layer<'f, 'a>,
     h: &CompHeader,
-    delay: i32,
+    (delay, stage): (i32, &mut &'static str),
     motions: &mut Vec<PlateMotion>,
     additional: &mut Vec<(XY, XY)>,
     omitted: &mut Vec<&'static str>,
 ) -> Option<(XY, XY, f32)> {
     use craft_aep::PropNode;
+    *stage = "plate_root";
     let PropNode::Group(root) = l.properties()?.get("ADBE Root Vectors Group")? else { return None };
     let entries = root.entries();
     let groups = l.shape_groups();
+    *stage = "plate_group_count";
     if !(1..=16).contains(&groups.len()) || entries.len() != groups.len() {
         return None;
     }
     let mut first = None;
     for (group, g) in entries.iter().zip(&groups) {
+        *stage = "plate_group_structure";
         let mut shape = g.clone();
         let mut motion = PlateMotion::default();
         if group.match_name != "ADBE Vector Group" {
@@ -238,6 +242,7 @@ fn plates<'f, 'a>(
         let PropNode::Group(v) = &group.node else { return None };
         if let Some(transform) = v.get("ADBE Vector Transform Group") {
             let PropNode::Group(transform) = transform else { return None };
+            *stage = "plate_group_position";
             motion.group =
                 vector_curve(transform.get("ADBE Vector Position"), shape.position.value, (project, l), h, delay, omitted, "group_expression")?;
             if shape.position.source == ValueSource::Keyframed && !motion.group.is_empty() {
@@ -278,11 +283,13 @@ fn plates<'f, 'a>(
                 }
             }
         }
+        *stage = "plate_contents";
         let PropNode::Group(contents) = v.get("ADBE Vectors Group")? else { return None };
         // One closed, filled path can be projected directly. Its handles
         // are absolute layer points until the receiver transform is applied.
         if groups.len() == 1 && shape.items.iter().any(|i| matches!(i, craft_aep::ShapeItem::Path { .. })) {
             use craft_aep::ShapeItem;
+            *stage = "plate_bezier";
             let mut alpha = None;
             for item in &shape.items {
                 match item {
@@ -304,12 +311,17 @@ fn plates<'f, 'a>(
             }
             omitted.push("matte_bezier_path");
             motions.push(motion);
+            *stage = "plate_path_alpha";
             return Some(([0.; 2], shape.position.value, alpha?));
         }
+        *stage = "plate_rect_missing";
         let PropNode::Group(rect) = contents.get("ADBE Vector Shape - Rect")? else { return None };
+        *stage = "plate_rect_structure";
         let Some(craft_aep::ShapeItem::Rect { size: Some(size), .. }) = shape.items.first_mut() else { return None };
         let Some(craft_aep::ShapeDetail::RectPosition { position, .. }) = shape.details.first_mut() else { return None };
+        *stage = "plate_rect_size";
         motion.sizes = vector_curve(rect.get("ADBE Vector Rect Size"), size.value, (project, l), h, delay, omitted, "size_expression")?;
+        *stage = "plate_rect_offset";
         motion.offset =
             vector_curve(rect.get("ADBE Vector Rect Position"), position.value, (project, l), h, delay, omitted, "rect_position_expression")?;
         // Animated reveals can start at zero area. Use a nonempty sample for the
@@ -323,7 +335,7 @@ fn plates<'f, 'a>(
         if position.source == ValueSource::Keyframed && !motion.offset.is_empty() {
             position.source = ValueSource::Stored;
         }
-        motions.push(motion);
+        *stage = "plate_rect_paint";
         for entry in contents.entries() {
             let PropNode::Group(g) = entry.node else { return None };
             let allowed: &[&str] = match entry.match_name.as_str() {
@@ -340,13 +352,37 @@ fn plates<'f, 'a>(
                 }
             }
         }
-        if let [craft_aep::ShapeItem::Rect { .. }, craft_aep::ShapeItem::Stroke { .. }, craft_aep::ShapeItem::Fill { .. }] = shape.items.as_slice() {
-            shape.items.remove(1);
+        use craft_aep::ShapeItem::{Fill, Rect, Stroke};
+        if let [Rect { .. }, Stroke { stroke, .. }] = shape.items.as_slice() {
+            *stage = "plate_rect_stroke";
+            if stroke.join.value != craft_aep::StrokeJoin::Miter
+                || stroke.miter_limit.as_ref().is_some_and(|m| m.source != ValueSource::Stored || m.value < 2.)
+            {
+                return None;
+            }
+            if let Some(dashes) = contents.find(&["ADBE Vector Graphic - Stroke", "ADBE Vector Stroke Dashes"])
+                && !matches!(dashes, PropNode::Group(d) if d.entries().is_empty())
+            {
+                *stage = "plate_rect_dashes";
+                return None;
+            }
+            let (rgba, width) = layers::vector_stroke(project, l, h, *v, stroke, &mut Default::default())?;
+            motion.outline = Some(width);
+            // Feed only the authored stroke alpha into the bounds check.
+            // The projected path below retains the transparent interior.
+            shape.items[1] =
+                Fill { name: None, color: Some(craft_aep::Tracked { value: [f64::from(rgba[3]), 0., 0., 0.], source: ValueSource::Stored }) };
+            omitted.push("matte_stroke_contour");
+        } else if matches!(shape.items.as_slice(), [Rect { .. }, Stroke { .. }, Fill { .. }] | [Rect { .. }, Fill { .. }, Stroke { .. }]) {
+            shape.items.retain(|i| !matches!(i, Stroke { .. }));
             if !omitted.contains(&"matte_stroke") {
                 omitted.push("matte_stroke");
             }
         }
+        motions.push(motion);
+        *stage = "plate_rect_bounds";
         let (size, center, alpha) = translated_bounds(std::slice::from_ref(&shape))?;
+        *stage = "plate_group_alpha";
         if groups.len() > 1 && alpha != 1. {
             return None;
         }
@@ -540,6 +576,7 @@ fn describe<'f, 'a>(
 
 type XY = [f64; 2];
 struct Rectangle {
+    pair_mode: Option<&'static str>,
     motions: Vec<PlateMotion>,
     part: usize,
     additional: Vec<(XY, XY)>,
@@ -575,6 +612,20 @@ fn sample<T: Copy>(curve: &[(i32, T)], fallback: T, time: i32, lerp: impl Fn(T, 
 }
 fn pair(a: XY, b: XY, f: f64) -> XY {
     [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]
+}
+
+fn valid_matte_position(track: &[(i32, XY)]) -> bool {
+    (1..=512).contains(&track.len())
+        && track.windows(2).all(|k| k[0].0 < k[1].0)
+        && track.iter().all(|(_, xy)| xy.iter().all(|v| v.abs() <= 100_000.))
+}
+
+#[test]
+fn matte_position_requires_resolved_finite_ordered_samples() {
+    assert!(valid_matte_position(&[(0, [80., 20.]), (24, [40., 60.])]));
+    assert!(!valid_matte_position(&[]));
+    assert!(!valid_matte_position(&[(0, [80., 20.]), (0, [40., 60.])]));
+    assert!(!valid_matte_position(&[(0, [f64::NAN, 20.])]));
 }
 
 // The parent's position, scale and rotation are inherited. Parent effects
@@ -654,6 +705,17 @@ impl Rectangle {
         mode: MatteMode,
         (allow_nested, trace): (bool, &mut Trace),
     ) -> Option<Self> {
+        Self::read_plate(p, comp, l, h, duration, mode, (allow_nested, false, trace))
+    }
+    fn read_plate<'f, 'a>(
+        p: &Project<'f, 'a>,
+        comp: &Comp<'f, 'a>,
+        l: craft_aep::Layer<'f, 'a>,
+        h: &CompHeader,
+        duration: Rational,
+        mode: MatteMode,
+        (allow_nested, paired, trace): (bool, bool, &mut Trace),
+    ) -> Option<Self> {
         let stage = &mut trace.stop;
         *stage = "matte_mode";
         let inverted = match mode {
@@ -683,7 +745,7 @@ impl Rectangle {
             (info.is_guide(), "matte_guide"),
             (info.stretch_den == 0 || u32::try_from(info.stretch).ok() != Some(info.stretch_den), "matte_stretch"),
             (effects && info.layer_type != LayerType::Shape, "matte_active_effect"),
-            (l.track_matte().is_some(), "matte_nested_matte"),
+            (l.track_matte().is_some() && !paired, "matte_nested_matte"),
             (!l.mask_atoms().is_empty(), "matte_mask_stack"),
         ] {
             if blocked {
@@ -748,7 +810,13 @@ impl Rectangle {
         let (size, center, alpha) = match info.layer_type {
             LayerType::Shape => {
                 *stage = "matte_plates";
-                let (size, mut center, alpha) = plates(p, l, h, window.delay, &mut motions, &mut additional, &mut omitted)?;
+                let mut blocked = "plate_unknown";
+                let Some((size, mut center, alpha)) = plates(p, l, h, (window.delay, &mut blocked), &mut motions, &mut additional, &mut omitted)
+                else {
+                    trace.details.push(blocked);
+                    shape_features(l, &mut trace.details);
+                    return None;
+                };
                 // As in graph::parent, non-AV layer anchors use layer pixels.
                 let [x, y, _] = tr.text_anchor_px();
                 for c in std::iter::once(&mut center).chain(additional.iter_mut().map(|a| &mut a.1)) {
@@ -773,19 +841,23 @@ impl Rectangle {
                         return None;
                     }
                     let mut nested = Trace { stop: "matte_child_layout", ..Default::default() };
-                    let Some(mut children) = Self::children(p, &comp, h, window.source, &mut nested) else {
+                    let Some(mut children) = Self::children(p, &comp, h, window.source, inverted, &mut nested) else {
                         trace.details.push(nested.stop);
                         trace.details.extend(nested.details);
                         return None;
                     };
                     *stage = "matte_child_motion";
                     for child in &children {
-                        if !child.additional.is_empty() || child.motions.iter().any(|m| !m.path.is_empty()) {
+                        if !child.additional.is_empty() {
                             return None;
+                        }
+                        if child.has_path() {
+                            omitted.push("matte_child_path");
                         }
                         omitted.extend_from_slice(&child.omitted);
                     }
-                    let child = children.pop()?;
+                    // Preserve adjacent receiver/source pairs in author order.
+                    let child = children.remove(0);
                     siblings = children;
                     inner = Some((window.delay, Box::new(child)));
                     1.
@@ -818,6 +890,7 @@ impl Rectangle {
             None
         };
         let mut r = Self {
+            pair_mode: None,
             motions,
             part: 0,
             additional,
@@ -846,7 +919,27 @@ impl Rectangle {
         }
         *stage = "matte_formula";
         let hints = scan.omitted_channels();
+        if scan.position.is_empty()
+            && r.positions.is_empty()
+            && hints.contains(&"position")
+            && let Some(craft_aep::PropNode::Property(prop)) = l.properties().and_then(|v| v.find(&["ADBE Transform Group", "ADBE Position"]))
+            && !prop.is_animated()
+            && prop.expression_enabled() == Some(true)
+        {
+            if let Some(track) = super::controllers::shape_vector(p, l, h, prop, r.position, window.delay, &[])
+                .or_else(|| super::controllers::vector_expr::matte_position(p, l, h, &prop.expression()?, r.position, &mut trace.details))
+                .filter(|track| valid_matte_position(track))
+            {
+                scan.position = track;
+                r.omitted.push("matte_position_projected");
+            } else if let Some(body) = prop.expression().filter(|s| s.len() <= 4096) {
+                let mut tags = std::collections::BTreeSet::new();
+                super::controllers::vector_expr::trace_rect(p, l, h, &body, &mut tags);
+                trace.details.extend(tags.into_iter().take(8));
+            }
+        }
         if r.expressions(scan, f64::from(alpha), h).is_none() {
+            trace.details.extend(r.omitted.iter().copied().filter(|code| code.starts_with("matte_unresolved_")));
             trace.details.extend(hints.into_iter().take(24));
             return None;
         }
@@ -867,6 +960,15 @@ impl Rectangle {
                     _ => false,
                 };
                 if unresolved {
+                    self.omitted.push(match label {
+                        "position" => "matte_unresolved_position",
+                        "scale" => "matte_unresolved_scale",
+                        "opacity" => "matte_unresolved_opacity",
+                        "rotation" => "matte_unresolved_rotation",
+                        "anchor" => "matte_unresolved_anchor",
+                        "timing" => "matte_unresolved_timing",
+                        _ => "matte_unresolved_other",
+                    });
                     return None;
                 }
             }
@@ -892,7 +994,14 @@ impl Rectangle {
     }
     // A precomposition is a raster viewport. Admit a bounded stack of normal layers
     // and never recurse into a second precomposition, even for cyclic input.
-    fn children<'f, 'a>(p: &Project<'f, 'a>, comp: &Comp<'f, 'a>, parent: &CompHeader, duration: Rational, trace: &mut Trace) -> Option<Vec<Self>> {
+    fn children<'f, 'a>(
+        p: &Project<'f, 'a>,
+        comp: &Comp<'f, 'a>,
+        parent: &CompHeader,
+        duration: Rational,
+        inverted: bool,
+        trace: &mut Trace,
+    ) -> Option<Vec<Self>> {
         let h = comp.header()?;
         if h.time_base != parent.time_base
             || h.pixel_aspect.num <= 0
@@ -908,14 +1017,62 @@ impl Rectangle {
                 return None;
             }
             if info.is_enabled() && !info.is_guide() {
-                if children.len() >= 4 {
+                let nested = l.track_matte();
+                if children.len() + 1 + usize::from(nested.is_some()) > 4 {
                     trace.stop = "matte_child_limit";
                     return None;
                 }
                 if info.blend_mode != craft_aep::BlendMode::Normal || info.is_auto_oriented() {
+                    trace.stop = "matte_child_blend";
                     return None;
                 }
-                children.push(Self::read(p, comp, l, &h, duration, MatteMode::Alpha, (false, trace))?);
+                let Some(matte) = nested else {
+                    children.push(Self::read(p, comp, l, &h, duration, MatteMode::Alpha, (false, trace))?);
+                    continue;
+                };
+                trace.stop = "matte_pair_outer_mode";
+                if !inverted {
+                    return None;
+                }
+                trace.stop = "matte_pair_inner_mode";
+                let mode = pair_source_mode(matte.mode)?;
+                trace.details.push(if mode == "intersect" { "matte_pair_alpha" } else { "matte_pair_inverse" });
+                trace.stop = "matte_pair_missing_source";
+                let source = if let Some(id) = matte.layer {
+                    if id == info.id {
+                        return None;
+                    }
+                    let mut selected = comp.layers().take(128).filter(|c| c.header().is_some_and(|v| v.id == id));
+                    let source = selected.next()?;
+                    if selected.next().is_some() {
+                        return None;
+                    }
+                    source
+                } else {
+                    comp.layers().nth(idx.checked_sub(1)?)?
+                };
+                let sh = source.header()?;
+                if source.track_matte().is_some() || sh.is_auto_oriented() || sh.blend_mode != craft_aep::BlendMode::Normal {
+                    trace.stop = "matte_pair_source_stack";
+                    return None;
+                }
+                // Neither plate may recurse. Append only after both resolve.
+                let mut receiver = Self::read_plate(p, comp, l, &h, duration, MatteMode::Alpha, (false, true, trace)).or_else(|| {
+                    trace.details.push("matte_pair_receiver_blocked");
+                    None
+                })?;
+                let mut coverage = Self::read(p, comp, source, &h, duration, matte.mode, (false, trace)).or_else(|| {
+                    trace.details.push("matte_pair_source_blocked");
+                    None
+                })?;
+                if !receiver.additional.is_empty() || !coverage.additional.is_empty() {
+                    trace.stop = "matte_pair_multiple_groups";
+                    return None;
+                }
+                receiver.pair_mode = Some("subtractpair");
+                coverage.pair_mode = Some(mode);
+                receiver.omitted.push("matte_pair_projected");
+                children.extend([receiver, coverage]);
             }
         }
         (!children.is_empty()).then_some(children)
@@ -924,6 +1081,9 @@ impl Rectangle {
         let (delay, child) = self.inner.as_ref()?;
         let selected = if self.part == 0 { child.as_ref() } else { self.siblings.get(self.part - 1)? };
         Some((delay, selected))
+    }
+    fn has_path(&self) -> bool {
+        self.motions.get(self.part).is_some_and(|m| !m.path.is_empty() || m.outline.is_some())
     }
     fn alpha(&self, t: i32) -> Option<f64> {
         if self.visible.is_some_and(|(a, b)| t < a || t >= b) {
@@ -1014,12 +1174,20 @@ impl Rectangle {
         for (index, plate) in std::iter::once(saved).chain(self.additional.iter().copied()).enumerate() {
             self.part = index;
             (self.size, self.center) = plate;
+            let pair_mode = self.active_child().and_then(|(_, child)| child.pair_mode);
             let projected = self.project(l, h, duration);
             self.part = 0;
             (self.size, self.center) = saved;
             let mut mask = projected?;
-            budget = budget.checked_sub(mask.keys.len() * 4)?;
-            if !self.inverted {
+            for (_, vertices) in &mask.keys {
+                budget = budget.checked_sub(vertices.len())?;
+            }
+            if let Some(mode) = pair_mode {
+                if !self.inverted {
+                    return None;
+                }
+                mask.mode = mode;
+            } else if !self.inverted {
                 mask.mode = "add";
             }
             masks.push(mask);
@@ -1057,7 +1225,8 @@ impl Rectangle {
         if times.len() > 512 {
             return None;
         }
-        if self.motions.get(self.part).is_some_and(|m| m.path.len() * times.len() > 8192) {
+        let source = self.active_child().map_or(self, |(_, child)| child);
+        if source.motions.get(source.part).is_some_and(|m| m.path.len() * times.len() > 8192) {
             return None;
         }
         let mut keys = vec![];
@@ -1137,7 +1306,36 @@ impl Rectangle {
             Some([x, y])
         };
         let mut points = vec![];
-        if let Some(m) = self.motions.get(self.part).filter(|m| !m.path.is_empty()) {
+        if let Some((delay, child)) = self.active_child().filter(|(_, child)| child.has_path()) {
+            // Convex hull containment keeps the complete Bezier curve inside
+            // the viewport. A crossing would require proper curve clipping.
+            let at = t.checked_sub(*delay)?;
+            let position = sample(&child.positions, child.position, at, pair);
+            let map = |mut p: XY| {
+                for (i, v) in p.iter_mut().enumerate() {
+                    if !(0.0..=self.size[i]).contains(v) {
+                        return None;
+                    }
+                    *v += self.center[i] - self.size[i] * 0.5;
+                }
+                project(p)
+            };
+            for [x, y, ix, iy, ox, oy] in child.vertices([0.; 2], position, [1.; 2], 0., at)? {
+                let [a, b] = map([x, y])?;
+                let [c, d] = map([x + ix, y + iy])?;
+                let [e, f] = map([x + ox, y + oy])?;
+                let point = [a, b, c - a, d - b, e - a, f - b];
+                if point.iter().any(|v| v.abs() > 100_000.) {
+                    return None;
+                }
+                points.push(point);
+            }
+        } else if let Some(width) = self.motions.get(self.part).and_then(|m| m.outline) {
+            for p in stroke_ring(self.local_corners(t)?, width)? {
+                let [x, y] = project(p)?;
+                points.push([x, y, 0., 0., 0., 0.]);
+            }
+        } else if let Some(m) = self.motions.get(self.part).filter(|m| !m.path.is_empty()) {
             let d = sample(&m.group, [0.; 2], t, pair);
             let map = |[x, y]: XY| project([x + self.center[0] + d[0], y + self.center[1] + d[1]]);
             for v in &m.path {
@@ -1159,9 +1357,60 @@ impl Rectangle {
         Some(points)
     }
 }
+// An outer loop and a reversed inner loop share a retraced bridge. Both
+// even-odd and nonzero fills leave the interior transparent.
+fn stroke_ring([a, _, c, _]: [XY; 4], width: f64) -> Option<[XY; 10]> {
+    let [x, y] = a;
+    let [u, v] = c;
+    if !(width > 0. && u - x > width && v - y > width) {
+        return None;
+    }
+    let r = width * 0.5;
+    Some([
+        [x - r, y - r],
+        [u + r, y - r],
+        [u + r, v + r],
+        [x - r, v + r],
+        [x - r, y - r],
+        [x + r, y + r],
+        [x + r, v - r],
+        [u - r, v - r],
+        [u - r, y + r],
+        [x + r, y + r],
+    ])
+}
+
+fn pair_source_mode(mode: MatteMode) -> Option<&'static str> {
+    match mode {
+        MatteMode::Alpha => Some("intersect"),
+        MatteMode::AlphaInverted => Some("subtract"),
+        _ => None,
+    }
+}
+
 #[test]
-fn nested_union_samples_the_selected_child() {
-    let make = || Rectangle {
+fn nested_source_mode_requires_alpha_coverage() {
+    assert_eq!(pair_source_mode(MatteMode::Alpha), Some("intersect"));
+    assert_eq!(pair_source_mode(MatteMode::AlphaInverted), Some("subtract"));
+    assert_eq!(pair_source_mode(MatteMode::Luma), None);
+    assert_eq!(pair_source_mode(MatteMode::LumaInverted), None);
+}
+
+#[test]
+fn stroke_matte_retains_hollow_interior() {
+    let corners = [[0., 0.], [20., 0.], [20., 10.], [0., 10.]];
+    let ring = stroke_ring(corners, 2.);
+    assert!(ring.is_some_and(|points| {
+        let twice_area = points.iter().zip(points.iter().cycle().skip(1)).map(|(a, b)| a[0] * b[1] - a[1] * b[0]).sum::<f64>();
+        twice_area == 2. * (22. * 12. - 18. * 8.)
+    }));
+    assert!(stroke_ring(corners, 10.).is_none());
+}
+
+#[cfg(test)]
+fn synthetic_plate() -> Rectangle {
+    Rectangle {
+        pair_mode: None,
         motions: vec![],
         part: 0,
         additional: vec![],
@@ -1181,12 +1430,15 @@ fn nested_union_samples_the_selected_child() {
         rotations: vec![],
         scales: vec![],
         opacities: vec![],
-    };
-    let mut plate = make();
-    let mut first = make();
+    }
+}
+#[test]
+fn nested_union_samples_the_selected_child() {
+    let mut plate = synthetic_plate();
+    let mut first = synthetic_plate();
     first.position = [50., 30.];
     plate.inner = Some((10, Box::new(first)));
-    let mut second = make();
+    let mut second = synthetic_plate();
     second.positions = vec![(0, [0., 30.]), (10, [20., 30.])];
     second.opacities = vec![(0, 0.), (10, 1.)];
     plate.siblings.push(second);
@@ -1195,10 +1447,22 @@ fn nested_union_samples_the_selected_child() {
     plate.part = 1;
     assert_eq!(plate.alpha(15), Some(0.5));
     assert!(plate.local_corners(15).is_some_and(|p| p[2] == [10., 30.]));
+    let path = vec![
+        craft_aep::PathVertex { position: [10., 0.], in_handle: [8., 0.], out_handle: [15., 2.] },
+        craft_aep::PathVertex { position: [30., 0.], in_handle: [30., 0.], out_handle: [30., 0.] },
+        craft_aep::PathVertex { position: [30., 12.], in_handle: [30., 12.], out_handle: [30., 12.] },
+    ];
+    plate.siblings[0].motions.push(PlateMotion { path, ..Default::default() });
+    plate.scale = [2., 0.5];
+    let draw = |p: &Rectangle| p.vertices([0.; 2], [0.; 2], [1.; 2], 0., 15);
+    assert!(draw(&plate).is_some_and(|v| v.len() == 3 && v[0] == [-60., 0., -4., 0., 10., 1.]));
+    plate.siblings[0].motions[0].path[0].in_handle = [-11., 0.];
+    assert!(draw(&plate).is_none());
 }
 #[test]
 fn matte_corners_follow_relative_position_and_scale() {
     let rect = Rectangle {
+        pair_mode: None,
         motions: vec![],
         part: 0,
         additional: vec![],
@@ -1275,6 +1539,7 @@ fn trimmed_alpha_matte_preserves_opacity_curve_and_exclusive_out() -> Result<(),
         content: Content::Rectangle { size: [100., 80.], fill: [1.; 4], stroke: [0.; 4], width: 0. },
     };
     let mut rect = Rectangle {
+        pair_mode: None,
         motions: vec![],
         part: 0,
         additional: vec![],
@@ -1308,6 +1573,30 @@ fn trimmed_alpha_matte_preserves_opacity_curve_and_exclusive_out() -> Result<(),
     assert_eq!(m.mode, "subtract");
     assert_eq!(m.sample_edges(0).0, 1.);
     assert_eq!(m.sample_edges(1).0, 0.);
+    // The inverse of a matted child differs from two subtract operations.
+    // Preserve both clocks and the immediate adjacency of the two masks.
+    let mut a = synthetic_plate();
+    a.pair_mode = Some("subtractpair");
+    a.position = [50., 30.];
+    a.opacity = 0.75;
+    let mut b = synthetic_plate();
+    b.pair_mode = Some("intersect");
+    b.position = [70., 30.];
+    b.opacities = vec![(0, 0.), (100, 1.)];
+    let mut group = synthetic_plate();
+    group.inverted = true;
+    group.inner = Some((0, Box::new(a)));
+    group.siblings.push(b);
+    group.additional.push((group.size, group.center));
+    let masks = group.project_all(&receiver, &h, d).ok_or(Reason::Matte)?;
+    assert_eq!(masks.iter().map(|m| m.mode).collect::<Vec<_>>(), ["subtractpair", "intersect"]);
+    assert_eq!(masks[0].sample_edges(50).0, 0.75);
+    assert!((masks[1].sample_edges(50).0 - 0.5).abs() < 1e-9);
+    group.siblings[0].pair_mode = Some("subtract");
+    let masks = group.project_all(&receiver, &h, d).ok_or(Reason::Matte)?;
+    assert_eq!(masks.iter().map(|m| m.mode).collect::<Vec<_>>(), ["subtractpair", "subtract"]);
+    group.inverted = false;
+    assert!(group.project_all(&receiver, &h, d).is_none());
     Ok(())
 }
 #[test]
@@ -1360,7 +1649,8 @@ fn single_plate_precomp_uses_child_bounds_and_outer_scale() -> Result<(), Reason
             .find_map(|c| c.layers().find(|l| l.header().is_some_and(|h| h.layer_type == LayerType::Shape)))
             .ok_or(Reason::Graph)?;
         let h = p.all_items().into_iter().find_map(|v| v.comp()?.header()).ok_or(Reason::Graph)?;
-        assert_eq!(plates(&p, shape, &h, 0, &mut Vec::new(), &mut Vec::new(), &mut Vec::new()), Some(([480., 180.], [0., 0.], 1.)));
+        let mut stage = "";
+        assert_eq!(plates(&p, shape, &h, (0, &mut stage), &mut Vec::new(), &mut Vec::new(), &mut Vec::new()), Some(([480., 180.], [0., 0.], 1.)));
         let mut groups = shape.shape_groups();
         let g = groups.first_mut().ok_or(Reason::Graph)?;
         g.position = craft_aep::Tracked { value: [110., -5.], source: ValueSource::Stored };
