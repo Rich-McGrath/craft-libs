@@ -11,7 +11,7 @@ pub(super) mod parent;
 mod sampled;
 #[path = "spatial.rs"]
 mod spatial;
-pub use spatial::NestedSpace;
+pub use spatial::{NestedBlur, NestedSpace};
 #[path = "timing.rs"]
 pub(super) mod timing;
 
@@ -229,11 +229,12 @@ pub(super) fn flatten(p: &craft_aep::Project<'_, '_>, comps: &Index<'_, '_>, roo
     // A dense expression can exceed a nested mask's retiming or vertex
     // budget. Retry only that preview path with the stored plate transform.
     match visit(p, comps, root, &mut seen, 0, scope, true) {
-        Err(R::TimingRemap | R::Mask) if scope.path.is_some() => {
+        Err(reason @ (R::TimingRemap | R::Mask)) if scope.path.is_some() => {
             seen.clear();
             let mut layers = visit(p, comps, root, &mut seen, 0, scope, false)?;
             for l in &mut layers {
                 l.literal.fx_channels.insert("matte_stored_timing_fallback");
+                l.literal.fx_channels.insert(if matches!(reason, R::Mask) { "matte_stored_mask_limit" } else { "matte_stored_remap_limit" });
             }
             Ok(layers)
         }
@@ -379,6 +380,7 @@ fn visit(
             }
             let a = t.anchor_px(nh.width.into(), nh.height.into());
             let child_scope = Scope { duration: window.source, ..scope };
+            let blur = if partial { spatial::box_blur(p, layer, &h, window.delay, [nh.width, nh.height]) } else { Ok(None) };
             for mut l in visit(p, comps, child, seen, depth + 1, child_scope, resolve_matte)? {
                 window.apply(&mut l, h.time_base.frame_duration)?;
                 if !nested_masks.is_empty() {
@@ -449,6 +451,7 @@ fn visit(
                 if partial && spatial::capture(&mut l, &m, &nested_masks, [h.width, h.height], [nh.width, nh.height]).is_none() {
                     spatial::fallback(&mut l);
                 }
+                spatial::attach_blur(&mut l, &blur);
                 if partial && m.needs_samples(&l) {
                     m.apply(&mut l, h.time_base, duration)?;
                 } else {

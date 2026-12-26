@@ -15,7 +15,7 @@ pub use text_tracks::{
 mod formula;
 mod geometry;
 mod graph;
-pub use graph::NestedSpace;
+pub use graph::{NestedBlur, NestedSpace};
 mod layers;
 mod literal;
 pub mod masks;

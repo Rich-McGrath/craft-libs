@@ -1529,7 +1529,7 @@ pub(super) fn convert(
         super::graph::anchor_text(&mut result, anchor, &anchors, comp.time_base, duration)?;
     }
     if partial && h.layer_type == LayerType::Text {
-        super::character::project(layer, comp, window.delay, &mut result.literal);
+        super::character::project(project, layer, comp, window.delay, &mut result.literal);
     }
     if result.literal.fx_channels.contains("vector_base_geometry") {
         super::geometry::apply(project, layer, comp, window.delay, &mut result, duration)?;

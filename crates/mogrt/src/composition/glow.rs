@@ -15,6 +15,41 @@ fn normalized(n: f64, max: f64) -> Option<f64> {
     Some(n / max)
 }
 
+// Only combine choices from a single accepted effect. Layer diagnostics may
+// also include a second glow that was skipped or belonged to an ancestor.
+fn mode_tags(operation: Option<&str>, original: Option<&str>, source: Option<&str>) -> impl Iterator<Item = &'static str> {
+    let selected = |v: Option<&str>, label: &str| v.is_some_and(|s| s.eq_ignore_ascii_case(label));
+    [
+        (selected(operation, "Add") && selected(original, "Behind")).then_some("glow_add_over_source"),
+        selected(source, "Alpha Channel").then_some("glow_use_alpha"),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+fn selected<'a>(fields: &'a [EffectParam<'_, '_>], name: &str) -> Option<&'a str> {
+    let f = field(fields, name)?;
+    if f.kind != ParamKind::Popup || f.is_animated() || expression(f) {
+        return None;
+    }
+    f.popup_selected_item()
+}
+
+fn measured(ctx: &Context<'_, '_, '_>, h: &super::CompHeader, x: &EffectParam<'_, '_>) -> Option<f64> {
+    if !expression(x) {
+        return number(x);
+    }
+    let s = x.stored()?.expression()?;
+    if let Some(value) = super::controllers::linked_scalar(ctx.p, ctx.owner, h, &s) {
+        return Some(value);
+    }
+    let base = match x.recorded_value() {
+        Some(craft_aep::ParamValue::Number(v)) if !x.is_animated() && v.is_finite() => Some(v),
+        _ => None,
+    };
+    super::controllers::effect_scalar(ctx.p, ctx.owner, h, &s, base)
+}
+
 enum Colors {
     Unspecified,
     Original,
@@ -31,14 +66,7 @@ fn settings(h: &super::CompHeader, ctx: &Context<'_, '_, '_>, fields: &[EffectPa
     let intensity = field(fields, "Glow Intensity").ok_or("glow_intensity_field")?;
     let threshold = field(fields, "Glow Threshold").ok_or("glow_threshold_field")?;
     let colors = field(fields, "Glow Colors").ok_or("glow_colors_field")?;
-    let read = |x: &EffectParam<'_, '_>| {
-        if expression(x) {
-            let s = x.stored()?.expression()?;
-            super::controllers::linked_scalar(ctx.p, ctx.owner, h, &s)
-        } else {
-            number(x)
-        }
-    };
+    let read = |x: &EffectParam<'_, '_>| measured(ctx, h, x);
     if radius.is_animated() {
         return Err("glow_radius_keys");
     }
@@ -85,12 +113,16 @@ fn settings(h: &super::CompHeader, ctx: &Context<'_, '_, '_>, fields: &[EffectPa
 pub(super) fn project(ctx: &Context<'_, '_, '_>, fields: &[EffectParam<'_, '_>], items: &mut [Layer], h: &super::CompHeader) {
     let settings = settings(h, ctx, fields);
     let mut tags = std::collections::BTreeSet::new();
-    if let Some(s) = field(fields, "Glow Radius").and_then(|v| v.stored()).and_then(|p| p.expression()).filter(|s| s.len() <= 4096) {
-        if settings.is_ok() && super::controllers::linked_scalar(ctx.p, ctx.owner, h, &s).is_none() {
-            tags.insert("glow_stored_radius");
-        }
-        if matches!(settings, Err("glow_radius_formula")) {
+    if let Some(f) = field(fields, "Glow Radius").filter(|f| expression(f))
+        && let Some(s) = f.stored().and_then(|p| p.expression()).filter(|s| s.len() <= 4096)
+    {
+        if measured(ctx, h, f).is_none() {
+            if settings.is_ok() {
+                tags.insert("glow_stored_radius");
+            }
             tags.insert(super::controllers::scalar_hint(ctx.p, ctx.owner, h, &s));
+        } else if settings.is_ok() {
+            tags.insert("glow_radius_snapshot");
         }
         for (token, kind) in [
             ("effect(", "glow_effect"),
@@ -158,6 +190,11 @@ pub(super) fn project(ctx: &Context<'_, '_, '_>, fields: &[EffectParam<'_, '_>],
             }
         };
         apply(info, *fill, settings);
+        info.fx_channels.extend(mode_tags(
+            selected(fields, "Glow Operation"),
+            selected(fields, "Composite Original"),
+            selected(fields, "Glow Based On"),
+        ));
     }
 }
 
@@ -179,6 +216,15 @@ fn apply(info: &mut super::literal::Inspection, fill: super::Color, settings: &S
     };
     info.glow = Some((c, settings.radius, settings.intensity, settings.threshold));
     info.fx_channels.insert("glow_approximate");
+}
+
+#[test]
+fn glow_requires_matched_operation_and_composite_choices() {
+    let tags = |a, b, c| mode_tags(a, b, c).collect::<Vec<_>>();
+    assert_eq!(tags(Some("Add"), Some("Behind"), Some("Color Channels")), ["glow_add_over_source"]);
+    assert_eq!(tags(Some("Add"), Some("On Top"), Some("Alpha Channel")), ["glow_use_alpha"]);
+    assert!(tags(Some("Add"), None, None).is_empty());
+    assert!(tags(Some("Normal"), Some("Behind"), None).is_empty());
 }
 
 #[test]

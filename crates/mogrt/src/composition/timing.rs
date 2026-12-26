@@ -8,6 +8,16 @@ use craft_aep::{LayerHeader, PropNode, Rational};
 mod tests {
     use super::*;
     #[test]
+    fn inverted_preview_requires_shared_space_when_remapped() -> Result<(), R> {
+        let mut leaf = super::super::tests::child();
+        let warp = Warp::new(vec![(0, 100.), (50, 0.)], 0, 50)?;
+        leaf.literal.fx_channels.insert("vector_rect_approximate");
+        leaf.matte_loss.push("matte_geometry_projected");
+        assert_eq!(warp.apply(&mut leaf, 5), Err(R::Mask));
+        leaf.matte_loss.push("matte_ink_anchor_resolved");
+        warp.apply(&mut leaf, 5)
+    }
+    #[test]
     fn group_opacity_survives_transparency_trim_and_reverse_without_moving_outer_keys() -> Result<(), R> {
         let mut leaf = super::super::tests::child();
         leaf.opacity = 60.;
@@ -66,6 +76,10 @@ mod tests {
             fades: &[],
         };
         super::super::spatial::capture(&mut leaf, &m, &[mask], [200, 100], [100, 100]).ok_or(R::Mask)?;
+        super::super::spatial::attach_blur(
+            &mut leaf,
+            &Ok(Some(crate::composition::NestedBlur { size: [100, 100], radius: vec![(0, 2.), (100, 10.)], iterations: 3, axes: 3, repeat: true })),
+        );
         let w = Window {
             authored: vec![],
             warp: Some(Warp::new(vec![(0, 100.), (50, 0.)], 0, 50)?),
@@ -78,6 +92,11 @@ mod tests {
         w.apply(&mut leaf, 5)?;
         let space = leaf.nested_spaces().first().ok_or(R::Mask)?;
         assert_eq!(space.projected, [1]);
+        assert_eq!(space.blur.as_ref().ok_or(R::Effect)?.radius, [(0, 10.), (50, 2.)]);
+        let mut partial = super::super::tests::child();
+        partial.matte_loss.push("approximate_matte_bounds");
+        super::super::spatial::attach_blur(&mut partial, &Ok(space.blur.clone()));
+        assert!(partial.literal.fx_channels.contains("av_box_blur_partial_matte"));
         assert_eq!(space.motion[0], (0, [40., 25., 30., 20., 120., 80., 15.]));
         assert_eq!(space.masks[0].keys[0].1[0], [20., 8., -2., 1., 1., 3.]);
         assert_eq!(space.masks[0].edges[0], (0, [1., 3., 4.]));
@@ -246,6 +265,9 @@ impl Window {
             clip(motion, |a, b, k| mix(&a, &b, k))?;
         }
         for space in &mut l.literal.spaces {
+            if let Some(blur) = &mut space.blur {
+                self.scalar_track(&mut blur.radius)?;
+            }
             if let Some(warp) = &self.warp {
                 warp.masks(&mut space.masks, frame)?;
             } else {
@@ -490,7 +512,15 @@ impl Warp {
                 let f = (f64::from(u) - x) / (y - x);
                 if f > 0. && f < 1. {
                     let at = f64::from(a) + f * f64::from(b - a);
-                    ticks.extend([at.floor() as i32, at.ceil() as i32]);
+                    // Inverting a linear clock can put an integral crossing
+                    // a few ulps below the tick. Do not spend a second key
+                    // on that rounding error, but bracket real sub-tick cuts.
+                    let tolerance = 8. * f64::EPSILON * f64::from(b).abs().max(1.);
+                    if (at - at.round()).abs() <= tolerance {
+                        ticks.push(at.round() as i32);
+                    } else {
+                        ticks.extend([at.floor() as i32, at.ceil() as i32]);
+                    }
                     if ticks.len() > 2048 {
                         return Err(R::TimingRemap);
                     }
@@ -570,25 +600,67 @@ impl Warp {
             }
         }
         self.retime(&mut l.positions, |a, b, f| point(*a, *b, f), 512)?;
+        // A remapped preview receiver has only approximate local coordinates.
+        // Without the nested ink anchor, an independently evaluated inverted
+        // plate can expose the entire fill. Retry both in stored space.
+        if l.literal.fx_channels.contains("vector_rect_approximate")
+            && l.matte_loss.contains(&"matte_geometry_projected")
+            && !l.matte_loss.contains(&"matte_ink_anchor_resolved")
+        {
+            return Err(R::Mask);
+        }
         self.masks(&mut l.masks, frame)
     }
     fn masks(&self, masks: &mut [crate::composition::masks::Mask], frame: u32) -> Result<(), R> {
-        // Authored remaps may have more subframe intersections than the
-        // serialized key limit. Sample paired masks on the parent clock then.
-        let sampled = Warp(self.0.clone(), self.1.or(Some(frame)));
-        let mut budget = 8192usize;
-        for mask in masks {
-            let n = mask.keys.first().ok_or(R::Mask)?.1.len().max(1);
-            let paired = mask.keys.len() > 1 && mask.keys.iter().map(|p| p.0).eq(mask.edges.iter().map(|p| p.0));
-            let limit = if paired && n <= 16 { 512 } else { 256.min(budget / n) };
-            let clock = if paired && n <= 16 { &sampled } else { self };
-            clock.retime(&mut mask.keys, |a, b, f| a.iter().zip(b).map(|(u, v)| std::array::from_fn(|i| blend(u[i], v[i], f))).collect(), limit)?;
-            clock.retime(&mut mask.edges, |u, v, f| std::array::from_fn(|i| blend(u[i], v[i], f)), limit)?;
-            if paired && n <= 16 {
-                compact_motion(&mut mask.keys, &mut mask.edges);
+        // The renderer samples opacity at geometry key times. Retiming
+        // independently can miss a flash on an otherwise stationary path.
+        // Both clocks must also take the same fallback at fractional turns.
+        let mut total = 0;
+        for mask in masks.iter_mut() {
+            let n = mask.keys.first().ok_or(R::Mask)?.1.len();
+            if !(2..=512).contains(&n) || mask.keys.iter().any(|(_, v)| v.len() != n) {
+                return Err(R::Mask);
             }
-            budget = budget.checked_sub(mask.keys.len() * n).ok_or(R::Mask)?;
+            if mask.keys.len() > 1 || mask.edges.len() > 1 {
+                self.mask_motion(mask, frame, 512.min(8192 / n))?;
+            }
+            total += n * mask.keys.len();
+            if total > 32768 {
+                return Err(R::Mask);
+            }
         }
+        // Dense nested mattes share one serialized vertex budget. Only
+        // loosen geometry precision under pressure, never edge opacity.
+        if total > 8192 {
+            let mut budget = 8192usize;
+            for mask in masks {
+                simplify(&mut mask.keys, &mut mask.edges, 0.01);
+                budget = budget.checked_sub(mask.keys.len() * mask.keys[0].1.len()).ok_or(R::Mask)?;
+            }
+        }
+        Ok(())
+    }
+    fn mask_motion(&self, mask: &mut crate::composition::masks::Mask, frame: u32, limit: usize) -> Result<(), R> {
+        use crate::composition::masks::mix;
+        let mut knots = mask.keys.iter().map(|k| k.0).chain(mask.edges.iter().map(|k| k.0)).collect::<Vec<_>>();
+        knots.sort_unstable();
+        knots.dedup();
+        let times = match self.breaks(&knots) {
+            Ok(times) if times.len() <= limit => times,
+            _ => Warp(self.0.clone(), self.1.or(Some(frame))).frame_grid(limit)?,
+        };
+        let mut keys = Vec::with_capacity(times.len());
+        let mut edges = Vec::with_capacity(times.len());
+        for tick in times {
+            let at = self.source(tick)?;
+            let vertices = sample(&mask.keys, at, |a, b, f| a.iter().zip(b).map(|(x, y)| mix(x, y, f)).collect())?;
+            let edge = if mask.edges.is_empty() { [mask.opacity, mask.feather, mask.expansion] } else { sample(&mask.edges, at, mix)? };
+            keys.push((tick, vertices));
+            edges.push((tick, edge));
+        }
+        compact_motion(&mut keys, &mut edges);
+        mask.keys = keys;
+        mask.edges = edges;
         Ok(())
     }
 }
@@ -596,6 +668,9 @@ impl Warp {
 // Preserve the common opacity/geometry clock. Check every discarded sample
 // against the final chord, so small errors cannot accumulate over long holds.
 pub(in crate::composition) fn compact_motion(keys: &mut Vec<(i32, Vec<[f64; 6]>)>, edges: &mut Vec<(i32, [f64; 3])>) {
+    simplify(keys, edges, 0.001)
+}
+fn simplify(keys: &mut Vec<(i32, Vec<[f64; 6]>)>, edges: &mut Vec<(i32, [f64; 3])>, precision: f64) {
     if keys.len() < 3 || !keys.iter().map(|p| p.0).eq(edges.iter().map(|p| p.0)) {
         return;
     }
@@ -620,7 +695,7 @@ pub(in crate::composition) fn compact_motion(keys: &mut Vec<(i32, Vec<[f64; 6]>)
             let f = (f64::from(keys[i].0) - f64::from(keys[a].0)) / span;
             let components = |j: usize| keys[j].1.iter().flatten().chain(edges[j].1.iter());
             for (k, ((&x, &y), &z)) in components(a).zip(components(b)).zip(components(i)).enumerate() {
-                let tolerance = if k == n * 6 { 1e-8 } else { 0.001 };
+                let tolerance = if k == n * 6 { 1e-8 } else { precision };
                 let error = (blend(x, y, f) - z).abs() / tolerance;
                 if !error.is_finite() {
                     return;
@@ -643,6 +718,56 @@ pub(in crate::composition) fn compact_motion(keys: &mut Vec<(i32, Vec<[f64; 6]>)
 
 #[cfg(test)]
 mod warp_tests {
+    #[test]
+    fn integral_crossings_use_one_tick_but_subticks_keep_both() -> Result<(), R> {
+        let warp = Warp::new(vec![(0, 0.), (4500, 4500.)], 0, 4500)?;
+        let times = (0..=450).map(|t| t * 10).collect::<Vec<_>>();
+        assert_eq!(warp.breaks(&times)?, times);
+        let fast = Warp::new(vec![(0, 0.), (100, 200.)], 0, 100)?;
+        assert_eq!(fast.breaks(&[31])?, [0, 15, 16, 100]);
+        Ok(())
+    }
+
+    #[test]
+    fn dense_matte_retimes_static_edges_and_reverse_opacity_on_one_clock() -> Result<(), R> {
+        let mut mask = crate::composition::masks::Mask {
+            mode: "intersect",
+            inverted: false,
+            opacity: 0.7,
+            feather: 2.,
+            expansion: 1.,
+            keys: (0..=450).map(|t| (t * 10, vec![[f64::from(t % 2); 6]; 4])).collect(),
+            edges: vec![],
+        };
+        let warp = Warp::new(vec![(0, 4500.), (4500, 0.)], 0, 4500)?;
+        warp.masks(std::slice::from_mut(&mut mask), 10)?;
+        assert_eq!(mask.keys.len(), 451);
+        assert_eq!(mask.edges[29], (290, [0.7, 2., 1.]));
+        mask.keys.truncate(1);
+        mask.edges = vec![(0, [0.; 3]), (200, [1., 0., 0.]), (400, [0.; 3])];
+        warp.masks(std::slice::from_mut(&mut mask), 10)?;
+        assert_eq!(mask.keys.iter().map(|k| k.0).collect::<Vec<_>>(), [0, 4100, 4300, 4500]);
+        assert_eq!(mask.sample_edges(4300).0, 1.);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_vertex_budget_compacts_redundant_subpixel_jitter() -> Result<(), R> {
+        let mask = crate::composition::masks::Mask {
+            mode: "subtract",
+            inverted: false,
+            opacity: 1.,
+            feather: 0.,
+            expansion: 0.,
+            keys: (0..=450).map(|t| (t * 10, vec![[f64::from(t % 2) * 0.004; 6]; 4])).collect(),
+            edges: vec![],
+        };
+        let warp = Warp::new(vec![(0, 0.), (4500, 4500.)], 0, 4500)?;
+        let mut masks = vec![mask; 5];
+        warp.masks(&mut masks, 10)?;
+        assert!(masks.iter().all(|m| m.keys.len() == 2 && m.edges.len() == 2));
+        Ok(())
+    }
     #[test]
     fn dense_matte_preserves_both_turns_and_opacity_flashes() {
         let mut keys = (0..=450).map(|i| (i, vec![[f64::from(i.min(450 - i)); 6]; 4])).collect();

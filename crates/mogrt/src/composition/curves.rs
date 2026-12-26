@@ -81,7 +81,7 @@ impl Path {
     }
 }
 
-fn ease(a: Keyframe<'_>, b: Keyframe<'_>, i: usize, d: f64, x: f64, y: f64) -> Option<Ease> {
+pub(super) fn ease(a: Keyframe<'_>, b: Keyframe<'_>, i: usize, d: f64, x: f64, y: f64) -> Option<Ease> {
     let out = if a.interpolation_out()? == I::Bezier {
         let e = a.ease_component(i)?;
         Some((e.out_speed, e.out_influence))

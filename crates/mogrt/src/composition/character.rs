@@ -15,16 +15,87 @@ impl Layer {
     }
 }
 
-fn curve(g: PropGroup<'_, '_>, name: &str, default: f64, h: &CompHeader, delay: i32, scan: &mut Inspection) -> Option<Curve> {
+#[derive(Clone, Copy)]
+struct Context<'p, 'f, 'a> {
+    project: &'p craft_aep::Project<'f, 'a>,
+    layer: craft_aep::Layer<'f, 'a>,
+    h: &'p CompHeader,
+    delay: i32,
+}
+
+fn curve<'f, 'a>(g: PropGroup<'f, 'a>, name: &str, default: f64, cx: Context<'_, 'f, 'a>, scan: &mut Inspection) -> Option<Curve> {
     let prop = match g.get(name) {
         None => return Some(vec![(0, default)]),
         Some(PropNode::Property(prop)) => prop,
         _ => return None,
     };
-    if prop.expression_enabled() == Some(true) {
-        scan.fx_channels.insert("character_formula");
+    let base = stored(prop, cx.h, cx.delay, scan);
+    if prop.expression_enabled() != Some(true) {
+        return base;
+    }
+    scan.fx_channels.insert("character_formula");
+    let track = super::controllers::character_scalar(cx.project, cx.layer, cx.h, prop, base)?;
+    scan.fx_channels.insert("character_formula_projected");
+    Some(track)
+}
+
+// The general curve reader subdivides a cubic into 32 equal intervals.
+// A tiny interpolation error at a frame boundary can select a different
+// codepoint. Keep those samples for remapping and add exact frame samples.
+fn frame_samples(prop: craft_aep::Property<'_, '_>, frame: u32, delay: i32, track: &mut Curve) -> Option<()> {
+    use craft_aep::Interpolation as I;
+    let step = i64::from(frame);
+    if step == 0 {
         return None;
     }
+    let keys = prop.keys()?.keyframes().collect::<Vec<_>>();
+    let mut extra = Vec::new();
+    for both in keys.windows(2) {
+        let (a, b) = (both[0], both[1]);
+        if a.interpolation_out()? == I::Hold || (a.interpolation_out()? != I::Bezier && b.interpolation_in()? != I::Bezier) {
+            continue;
+        }
+        let (start, end) = (a.time_units()?, b.time_units()?);
+        let seconds = (f64::from(end) - f64::from(start)) / f64::from(prop.time_scale()?);
+        let ease = super::curves::ease(a, b, 0, seconds, *a.value()?.first()?, *b.value()?.first()?)?;
+        for time in frame_times(start, end, step, delay)? {
+            if track.binary_search_by_key(&time, |k| k.0).is_ok() {
+                continue;
+            }
+            if track.len() + extra.len() >= 512 {
+                return None;
+            }
+            let val = ease.at((f64::from(time) - f64::from(start)) / (f64::from(end) - f64::from(start)));
+            if !val.is_finite() || val.abs() > 65535. {
+                return None;
+            }
+            extra.push((time, val));
+        }
+    }
+    if !extra.is_empty() {
+        track.extend(extra);
+        track.sort_unstable_by_key(|k| k.0);
+    }
+    Some(())
+}
+fn frame_times(start: i32, end: i32, step: i64, delay: i32) -> Option<impl Iterator<Item = i32>> {
+    if end <= start || !(1..=i64::from(u32::MAX)).contains(&step) {
+        return None;
+    }
+    let offset = i64::from(delay);
+    let first = ((i64::from(start) + offset).div_euclid(step) + 1) * step - offset;
+    Some((first..i64::from(end)).step_by(step as usize).map(|t| t as i32))
+}
+#[test]
+fn selector_keys_sample_shifted_composition_frames_only() {
+    let times = |delay| frame_times(3, 21, 5, delay).unwrap().collect::<Vec<_>>();
+    assert_eq!(times(2), [8, 13, 18]);
+    assert_eq!(times(-1), [6, 11, 16]);
+    assert_eq!(times(-15), [5, 10, 15, 20]);
+    assert!(frame_times(3, 8, 0, 1).is_none());
+}
+
+fn stored(prop: craft_aep::Property<'_, '_>, h: &CompHeader, delay: i32, scan: &mut Inspection) -> Option<Curve> {
     let scalar = |v: &[f64]| v.first().copied().filter(|v| v.abs() <= 65535.);
     if !prop.is_animated() {
         return Some(vec![(0, scalar(&prop.static_value()?)?)]);
@@ -33,7 +104,10 @@ fn curve(g: PropGroup<'_, '_>, name: &str, default: f64, h: &CompHeader, delay: 
     if rate == 0 {
         return None;
     }
-    let mut track = if let Some(k) = super::curves::keys(prop, scalar) {
+    let mut track = if let Some(mut k) = super::curves::keys(prop, scalar) {
+        if rate == h.time_base.timescale && frame_samples(prop, h.time_base.frame_duration, delay, &mut k).is_none() {
+            scan.fx_channels.insert("character_subframe_limit");
+        }
         k
     } else {
         let keys = prop.keys()?;
@@ -53,7 +127,7 @@ fn curve(g: PropGroup<'_, '_>, name: &str, default: f64, h: &CompHeader, delay: 
     (!track.is_empty() && track.len() <= 512 && track.windows(2).all(|p| p[0].0 < p[1].0)).then_some(track)
 }
 
-fn read(g: PropGroup<'_, '_>, props: PropGroup<'_, '_>, h: &CompHeader, delay: i32, scan: &mut Inspection) -> Option<Animator> {
+fn read<'f, 'a>(g: PropGroup<'f, 'a>, props: PropGroup<'f, 'a>, cx: Context<'_, 'f, 'a>, scan: &mut Inspection) -> Option<Animator> {
     use PropNode::{Group, Property};
     let Group(selectors) = g.get("ADBE Text Selectors")? else { return None };
     let entries = selectors.entries();
@@ -79,13 +153,13 @@ fn read(g: PropGroup<'_, '_>, props: PropGroup<'_, '_>, h: &CompHeader, delay: i
     }
     let seed = if fixed("ADBE Text Randomize Order", 0.)? == 1. {
         scan.fx_channels.insert("character_random_estimate");
-        curve(adv, "ADBE Text Random Seed", 0., h, delay, scan)?
+        curve(adv, "ADBE Text Random Seed", 0., cx, scan)?
     } else {
         vec![]
     };
     // Shift69's default range (1) leaves spaces unchanged. A nondefault
     // range requests unrestricted character substitution in partial mode.
-    let mode = curve(props, "ADBE Text Character Range", 1., h, delay, scan)?;
+    let mode = curve(props, "ADBE Text Character Range", 1., cx, scan)?;
     if mode.len() != 1 || !matches!(mode[0].1, 1. | 2.) {
         scan.fx_channels.insert("character_range_unknown");
         return None;
@@ -93,7 +167,7 @@ fn read(g: PropGroup<'_, '_>, props: PropGroup<'_, '_>, h: &CompHeader, delay: i
     if mode[0].1 == 2. {
         scan.fx_channels.insert("character_codepoint_estimate");
     }
-    let smooth = curve(adv, "ADBE Text Selector Smoothness", 100., h, delay, scan)?;
+    let smooth = curve(adv, "ADBE Text Selector Smoothness", 100., cx, scan)?;
     if smooth.iter().any(|k| !(0.0..=100.).contains(&k.1)) {
         return None;
     }
@@ -101,19 +175,26 @@ fn read(g: PropGroup<'_, '_>, props: PropGroup<'_, '_>, h: &CompHeader, delay: i
         scan.fx_channels.insert("character_smoothness");
     }
     Some([
-        curve(props, "ADBE Text Character Offset", 0., h, delay, scan)?,
-        curve(range, "ADBE Text Percent Start", 0., h, delay, scan)?,
-        curve(range, "ADBE Text Percent End", 100., h, delay, scan)?,
-        curve(range, "ADBE Text Percent Offset", 0., h, delay, scan)?,
-        curve(adv, "ADBE Text Selector Max Amount", 100., h, delay, scan)?,
+        curve(props, "ADBE Text Character Offset", 0., cx, scan)?,
+        curve(range, "ADBE Text Percent Start", 0., cx, scan)?,
+        curve(range, "ADBE Text Percent End", 100., cx, scan)?,
+        curve(range, "ADBE Text Percent Offset", 0., cx, scan)?,
+        curve(adv, "ADBE Text Selector Max Amount", 100., cx, scan)?,
         seed,
-        curve(props, "ADBE Text Opacity", 100., h, delay, scan)?,
+        curve(props, "ADBE Text Opacity", 100., cx, scan)?,
         mode,
         smooth,
     ])
 }
 
-pub(super) fn project(source: craft_aep::Layer<'_, '_>, h: &CompHeader, delay: i32, scan: &mut Inspection) {
+pub(super) fn project<'f, 'a>(
+    project: &craft_aep::Project<'f, 'a>,
+    source: craft_aep::Layer<'f, 'a>,
+    h: &CompHeader,
+    delay: i32,
+    scan: &mut Inspection,
+) {
+    let cx = Context { project, layer: source, h, delay };
     use PropNode::Group;
     let Some(Group(animators)) = source.properties().and_then(|g| g.find(&["ADBE Text Properties", "ADBE Text Animators"])) else { return };
     for entry in animators.entries().into_iter().take(16) {
@@ -139,7 +220,7 @@ pub(super) fn project(source: craft_aep::Layer<'_, '_>, h: &CompHeader, delay: i
         let shift = props.get("ADBE Text Character Offset").is_some();
         let opacity = props.get("ADBE Text Opacity").is_some();
         if (shift || opacity) && scan.characters.len() < 4 {
-            if let Some(anim) = read(g, props, h, delay, scan) {
+            if let Some(anim) = read(g, props, cx, scan) {
                 scan.characters.push(anim);
                 if shift {
                     scan.fx_channels.insert("character_offset_projected");
@@ -164,7 +245,7 @@ fn original_offset_range_and_random_seed() {
         let comp = p.all_items().into_iter().find_map(|i| i.comp()).unwrap();
         let h = comp.header().unwrap();
         let mut scan = Inspection::default();
-        project(comp.layers().next().unwrap(), &h, 0, &mut scan);
+        project(&p, comp.layers().next().unwrap(), &h, 0, &mut scan);
         let t = &scan.characters[0];
         assert_eq!(t[7], [(0, 1.)]);
         assert_eq!(t[8], [(0, 100.)]);

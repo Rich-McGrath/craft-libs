@@ -900,7 +900,9 @@ pub(in super::super) fn project<'f, 'a>(
                 item.literal.fx_channels.insert(tag);
             }
         }
-        for tag in [category(fx.match_name()), unresolved_color(p, fx)].into_iter().flatten() {
+        let color_issue = unresolved_color(p, fx);
+        let generic_issue = color_issue.filter(|_| fx.match_name() != "ADBE Tritone");
+        for tag in [category(fx.match_name()), generic_issue].into_iter().flatten() {
             for item in items.iter_mut() {
                 // The dedicated solid path reports its own exact outcome. Do
                 // not mark a successfully evaluated HSL ramp unresolved.
@@ -1043,10 +1045,21 @@ pub(in super::super) fn project<'f, 'a>(
                         if item.literal.stroke_source.is_some() && stroke[3] > 0. {
                             item.literal.fx_channels.insert("tritone_stroke_endpoint");
                         }
+                        if color_issue == Some("unresolved_color_formula") {
+                            item.literal.fx_channels.insert("tritone_formula_projected");
+                        }
                         "tritone_preview"
                     }
                     _ => "tritone_composite",
                 };
+                // The generic scan sees expression syntax, not whether this
+                // particular effect was rendered. Preserve failures from
+                // other effects on the same layer.
+                if tag != "tritone_preview"
+                    && let Some(issue) = color_issue
+                {
+                    item.literal.fx_channels.insert(issue);
+                }
                 item.literal.fx_channels.insert(tag);
             }
             continue;

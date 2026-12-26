@@ -213,6 +213,47 @@ pub(super) fn linked_scalar<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h
     (n.is_finite() && track.iter().all(|(_, value)| *value == n)).then_some(n)
 }
 
+// The effect's own stored value and canvas dimensions belong to this
+// owner only. Never reuse them while following another layer's controller.
+pub(super) fn effect_scalar<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader, s: &str, base: Option<f64>) -> Option<f64> {
+    let body = clean_color_expression(s)?;
+    let mut left = 16u8;
+    effect_number(&body, base, [h.width, h.height], |r| {
+        left = left.checked_sub(1)?;
+        scalar_field(p, layer, h, r, 0, &mut left)
+    })
+}
+
+fn effect_number<'a>(body: &'a str, base: Option<f64>, [w, h]: [u16; 2], mut load: impl FnMut(Reference<'a>) -> Option<Track>) -> Option<f64> {
+    // The parser's numeric functions are pointwise. Two samples suffice
+    // only after excluding every time source and nonconstant controller.
+    if body
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|word| matches!(word, "time" | "timeToFrames" | "framesToTime" | "frameDuration"))
+    {
+        return None;
+    }
+    let constants = [("thisComp.width", f64::from(w)), ("thisComp.height", f64::from(h))];
+    let values = numeric::project(body, (1, 1, 1), &mut None, base.map(|x| vec![(0, x)]), &constants, |r| {
+        let track = load(r)?;
+        let first = track.first()?.1;
+        track.iter().all(|(_, v)| *v == first).then_some(track)
+    })?;
+    let first = values.first()?.1;
+    values.iter().all(|(_, v)| *v == first).then_some(first)
+}
+
+#[test]
+fn effect_geometry_uses_owner_dimensions_and_local_value_only() {
+    let eval = |body, base| effect_number(body, base, [1280, 720], |_| Some(vec![(0, 2.)]));
+    assert_eq!(eval("value * thisComp.width / 640", Some(5.)), Some(10.));
+    assert_eq!(eval("thisComp.height / 72 * effect(1)(1)", None), Some(20.));
+    assert_eq!(eval("value * 3", None), None);
+    assert_eq!(eval("time * (1-time)", None), None);
+    assert_eq!(eval("framesToTime(3)", None), None);
+    assert_eq!(effect_number("effect(1)(1)", None, [100, 100], |_| Some(vec![(0, 2.), (20, 6.)])), None);
+}
+
 pub(super) fn scalar_hint<'f, 'a>(p: &Project<'f, 'a>, mut layer: Layer<'f, 'a>, _h: &CompHeader, s: &str) -> &'static str {
     let Some(mut body) = clean_color_expression(s) else { return "glow_alias" };
     for _ in 0..8 {
@@ -1085,6 +1126,59 @@ pub(super) enum Scope {
     Matte,
 }
 
+fn clocked_scalar<'f, 'a>(
+    p: &Project<'f, 'a>,
+    layer: Layer<'f, 'a>,
+    h: &CompHeader,
+    expr: &str,
+    base: Option<Track>,
+    issue: &mut Option<&'static str>,
+) -> Option<Track> {
+    let (clock, frame) = (h.time_base.timescale, h.time_base.frame_duration);
+    let end = i32::try_from(h.duration_units).ok()?;
+    let mut count = 0;
+    let info = layer.header()?;
+    let sec = |v: craft_aep::Rational| (v.den > 0).then(|| v.num as f64 / v.den as f64);
+    let (a, b, start) = (sec(info.in_point()?)?, sec(info.out_point()?)?, sec(info.start)?);
+    let symbols = [
+        ("inPoint", a),
+        ("outPoint", b),
+        ("startTime", start),
+        ("thisLayer.inPoint", a),
+        ("thisLayer.outPoint", b),
+        ("thisLayer.startTime", start),
+        ("thisComp.duration", f64::from(end) / f64::from(clock)),
+        ("thisComp.frameDuration", f64::from(frame) / f64::from(clock)),
+    ];
+
+    numeric::project(expr, (clock, frame, end), issue, base, &symbols, |r| {
+        count += 1;
+        if count > 8 {
+            return None;
+        }
+        read(p, layer, h, r)
+    })
+}
+/// A selector property evaluates on composition time. Its base keys are
+/// already shifted to that clock. Never apply the layer offset twice.
+pub(super) fn character_scalar<'f, 'a>(
+    p: &Project<'f, 'a>,
+    layer: Layer<'f, 'a>,
+    h: &CompHeader,
+    prop: craft_aep::Property<'f, 'a>,
+    base: Option<Track>,
+) -> Option<Track> {
+    if !formula::zero_clock(h) || prop.dims() != Some(1) {
+        return None;
+    }
+    let raw = prop.chunk().child(b"Utf8")?.bytes()?;
+    if raw.len() > 4096 {
+        return None;
+    }
+    let expr = alias::expand(std::str::from_utf8(raw).ok()?.trim_ascii())?;
+    let keys = clocked_scalar(p, layer, h, &expr, base, &mut None)?;
+    keys.iter().all(|(_, x)| x.abs() <= 65535.).then_some(keys)
+}
 pub(super) fn apply<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader, scan: &mut Inspection, scope: Scope) {
     let spatial_only = matches!(scope, Scope::Parent);
     if !formula::zero_clock(h) || !(scan.skipped_parent_expression || scan.skipped_animation) {
@@ -1138,8 +1232,7 @@ pub(super) fn apply<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompH
         if let Some(v) = formula::body(body.as_bytes()).and_then(|expr| scalar(expr, |r| read(p, layer, h, r))) {
             return Some(v);
         }
-        let (clock, frame) = (h.time_base.timescale, h.time_base.frame_duration);
-        let end = i32::try_from(h.duration_units).ok()?;
+        let clock = h.time_base.timescale;
         let remap = name == "ADBE Time Remapping";
         let base = if remap && prop.is_animated() {
             if prop.time_scale() == Some(clock) {
@@ -1163,28 +1256,8 @@ pub(super) fn apply<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompH
             key_failure |= remap;
             return None;
         };
-        let mut count = 0;
-        let info = layer.header()?;
-        let sec = |v: craft_aep::Rational| (v.den > 0).then(|| v.num as f64 / v.den as f64);
-        let (a, b, start) = (sec(info.in_point()?)?, sec(info.out_point()?)?, sec(info.start)?);
-        let symbols = [
-            ("inPoint", a),
-            ("outPoint", b),
-            ("startTime", start),
-            ("thisLayer.inPoint", a),
-            ("thisLayer.outPoint", b),
-            ("thisLayer.startTime", start),
-            ("thisComp.duration", f64::from(end) / f64::from(clock)),
-            ("thisComp.frameDuration", f64::from(frame) / f64::from(clock)),
-        ];
         let mut local = None;
-        let result = numeric::project(&expr, (clock, frame, end), &mut local, base, &symbols, |r| {
-            count += 1;
-            if count > 8 {
-                return None;
-            }
-            read(p, layer, h, r)
-        });
+        let result = clocked_scalar(p, layer, h, &expr, base, &mut local);
         if remap {
             issue = local;
         }

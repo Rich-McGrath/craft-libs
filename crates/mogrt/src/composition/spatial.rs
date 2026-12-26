@@ -2,11 +2,145 @@
 //! canvas and the instance transform maps that canvas into its owner.
 use super::{Layer, sampled::Motion};
 use crate::composition::masks::{Mask, interpolate, mix};
+use craft_aep::{CompHeader, EffectParam, ParamKind as K, ParamValue as V, Project};
 
 type Track = Vec<(i32, [f64; 7])>;
 
+/// Fast Box Blur2 parameters from the typed definitions (AEP 412–416).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NestedBlur {
+    /// Radius in source pixels at presentation ticks.
+    pub radius: Vec<(i32, f64)>,
+    pub iterations: u8,
+    /// Bit 0 is horizontal, bit 1 vertical.
+    pub axes: u8,
+    pub repeat: bool,
+    pub size: [u16; 2],
+}
+
+type BlurResult = Result<Option<NestedBlur>, &'static str>;
+
+fn settings(iterations: V, dimensions: V, repeat: V) -> Option<(u8, u8, bool)> {
+    let (V::Number(n), V::Index(menu), V::Bool(repeat)) = (iterations, dimensions, repeat) else { return None };
+    if !(1.0..=50.).contains(&n) || n.fract() != 0. {
+        return None;
+    }
+    let axes = match menu {
+        1 => 3,
+        2 => 1,
+        3 => 2,
+        _ => return None,
+    };
+    Some((n as u8, axes, repeat))
+}
+
+fn radius_track<'f, 'a>(
+    p: &Project<'f, 'a>,
+    layer: craft_aep::Layer<'f, 'a>,
+    h: &CompHeader,
+    delay: i32,
+    field: &EffectParam<'f, 'a>,
+) -> Result<Vec<(i32, f64)>, &'static str> {
+    let base = match field.value() {
+        Some(V::Number(v)) => Some(v),
+        _ => None,
+    };
+    let prop = field.stored();
+    if let Some(q) = prop.filter(|q| q.expression_enabled() == Some(true)) {
+        let body = q.expression().ok_or("av_box_blur_expression")?;
+        // A dynamic base cannot be replaced by the first key.
+        let value = crate::composition::controllers::effect_scalar(p, layer, h, &body, if field.is_animated() { None } else { base })
+            .ok_or("av_box_blur_expression")?;
+        return Ok(vec![(0, value)]);
+    }
+    if !field.is_animated() {
+        return Ok(vec![(0, base.ok_or("av_box_blur_value")?)]);
+    }
+    let q = prop.filter(|q| q.time_scale() == Some(h.time_base.timescale) && q.dims() == Some(1)).ok_or("av_box_blur_clock")?;
+    let mut track = crate::composition::curves::keys(q, |v| v.first().copied()).ok_or("av_box_blur_keys")?;
+    super::timing::shift(layer, h.time_base.timescale, delay, &mut [&mut track], &mut vec![]).map_err(|_| "av_box_blur_clock")?;
+    Ok(track)
+}
+
+pub(super) fn box_blur<'f, 'a>(p: &Project<'f, 'a>, layer: craft_aep::Layer<'f, 'a>, h: &CompHeader, delay: i32, size: [u16; 2]) -> BlurResult {
+    let effects = layer.effects();
+    let mut candidates = effects.iter().filter(|e| matches!(e.match_name(), "ADBE Box Blur2" | "ADBE Box Blur") && e.enabled() != Some(false));
+    let Some(effect) = candidates.next() else { return Ok(None) };
+    if candidates.next().is_some() {
+        return Err("av_box_blur_stack");
+    }
+    if effect.match_name() != "ADBE Box Blur2" {
+        return Err("av_box_blur_legacy");
+    }
+    if effect.enabled() != Some(true) || !layer.header().is_some_and(|v| v.is_effects_enabled()) {
+        return Err("av_box_blur_disabled");
+    }
+    let params = p.effect_params(effect);
+    let param = |index, kind| {
+        let mut iter = params.iter().filter(|v| v.index == index && v.kind == kind);
+        let field = iter.next().ok_or("av_box_blur_definition")?;
+        if iter.next().is_some() {
+            return Err("av_box_blur_duplicate");
+        }
+        Ok(field)
+    };
+    let fixed = |i, k| {
+        let field = param(i, k)?;
+        if field.is_animated() || field.stored().is_some_and(|q| q.expression_enabled() == Some(true)) {
+            return Err("av_box_blur_dynamic_menu");
+        }
+        field.value().ok_or("av_box_blur_setting")
+    };
+    let (iterations, axes, repeat) = settings(fixed(2, K::IntSlider)?, fixed(3, K::Popup)?, fixed(4, K::Checkbox)?).ok_or("av_box_blur_setting")?;
+    let radius = radius_track(p, layer, h, delay, param(1, K::FixedSlider)?)?;
+    if radius.is_empty() || radius.iter().any(|k| !(0.0..=30000.).contains(&k.1)) {
+        return Err("av_box_blur_range");
+    }
+    Ok(Some(NestedBlur { radius, iterations, axes, repeat, size }))
+}
+
+pub(super) fn attach_blur(l: &mut Layer, blur: &BlurResult) {
+    // Partial paths have independently estimated alpha. Filtering a
+    // fragment spreads missing matte coverage into neighbouring pixels.
+    if matches!(blur, Ok(Some(_))) && l.matte_loss.contains(&"approximate_matte_bounds") {
+        l.literal.fx_channels.insert("av_box_blur_partial_matte");
+        return;
+    }
+    let tag = match blur {
+        Ok(None) => return,
+        Err(tag) => *tag,
+        Ok(Some(blur)) => {
+            if let Some(space) = l.literal.spaces.first_mut() {
+                space.blur = Some(blur.clone());
+                if blur.radius.len() > 1 {
+                    l.literal.fx_channels.insert("av_box_blur_animated");
+                }
+                if blur.radius.iter().all(|k| k.1 == 0.) {
+                    l.literal.fx_channels.insert("av_box_blur_zero");
+                }
+                "av_box_blur_projected"
+            } else {
+                "av_box_blur_space"
+            }
+        }
+    };
+    l.literal.fx_channels.insert(tag);
+}
+
+#[test]
+fn box_blur_uses_one_based_popup_and_typed_checkbox() {
+    for (menu, axes) in [(1, 3), (2, 1), (3, 2)] {
+        assert_eq!(settings(V::Number(3.), V::Index(menu), V::Bool(true)), Some((3, axes, true)));
+    }
+    assert_eq!(settings(V::Number(3.), V::Index(0), V::Bool(false)), None);
+    assert_eq!(settings(V::Number(1.5), V::Index(1), V::Bool(false)), None);
+    assert_eq!(settings(V::Number(3.), V::Index(1), V::Number(1.)), None);
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct NestedSpace {
+    /// Active Fast Box Blur on the precomposition, before its transform.
+    pub blur: Option<NestedBlur>,
     /// Root-time samples of position XY, anchor XY, scale XY in percent,
     /// and clockwise rotation in degrees. Position and anchor are pixels.
     pub motion: Track,
@@ -108,7 +242,7 @@ pub(super) fn capture(l: &mut Layer, m: &Motion<'_>, masks: &[Mask], canvas: [u1
             }
         }
     }
-    l.literal.spaces.insert(0, NestedSpace { motion: samples(m)?, masks, projected });
+    l.literal.spaces.insert(0, NestedSpace { motion: samples(m)?, masks, projected, blur: None });
     Some(())
 }
 
