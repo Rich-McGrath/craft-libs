@@ -9,6 +9,9 @@ use std::collections::{HashMap, HashSet};
 pub(super) mod parent;
 #[path = "sampled.rs"]
 mod sampled;
+#[path = "spatial.rs"]
+mod spatial;
+pub use spatial::NestedSpace;
 #[path = "timing.rs"]
 pub(super) mod timing;
 
@@ -443,6 +446,9 @@ fn visit(
                     opacity: inherited,
                     fades,
                 };
+                if partial && spatial::capture(&mut l, &m, &nested_masks, [h.width, h.height], [nh.width, nh.height]).is_none() {
+                    spatial::fallback(&mut l);
+                }
                 if partial && m.needs_samples(&l) {
                     m.apply(&mut l, h.time_base, duration)?;
                 } else {
@@ -486,7 +492,7 @@ fn attach_nested(l: &mut Layer, masks: &[super::masks::Mask], canvas: [u16; 2], 
         || !l.horizontal_keys().is_empty()
         || !l.grid_shear_keys().is_empty()
         || l.horizontal_scale().is_some_and(|v| v != l.scale);
-    if (moving && l.grid().is_none()) || (!moving && l.scale.abs() < 0.01) || masks.len() + l.masks.len() > 16 || canvas.contains(&0) {
+    if (!moving && l.scale.abs() < 0.01) || masks.len() + l.masks.len() > 16 || canvas.contains(&0) {
         return Err(R::Mask);
     }
     let prior = l.masks.len() > usize::from(l.literal.fx_channels.contains("vector_plate"));
@@ -500,7 +506,7 @@ fn attach_nested(l: &mut Layer, masks: &[super::masks::Mask], canvas: [u16; 2], 
         }
         let ratios = [f64::from(source[0]) / f64::from(canvas[0]), f64::from(source[1]) / f64::from(canvas[1])];
         if moving {
-            project_grid_mask(l, &mut mask, ratios, frame, &mut budget)?;
+            project_moving_mask(l, &mut mask, ratios, frame, &mut budget)?;
             l.masks.push(mask);
             continue;
         }
@@ -521,10 +527,11 @@ fn attach_nested(l: &mut Layer, masks: &[super::masks::Mask], canvas: [u16; 2], 
     l.literal.fx_channels.insert("nested_mask_projected");
     Ok(())
 }
-// A moving grid must stay behind the precomposition's fixed clip.
+// Keep a legacy inverse projection for every supported moving child.
+// The native group still samples the original path in the parent clock.
 // Sample inverse transforms at authored times and frame boundaries.
 // Reject singular transforms and mismatched topology.
-fn project_grid_mask(l: &Layer, mask: &mut super::masks::Mask, ratio: [f64; 2], frame: u32, budget: &mut usize) -> Result<(), R> {
+fn project_moving_mask(l: &Layer, mask: &mut super::masks::Mask, ratio: [f64; 2], frame: u32, budget: &mut usize) -> Result<(), R> {
     use super::masks::{interpolate, mix};
     let count = mask.keys.first().ok_or(R::Mask)?.1.len();
     if count < 2 || frame == 0 || mask.keys.iter().any(|(_, v)| v.len() != count) {
@@ -817,7 +824,7 @@ mod tests {
     }
 
     #[test]
-    fn grid_moves_under_stationary_nested_mask() -> Result<(), super::R> {
+    fn child_moves_under_stationary_nested_mask() -> Result<(), super::R> {
         let mut l = child();
         l.positions = vec![(0, [0., 0.]), (10, [10., 0.])];
         l.keys = vec![(0, 100.), (10, 50.)];
@@ -830,10 +837,13 @@ mod tests {
             keys: vec![(0, vec![[20., 0., 0., 0., 0., 0.]; 3])],
             edges: vec![],
         };
-        super::project_grid_mask(&l, &mut mask, [1., 1.], 5, &mut 30)?;
+        assert!(l.grid().is_none());
+        super::attach_nested(&mut l, std::slice::from_ref(&mask), [100, 100], [100, 100], 5)?;
+        assert_eq!(l.masks.last().unwrap().keys[1].1[0][0], 20.);
+        super::project_moving_mask(&l, &mut mask, [1., 1.], 5, &mut 30)?;
         assert_eq!(mask.keys[1].1[0][0], 20.);
         assert_eq!(mask.edges[2].1[1], 4.);
-        assert!(super::project_grid_mask(&l, &mut mask, [1., 1.], 5, &mut 8).is_err());
+        assert!(super::project_moving_mask(&l, &mut mask, [1., 1.], 5, &mut 8).is_err());
         Ok(())
     }
     #[test]

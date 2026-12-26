@@ -113,6 +113,11 @@ pub(in crate::composition) fn apply<'f, 'a>(
                 opacity: 100.,
                 fades: &[],
             };
+            if let Some(space) = layer.literal.spaces.first_mut()
+                && super::spatial::parent_motion(space, &m, h.time_base, duration).is_none()
+            {
+                super::spatial::fallback(layer);
+            }
             if m.needs_samples(layer) {
                 m.apply(layer, h.time_base, duration)?;
                 continue;

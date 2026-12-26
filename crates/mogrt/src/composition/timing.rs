@@ -36,6 +36,55 @@ mod tests {
     }
 
     #[test]
+    fn nested_mask_tracks_child_canvas_after_reverse_and_anchor_motion() -> Result<(), R> {
+        use crate::composition::masks::Mask;
+        let mut leaf = super::super::tests::child();
+        leaf.positions = vec![(0, [4., 5.]), (100, [8., 5.])];
+        let mask = Mask {
+            mode: "add",
+            inverted: true,
+            opacity: 1.,
+            feather: 1.,
+            expansion: 0.,
+            keys: vec![(0, vec![[20., 8., -4., 1., 2., 3.]; 3]), (100, vec![[40., 8., -4., 1., 2., 3.]; 3])],
+            edges: vec![(0, [0., 1., 2.]), (100, [1., 3., 4.])],
+        };
+        leaf.masks = vec![mask.clone(), mask.clone()];
+        leaf.retain_group(2, 8, 100., &[]);
+        let m = super::super::sampled::Motion {
+            anchor: [0.; 3],
+            anchors: &[(0, [10., 20.]), (100, [30., 20.])],
+            origin: [40., 25., 0.],
+            positions: &[],
+            width: Some(120.),
+            widths: &[],
+            scale: 80.,
+            scales: &[],
+            rotation: 15.,
+            rotations: &[],
+            opacity: 100.,
+            fades: &[],
+        };
+        super::super::spatial::capture(&mut leaf, &m, &[mask], [200, 100], [100, 100]).ok_or(R::Mask)?;
+        let w = Window {
+            authored: vec![],
+            warp: Some(Warp::new(vec![(0, 100.), (50, 0.)], 0, 50)?),
+            scale: (1, 1),
+            delay: 0,
+            visible: None,
+            source: Rational { num: 1, den: 1 },
+            remap: true,
+        };
+        w.apply(&mut leaf, 5)?;
+        let space = leaf.nested_spaces().first().ok_or(R::Mask)?;
+        assert_eq!(space.projected, [1]);
+        assert_eq!(space.motion[0], (0, [40., 25., 30., 20., 120., 80., 15.]));
+        assert_eq!(space.masks[0].keys[0].1[0], [20., 8., -2., 1., 1., 3.]);
+        assert_eq!(space.masks[0].edges[0], (0, [1., 3., 4.]));
+        assert_eq!(leaf.local_motion()[0], (0, [8., 5., 0., 0., 80., 80., 0.]));
+        Ok(())
+    }
+    #[test]
     fn mapping_never_rounds_a_key_or_wraps_an_offset() {
         let mut window =
             Window { authored: vec![], warp: None, scale: (3, 2), delay: 0, visible: None, source: Rational { num: 2, den: 1 }, remap: true };
@@ -184,7 +233,39 @@ impl Window {
         clip(keys, blend)
     }
 
+    fn spatial_tracks(&self, l: &mut Layer, frame: u32) -> Result<(), R> {
+        use crate::composition::masks::mix;
+        for motion in std::iter::once(&mut l.literal.local_motion).chain(l.literal.spaces.iter_mut().map(|space| &mut space.motion)) {
+            if let Some(warp) = &self.warp {
+                warp.retime(motion, mix, 512)?;
+            } else {
+                for key in motion.iter_mut() {
+                    key.0 = self.map(key.0)?;
+                }
+            }
+            clip(motion, |a, b, k| mix(&a, &b, k))?;
+        }
+        for space in &mut l.literal.spaces {
+            if let Some(warp) = &self.warp {
+                warp.masks(&mut space.masks, frame)?;
+            } else {
+                for mask in &mut space.masks {
+                    for time in mask.keys.iter_mut().map(|k| &mut k.0).chain(mask.edges.iter_mut().map(|k| &mut k.0)) {
+                        *time = self.map(*time)?;
+                    }
+                }
+            }
+            for mask in &mut space.masks {
+                mask.trim()?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn apply(&self, l: &mut Layer, frame: u32) -> Result<(), R> {
+        if !l.literal.spaces.is_empty() && self.spatial_tracks(l, frame).is_err() {
+            super::spatial::fallback(l);
+        }
         // Only the already collected descendants cross this boundary.
         // The AV instance's own keys are on the destination clock.
         for (base, keys) in l.literal.local_opacity.iter_mut().map(|(v, k)| (v, k)).chain(l.literal.groups.iter_mut().map(|(_, _, v, k)| (v, k))) {
@@ -489,11 +570,14 @@ impl Warp {
             }
         }
         self.retime(&mut l.positions, |a, b, f| point(*a, *b, f), 512)?;
+        self.masks(&mut l.masks, frame)
+    }
+    fn masks(&self, masks: &mut [crate::composition::masks::Mask], frame: u32) -> Result<(), R> {
         // Authored remaps may have more subframe intersections than the
         // serialized key limit. Sample paired masks on the parent clock then.
         let sampled = Warp(self.0.clone(), self.1.or(Some(frame)));
         let mut budget = 8192usize;
-        for mask in &mut l.masks {
+        for mask in masks {
             let n = mask.keys.first().ok_or(R::Mask)?.1.len().max(1);
             let paired = mask.keys.len() > 1 && mask.keys.iter().map(|p| p.0).eq(mask.edges.iter().map(|p| p.0));
             let limit = if paired && n <= 16 { 512 } else { 256.min(budget / n) };

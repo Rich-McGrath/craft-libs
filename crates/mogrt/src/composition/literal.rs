@@ -523,6 +523,8 @@ type LeafOpacity = (f64, Vec<(i32, f64)>);
 #[derive(Default, Debug)]
 pub(super) struct Inspection {
     pub groups: Vec<NestedGroup>,
+    pub spaces: Vec<super::NestedSpace>,
+    pub local_motion: Vec<(i32, [f64; 7])>,
     pub local_opacity: Option<LeafOpacity>,
     pub switches: Vec<(String, bool)>,
     pub width: Option<f64>,
