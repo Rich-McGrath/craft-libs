@@ -88,6 +88,14 @@ pub(in crate::composition) fn diagnose<'f, 'a>(
             }
             let ctx = Context { project: p, layer, h, delay };
             let mut fallback = vec![];
+            if size.is_animated() {
+                tags.insert("rect_size_keyed");
+            } else if let Some(src) = size.expression().filter(|s| s.len() <= 4096) {
+                let mut reasons = vec![];
+                if controllers::vector_expr::matte_position(p, layer, h, &src, extent, &mut reasons).is_none() {
+                    tags.extend(reasons);
+                }
+            }
             match ctx.track(Some(PropNode::Property(size)), extent, &mut fallback, "rect_fallback") {
                 Ok(_) if !fallback.is_empty() => {
                     tags.insert("rect_size_fallback");
@@ -184,6 +192,16 @@ impl<'f, 'a> Context<'_, 'f, 'a> {
         if prop.expression_enabled() == Some(true) {
             if let Some(resolved) = controllers::shape_vector(self.project, self.layer, self.h, prop, base, self.delay, &keys)
                 .or_else(|| controllers::vector_source(self.project, self.layer, self.h, prop, base, true))
+                .or_else(|| {
+                    // A static rectangle may link to a sibling with its own
+                    // expression-driven scale. Resolve the bounded dependency
+                    // graph before falling back to the stored rectangle.
+                    if prop.is_animated() || !matches!(prop.dims(), Some(2 | 3)) {
+                        return None;
+                    }
+                    let src = prop.expression()?;
+                    controllers::vector_expr::matte_position(self.project, self.layer, self.h, &src, base, &mut vec![])
+                })
             {
                 keys = resolved;
             } else {
