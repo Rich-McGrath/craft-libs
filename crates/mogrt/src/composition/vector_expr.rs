@@ -73,6 +73,13 @@ fn source<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader, s: 
         {
             return Some(Value::Scalar(track));
         }
+        // Static linked sliders may themselves read a controller. Preserve
+        // the fast keyed path above and never freeze a varying dependency.
+        if tail.is_empty()
+            && let Some(n) = super::linked_scalar(p, layer, h, s).filter(|n| n.abs() <= 100_000.)
+        {
+            return Some(scalar(n));
+        }
         let (r, _) = reference(s)?;
         let (l, f) = field(p, layer, h, r)?;
         if f.kind != craft_aep::ParamKind::Point || !position {
@@ -223,9 +230,10 @@ impl<F: FnMut(&str) -> Option<Value>> Eval<F> {
     }
     fn select(&mut self, test: &str, left: &str, right: &str, d: u8) -> Option<Value> {
         let yes = self.condition(test, d)?;
-        let a = self.expr(left, d)?;
-        let b = self.expr(right, d)?;
-        Some(if yes { a } else { b })
+        if left.trim_ascii().is_empty() || right.trim_ascii().is_empty() {
+            return None;
+        }
+        self.expr(if yes { left } else { right }, d)
     }
     fn condition(&mut self, test: &str, d: u8) -> Option<bool> {
         for op in ["<=", ">=", "==", "!=", "<", ">"] {
@@ -395,9 +403,12 @@ impl<F: FnMut(&str) -> Option<Value>> Eval<F> {
                 let (yes, no) = arms.split_once("else")?;
 
                 let take = self.condition(cond, 0)?;
-                let a = self.branch(yes)?;
-                let b = self.branch(no)?;
-                let Value::Pair([x, y]) = (if take { a } else { b }) else {
+                // Only the selected branch contributes dependencies. A
+                // hidden branch may divide by zero or refer back to us.
+                if arm(yes)?.is_empty() || arm(no)?.is_empty() {
+                    return None;
+                }
+                let Value::Pair([x, y]) = self.branch(if take { yes } else { no })? else {
                     return None;
                 };
                 return crate::composition::layers::join_positions(&x, &y);
@@ -434,7 +445,7 @@ fn statements(s: &str) -> String {
 }
 // Sample only an isolated layer's own width. An outside reference,
 // a nonuniform scale, or a varying clock makes this estimate unavailable.
-fn response(body: &str, width: f64) -> Option<[f64; 17]> {
+fn response(body: &str, width: f64, base: [f64; 2], canvas: [u16; 2]) -> Option<[f64; 17]> {
     if [".height", ".top", ".left"].iter().any(|k| body.contains(k))
         || !body.contains("sourceRectAtTime")
         || !body.contains(".width")
@@ -446,9 +457,14 @@ fn response(body: &str, width: f64) -> Option<[f64; 17]> {
     for (i, sample) in curve.iter_mut().enumerate() {
         let w = width * 2f64.powf((i as f64 - 8.) / 4.);
         let mut eval = Eval {
-            bindings: vec![],
+            bindings: vec![("value".into(), pair(base))],
             budget: 64,
             lookup: |s: &str| {
+                match s {
+                    "thisComp.width" => return Some(scalar(f64::from(canvas[0]))),
+                    "thisComp.height" => return Some(scalar(f64::from(canvas[1]))),
+                    _ => {}
+                }
                 let field = s.strip_prefix("thisLayer.").unwrap_or(s).strip_prefix("sourceRectAtTime(")?;
                 let (args, tail) = field.split_once(')')?;
                 if !matches!(args.trim_ascii(), "" | "0" | "time" | "time, false" | "time,false") {
@@ -475,14 +491,21 @@ fn response(body: &str, width: f64) -> Option<[f64; 17]> {
     Some(curve.map(|v| v / base))
 }
 
-pub(super) fn width_response(layer: Layer<'_, '_>) -> Option<[f64; 17]> {
+pub(super) fn width_response(layer: Layer<'_, '_>, h: &CompHeader) -> Option<[f64; 17]> {
     let PropNode::Property(prop) = layer.properties()?.find(&["ADBE Transform Group", "ADBE Scale"])? else { return None };
     let body = std::str::from_utf8(prop.chunk().child(b"Utf8")?.bytes()?).ok()?;
-    response(body, super::super::measure_text(layer)?[2])
+    if prop.is_animated() || prop.expression_enabled() != Some(true) {
+        return None;
+    }
+    let [x, y, _] = layer.transform(h.width.into(), h.height.into())?.scale_percent.value;
+    response(&statements(body), super::super::measure_text(layer)?[2], [x, y], [h.width, h.height])
 }
 
 #[test]
 fn width_response_requires_monotone_uniform_self_fit() -> Result<(), &'static str> {
+    let response = |s, w| response(s, w, [100.; 2], [200, 100]);
+    let clamp = response("w=sourceRectAtTime().width; w>thisComp.width ? value*(thisComp.width/w) : value", 100.).ok_or("missing width cap")?;
+    assert_eq!([clamp[8], clamp[12], clamp[16]], [1., 1., 0.5]);
     let c = response("w=thisLayer.sourceRectAtTime().width; n=Math.min(100,10000/w); [n,n]", 100.).ok_or("missing curve")?;
     assert_eq!([c[0], c[8], c[12], c[16]], [1., 1., 0.5, 0.25]);
     assert!(response("w=sourceRectAtTime().width;[w,w]", 100.).is_none());
@@ -497,6 +520,43 @@ pub(super) fn resolve<'f, 'a>(
     position: bool,
 ) -> Option<formula::Motion> {
     resolve_motion(p, layer, h, s, base, position, &[])
+}
+
+// A scalar effect may read one component of an explicitly selected
+// transform. Resolve that component on the owning composition's clock,
+// before returning it to the scalar arithmetic parser. Never substitute
+// an initial sample for a time-varying scale.
+pub(super) fn scale_operand<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader, s: &str) -> Result<f64, &'static str> {
+    let (comp, pick, tail) = selector(s).ok_or("glow_scale_selector")?;
+    let suffix = tail.strip_prefix("transform.").unwrap_or(tail).strip_prefix("scale").ok_or("glow_scale_suffix")?;
+    let mut walk = MatteWalk { remaining: 32, ..Default::default() };
+    let value = matte_channel(p, layer, h, (comp, pick, suffix, true), &mut walk)?;
+    let Value::Scalar(track) = value else { return Err("glow_scale_component") };
+    let first = track.first().ok_or("glow_scale_empty")?.1;
+    if track.iter().any(|k| k.1 != first) {
+        return Err("glow_scale_animated");
+    }
+    Ok(first)
+}
+
+pub(super) fn scalar_terms(body: &str, base: Option<f64>, mut load: impl FnMut(&str) -> Option<f64>) -> Option<f64> {
+    let mut eval =
+        Eval { bindings: base.map(|v| vec![("value".into(), scalar(v))]).unwrap_or_default(), budget: 64, lookup: |s: &str| load(s).map(scalar) };
+    eval.constant(body, 0).filter(|v| v.abs() <= 100_000.)
+}
+
+#[test]
+fn glow_scale_uses_percent_and_rejects_zero_divisor() {
+    let eval = |n| {
+        scalar_terms("effect(1)(1) * 100 / transform.scale[0]", None, |s| match s {
+            "effect(1)(1)" => Some(8.),
+            "transform.scale[0]" => Some(n),
+            _ => None,
+        })
+    };
+    assert_eq!(eval(50.), Some(16.));
+    assert_eq!(eval(0.), None);
+    assert!(scalar_terms("value * transform.scale[0]", Some(3.), |_| None).is_none());
 }
 
 fn matte_track(keys: &[(i32, [f64; 2])], same_clock: bool, suffix: &str) -> Result<Value, &'static str> {
@@ -1628,6 +1688,13 @@ mod tests {
             Some(vec![(0, [51., -1.])])
         );
         assert!(e.run("Math.round(1/0)").is_none());
+    }
+    #[test]
+    fn conditional_dependencies_are_lazy() {
+        let mut e = Eval { budget: 64, bindings: vec![], lookup: |_: &str| panic!("unused dependency") };
+        assert_eq!(e.run("0>1 ? missing : [1,2]"), Some(vec![(0, [1., 2.])]));
+        assert_eq!(e.run("if(0==0){[1,2]}else{[1/0,missing]}"), Some(vec![(0, [1., 2.])]));
+        assert!(e.run("0>1 ? [1,2] : [1/0,1]").is_none());
     }
     #[test]
     fn bounded_scale_conditionals_use_both_dimensions() {

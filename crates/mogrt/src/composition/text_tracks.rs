@@ -300,7 +300,8 @@ fn recover(
             }
         }
         projected.sort_by(|a, b| a.0.cmp(&b.0));
-        let layers = projected.into_iter().map(|(_, l)| l).collect::<Vec<_>>();
+        let mut layers = projected.into_iter().map(|(_, l)| l).collect::<Vec<_>>();
+        graph::reconcile_blur(&mut layers);
         for (id, t) in bindings {
             if let Channel::FillSource { effect, parameter } = t.channel
                 && layers.iter().any(|l| {

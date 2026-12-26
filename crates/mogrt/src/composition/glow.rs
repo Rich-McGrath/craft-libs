@@ -39,17 +39,8 @@ fn measured(ctx: &Context<'_, '_, '_>, h: &super::CompHeader, x: &EffectParam<'_
     if !expression(x) {
         return number(x);
     }
-    let s = x.stored()?.expression()?;
-    if let Some(value) = super::controllers::linked_scalar(ctx.p, ctx.owner, h, &s) {
-        return Some(value);
-    }
-    let base = match x.recorded_value() {
-        Some(craft_aep::ParamValue::Number(v)) if !x.is_animated() && v.is_finite() => Some(v),
-        _ => None,
-    };
-    super::controllers::effect_scalar(ctx.p, ctx.owner, h, &s, base)
+    super::controllers::glow_scalar(ctx.p, ctx.owner, h, x).ok().map(|(v, _)| v)
 }
-
 enum Colors {
     Unspecified,
     Original,
@@ -116,13 +107,32 @@ pub(super) fn project(ctx: &Context<'_, '_, '_>, fields: &[EffectParam<'_, '_>],
     if let Some(f) = field(fields, "Glow Radius").filter(|f| expression(f))
         && let Some(s) = f.stored().and_then(|p| p.expression()).filter(|s| s.len() <= 4096)
     {
-        if measured(ctx, h, f).is_none() {
-            if settings.is_ok() {
-                tags.insert("glow_stored_radius");
+        match super::controllers::glow_scalar(ctx.p, ctx.owner, h, f) {
+            Err(tag) => {
+                if settings.is_ok() {
+                    tags.insert("glow_stored_radius");
+                }
+                tags.insert(tag);
+                if s.contains('[') {
+                    tags.insert("glow_index");
+                }
+                if s.contains('/') {
+                    tags.insert("glow_divide");
+                }
+                if s.matches("effect(").count() > 1 {
+                    tags.insert("glow_multi_effect");
+                }
+                if s.contains("transform") {
+                    tags.insert("glow_transform");
+                }
             }
-            tags.insert(super::controllers::scalar_hint(ctx.p, ctx.owner, h, &s));
-        } else if settings.is_ok() {
-            tags.insert("glow_radius_snapshot");
+            Ok((_, own)) if settings.is_ok() => {
+                tags.insert("glow_radius_snapshot");
+                if own {
+                    tags.insert("glow_self_input");
+                }
+            }
+            _ => {}
         }
         for (token, kind) in [
             ("effect(", "glow_effect"),

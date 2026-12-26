@@ -208,23 +208,68 @@ fn field<'f, 'a>(
 }
 pub(super) fn linked_scalar<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader, s: &str) -> Option<f64> {
     let body = clean_color_expression(s)?;
-    let track = scalar_expression(p, layer, h, &body, 0, &mut 16, None)?;
-    let n = track.first()?.1;
-    (n.is_finite() && track.iter().all(|(_, value)| *value == n)).then_some(n)
+    ScalarPath::default().eval(p, layer, [h.width, h.height], &body, None).ok()
 }
-
-// The effect's own stored value and canvas dimensions belong to this
-// owner only. Never reuse them while following another layer's controller.
 pub(super) fn effect_scalar<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader, s: &str, base: Option<f64>) -> Option<f64> {
     let body = clean_color_expression(s)?;
-    let mut left = 16u8;
-    effect_number(&body, base, [h.width, h.height], |r| {
-        left = left.checked_sub(1)?;
-        scalar_field(p, layer, h, r, 0, &mut left)
-    })
+    ScalarPath::default().eval(p, layer, [h.width, h.height], &body, base).ok()
 }
-
-fn effect_number<'a>(body: &'a str, base: Option<f64>, [w, h]: [u16; 2], mut load: impl FnMut(Reference<'a>) -> Option<Track>) -> Option<f64> {
+pub(super) fn glow_scalar<'f, 'a>(
+    p: &Project<'f, 'a>,
+    layer: Layer<'f, 'a>,
+    h: &CompHeader,
+    x: &craft_aep::EffectParam<'_, '_>,
+) -> Result<(f64, bool), &'static str> {
+    let prop = x.stored().ok_or("glow_property")?;
+    let body = prop.expression().and_then(|s| clean_color_expression(&s)).ok_or("glow_alias")?;
+    let mut path = ScalarPath::default();
+    if let Some(key) = property_key(prop) {
+        path.active.push(key);
+    }
+    let size = [h.width, h.height];
+    let base = scalar_base(x);
+    if body.contains("scale") {
+        let mut issue = "glow_scale_syntax";
+        let mut operands = 0;
+        let value = vector_expr::scalar_terms(&body, base, |s| {
+            operands += 1;
+            if operands > 8 {
+                return None;
+            }
+            let result = match s {
+                "thisComp.width" => Ok(f64::from(h.width)),
+                "thisComp.height" => Ok(f64::from(h.height)),
+                _ => {
+                    if let Some((r, "")) = reference(s) {
+                        path.field(p, layer, size, r)
+                    } else {
+                        vector_expr::scale_operand(p, layer, h, s)
+                    }
+                }
+            };
+            result.map_err(|tag| issue = tag).ok()
+        });
+        if let Some(v) = value {
+            return Ok((v, path.self_read));
+        }
+        if issue != "glow_scale_syntax" {
+            return Err(issue);
+        }
+    }
+    let value = path.eval(p, layer, size, &body, base)?;
+    Ok((value, path.self_read))
+}
+#[cfg(test)]
+fn effect_number<'a>(body: &'a str, base: Option<f64>, size: [u16; 2], load: impl FnMut(Reference<'a>) -> Option<Track>) -> Option<f64> {
+    evaluate_number(body, base, size, &mut None, load)
+}
+fn evaluate_number<'a>(
+    body: &'a str,
+    base: Option<f64>,
+    [w, h]: [u16; 2],
+    issue: &mut Option<&'static str>,
+    mut load: impl FnMut(Reference<'a>) -> Option<Track>,
+) -> Option<f64> {
     // The parser's numeric functions are pointwise. Two samples suffice
     // only after excluding every time source and nonconstant controller.
     if body
@@ -234,7 +279,7 @@ fn effect_number<'a>(body: &'a str, base: Option<f64>, [w, h]: [u16; 2], mut loa
         return None;
     }
     let constants = [("thisComp.width", f64::from(w)), ("thisComp.height", f64::from(h))];
-    let values = numeric::project(body, (1, 1, 1), &mut None, base.map(|x| vec![(0, x)]), &constants, |r| {
+    let values = numeric::project(body, (1, 1, 1), issue, base.map(|x| vec![(0, x)]), &constants, |r| {
         let track = load(r)?;
         let first = track.first()?.1;
         track.iter().all(|(_, v)| *v == first).then_some(track)
@@ -252,33 +297,6 @@ fn effect_geometry_uses_owner_dimensions_and_local_value_only() {
     assert_eq!(eval("time * (1-time)", None), None);
     assert_eq!(eval("framesToTime(3)", None), None);
     assert_eq!(effect_number("effect(1)(1)", None, [100, 100], |_| Some(vec![(0, 2.), (20, 6.)])), None);
-}
-
-pub(super) fn scalar_hint<'f, 'a>(p: &Project<'f, 'a>, mut layer: Layer<'f, 'a>, _h: &CompHeader, s: &str) -> &'static str {
-    let Some(mut body) = clean_color_expression(s) else { return "glow_alias" };
-    for _ in 0..8 {
-        let Some((r, _)) = reference(&body) else {
-            return if body.contains("value") {
-                "glow_chain_value"
-            } else if body.contains("time") {
-                "glow_chain_time"
-            } else {
-                "glow_numeric"
-            };
-        };
-        let (owner, v, _) = match static_field(p, layer, r) {
-            Ok(x) => x,
-            Err(tag) => return tag,
-        };
-        if v.is_animated() {
-            return "glow_controller_keys";
-        }
-        let Some(prop) = v.stored().filter(|x| x.expression_enabled() == Some(true)) else { return "glow_static_target" };
-        let Some(src) = prop.expression().and_then(|x| clean_color_expression(&x)) else { return "glow_chain_alias" };
-        layer = owner;
-        body = src;
-    }
-    "glow_chain_limit"
 }
 
 pub(super) fn clean_color_expression(mut src: &str) -> Option<String> {
@@ -329,76 +347,157 @@ pub(super) fn clean_color_expression(mut src: &str) -> Option<String> {
 }
 
 type ColorField<'f, 'a> = (Layer<'f, 'a>, craft_aep::EffectParam<'f, 'a>, usize);
-// Cross-comp references can use unrelated clocks. Only resolve constant
-// channels here. Bound the total number of links, including failed branches.
-fn scalar_expression<'f, 'a>(
-    p: &Project<'f, 'a>,
-    layer: Layer<'f, 'a>,
-    h: &CompHeader,
-    body: &str,
-    depth: u8,
-    left: &mut u8,
-    base: Option<Track>,
-) -> Option<Track> {
-    if depth > 8
-        || body
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .any(|n| matches!(n, "time" | "framesToTime" | "timeToFrames" | "frameDuration"))
-    {
-        return None;
-    }
-    let mut load = |r: Reference<'_>| {
-        *left = left.checked_sub(1)?;
-        scalar_field(p, layer, h, r, depth, left)
-    };
-    if let Some(v) = scalar(body, &mut load) {
-        return Some(v);
-    }
-    let clock = (h.time_base.timescale, h.time_base.frame_duration, i32::try_from(h.duration_units).ok()?);
-    numeric::project(body, clock, &mut None, base, &[], load)
+// Identity never outlives the current evaluation. The header bytes belong
+// to the exact property in either an indexed or an owned project.
+fn property_key(prop: craft_aep::Property<'_, '_>) -> Option<usize> {
+    let bytes = prop.header()?;
+    (!bytes.is_empty()).then_some(bytes.as_ptr() as usize)
 }
-fn scalar_field<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader, r: Reference<'_>, depth: u8, left: &mut u8) -> Option<Track> {
-    let (owner, v, _) = static_field(p, layer, r).ok()?;
-    if v.is_animated()
-        || !matches!(
+fn scalar_base(v: &craft_aep::EffectParam<'_, '_>) -> Option<f64> {
+    match v.recorded_value()? {
+        ParamValue::Number(n) if n.is_finite() => Some(n),
+        ParamValue::Bool(b) => Some(f64::from(u8::from(b))),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct ScalarPath {
+    active: Vec<usize>,
+    reads: u8,
+    formulas: u8,
+    self_read: bool,
+}
+impl ScalarPath {
+    fn follow(&mut self, key: usize, base: Option<f64>, visit: impl FnOnce(&mut Self) -> Result<f64, &'static str>) -> Result<f64, &'static str> {
+        // Direct access to the property itself reads the pre-expression input.
+        // Never substitute that value for cycles through other properties.
+        if self.active.last() == Some(&key) {
+            self.self_read = true;
+            return base.ok_or("glow_self_missing_base");
+        }
+        if self.active.contains(&key) {
+            return Err("glow_chain_cycle");
+        }
+        if self.active.len() >= 16 {
+            return Err("glow_chain_limit");
+        }
+        self.active.push(key);
+        let value = visit(self);
+        self.active.pop();
+        value
+    }
+    fn eval<'f, 'a>(
+        &mut self,
+        p: &Project<'f, 'a>,
+        layer: Layer<'f, 'a>,
+        size: [u16; 2],
+        body: &str,
+        base: Option<f64>,
+    ) -> Result<f64, &'static str> {
+        // Avoid a recursive formula parser for simple links and multipliers.
+        let simple = reference(body).is_some_and(|(_, tail)| {
+            tail.is_empty()
+                || tail.split_at_checked(1).is_some_and(|(op, n)| matches!(op, "+" | "-" | "*" | "/") && decimal(n.trim_ascii().as_bytes()).is_some())
+        });
+        if !simple && self.formulas >= 4 {
+            return Err("glow_formula_depth");
+        }
+        self.formulas += u8::from(!simple);
+        let mut issue = "glow_numeric";
+        let lookup = |r: Reference<'_>| match self.field(p, layer, size, r) {
+            Ok(n) => Some(vec![(0, n)]),
+            Err(tag) => {
+                issue = tag;
+                None
+            }
+        };
+        let mut parse = None;
+        let result =
+            if simple { scalar(body, lookup).and_then(|v| v.first().map(|k| k.1)) } else { evaluate_number(body, base, size, &mut parse, lookup) };
+        self.formulas -= u8::from(!simple);
+        if issue == "glow_numeric" {
+            issue = if body.contains("scale") {
+                "glow_scale_operand"
+            } else if body.contains("position") {
+                "glow_position_operand"
+            } else if body.contains("sourceRectAtTime") {
+                "glow_bounds_operand"
+            } else if body.contains("transform") {
+                "glow_transform_operand"
+            } else if body.contains("width") || body.contains("height") {
+                "glow_extent_operand"
+            } else if body.contains("content(") {
+                "glow_shape_operand"
+            } else if body.contains("value") && base.is_none() {
+                "glow_missing_base"
+            } else {
+                parse.unwrap_or("glow_numeric")
+            };
+        }
+        result.ok_or(issue)
+    }
+    fn field<'f, 'a>(&mut self, p: &Project<'f, 'a>, layer: Layer<'f, 'a>, size: [u16; 2], r: Reference<'_>) -> Result<f64, &'static str> {
+        if self.reads >= 32 {
+            return Err("glow_read_limit");
+        }
+        self.reads += 1;
+        let ((owner, v, _), canvas) = static_target(p, layer, r)?;
+        if v.is_animated() {
+            return Err("glow_controller_keys");
+        }
+        if !matches!(
             v.kind,
             craft_aep::ParamKind::FloatSlider
                 | craft_aep::ParamKind::FixedSlider
                 | craft_aep::ParamKind::IntSlider
                 | craft_aep::ParamKind::Checkbox
                 | craft_aep::ParamKind::Angle
-        )
-    {
-        return None;
-    }
-    if let Some(prop) = v.stored().filter(|prop| prop.expression_enabled() == Some(true)) {
-        let body = clean_color_expression(&prop.expression()?)?;
-        if let Some(n) = decimal(body.as_bytes()).filter(|v| v.abs() <= 100000.) {
-            return Some(vec![(0, n)]);
+        ) {
+            return Err("glow_controller_type");
         }
-        let base = match v.recorded_value() {
-            Some(ParamValue::Number(n)) if n.is_finite() => Some(vec![(0, n)]),
-            _ => None,
-        };
-        return scalar_expression(p, owner, h, &body, depth + 1, left, base);
-    }
-    let n = match v.value()? {
-        ParamValue::Number(n) => n,
-        ParamValue::Bool(b) => {
-            if b {
-                1.
-            } else {
-                0.
-            }
+        if let Some(prop) = v.stored().filter(|p| p.expression_enabled() == Some(true)) {
+            let key = property_key(prop).ok_or("glow_property")?;
+            let base = scalar_base(&v);
+            return self.follow(key, base, |path| {
+                let body = prop.expression().and_then(|s| clean_color_expression(&s)).ok_or("glow_chain_alias")?;
+                path.eval(p, owner, canvas.unwrap_or(size), &body, base)
+            });
         }
-        _ => return None,
-    };
-    (n.abs() <= 100_000.).then_some(vec![(0, n)])
+        match v.value() {
+            Some(ParamValue::Number(n)) if n.abs() <= 100_000. => Ok(n),
+            Some(ParamValue::Bool(b)) => Ok(f64::from(u8::from(b))),
+            _ => Err("glow_static_target"),
+        }
+    }
+}
+#[test]
+fn scalar_links_distinguish_self_cycles_siblings_and_depth() {
+    let mut path = ScalarPath::default();
+    path.active.push(10);
+    assert_eq!(path.follow(10, Some(7.), |_| Err("unexpected")), Ok(7.));
+    assert_eq!(path.follow(10, None, |_| Ok(5.)), Err("glow_self_missing_base"));
+    assert_eq!(path.follow(20, None, |p| p.follow(10, Some(7.), |_| Ok(7.))), Err("glow_chain_cycle"));
+    assert_eq!(path.follow(20, None, |_| Ok(2.)), Ok(2.));
+    assert_eq!(path.active, [10]);
+    path.active.extend(11..25);
+    assert_eq!(path.follow(25, None, |_| Ok(5.)), Ok(5.));
+    assert_eq!(path.follow(25, None, |p| p.follow(26, None, |_| Ok(5.))), Err("glow_chain_limit"));
+}
+#[test]
+fn scalar_dimensions_are_local_to_each_link() {
+    let output = effect_number("effect(1)(1) * thisComp.width", None, [800, 400], |_| {
+        let v = effect_number("value / thisComp.width", Some(20.), [1600, 900], |_| None)?;
+        Some(vec![(0, v)])
+    });
+    assert_eq!(output, Some(10.));
 }
 fn static_field<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, r: Reference<'_>) -> Result<ColorField<'f, 'a>, &'static str> {
-    // Uniform color sources have no clock. The timing of other compositions
-    // may differ, but no animated property is accepted on this path.
-    let source = if let Some(which) = r.layer {
+    static_target(p, layer, r).map(|(field, _)| field)
+}
+type StaticTarget<'f, 'a> = (ColorField<'f, 'a>, Option<[u16; 2]>);
+fn static_target<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, r: Reference<'_>) -> Result<StaticTarget<'f, 'a>, &'static str> {
+    let (source, canvas) = if let Some(which) = r.layer {
         let mut comps = p.all_items().into_iter().filter_map(|i| i.comp()).filter(|c| match r.composition {
             Some(n) => c.name().as_deref() == Some(n),
             None => c.layers().take(128).any(|l| l.chunk().as_chunk().zip(layer.chunk().as_chunk()).is_some_and(|(a, b)| std::ptr::eq(a, b))),
@@ -407,9 +506,10 @@ fn static_field<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, r: Reference<
         if comps.next().is_some() || c.layers().take(129).count() > 128 {
             return Err("color_comp_ambiguous");
         }
-        selected_layer(p, &c, which)?
+        let h = c.header().ok_or("color_comp_header")?;
+        (selected_layer(p, &c, which)?, Some([h.width, h.height]))
     } else {
-        layer
+        (layer, None)
     };
     let fx = source.effects();
     if fx.len() > 128 {
@@ -423,7 +523,7 @@ fn static_field<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, r: Reference<
         p.effect_params(e).into_iter().filter(|v| v.index != 0 && (r.param.matches(v.index, Some(&v.name)) || r.param == Pick::Name(&v.match_name))),
     )
     .ok_or("color_param_reference")?;
-    Ok((source, field, index))
+    Ok(((source, field, index), canvas))
 }
 fn color_field<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, r: Reference<'_>) -> Result<ColorField<'f, 'a>, &'static str> {
     let (source, field, index) = static_field(p, layer, r)?;
@@ -1199,7 +1299,7 @@ pub(super) fn apply<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompH
         scan.scale = track;
         scan.projected |= 16;
         if !spatial_only {
-            scan.width_response = vector_expr::width_response(layer);
+            scan.width_response = vector_expr::width_response(layer, h);
             if scan.width_response.is_some() {
                 scan.fx_channels.insert("scale_width_response");
             }

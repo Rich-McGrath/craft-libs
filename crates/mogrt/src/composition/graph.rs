@@ -224,6 +224,61 @@ pub(super) fn routes(comps: &Index<'_, '_>, root: u32, target: &super::Target) -
     Ok(paths)
 }
 
+// Each partial walk sees only its own leaves. Blur consumes the combined
+// image, so if any sibling cannot supply coverage, omit the shared blur
+// for this instance only. Never discard spatial tracks to resolve an
+// effect mismatch or propagate it to a different use of the same source.
+pub(super) fn reconcile_blur(layers: &mut [Layer]) {
+    let mut missing = HashSet::new();
+    for l in layers.iter() {
+        let mut path = vec![];
+        for (group, space) in l.nested_groups().iter().zip(l.nested_spaces()) {
+            path.push((group.0, group.1));
+            if space.blur.is_none() {
+                missing.insert(path.clone());
+            }
+        }
+    }
+    for l in layers {
+        let mut path = vec![];
+        let mut removed = false;
+        for i in 0..l.nested_groups().len().min(l.literal.spaces.len()) {
+            let group = &l.nested_groups()[i];
+            path.push((group.0, group.1));
+            if missing.contains(&path) && l.literal.spaces[i].blur.take().is_some() {
+                removed = true;
+            }
+        }
+        if removed {
+            l.literal.fx_channels.insert("av_box_blur_partial_group");
+            if l.literal.spaces.iter().all(|s| s.blur.is_none()) {
+                for tag in ["av_box_blur_projected", "av_box_blur_animated", "av_box_blur_zero"] {
+                    l.literal.fx_channels.remove(tag);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_blur_fallback_is_instance_local() {
+    let leaf = |id, enabled: bool| {
+        let mut l = tests::child();
+        l.retain_group(1, id, 100., &[]);
+        l.literal.spaces.push(spatial::NestedSpace {
+            motion: vec![(0, [1.; 7])],
+            masks: vec![],
+            projected: vec![],
+            blur: enabled.then_some(spatial::NestedBlur { radius: vec![(0, 4.)], iterations: 1, axes: 3, repeat: false, size: [400, 300] }),
+        });
+        l
+    };
+    let mut group = [leaf(8, true), leaf(8, false), leaf(9, true)];
+    reconcile_blur(&mut group);
+    assert_eq!(group.each_ref().map(|l| l.nested_spaces()[0].blur.is_some()), [false, false, true]);
+    assert!(group.iter().all(|l| l.nested_spaces()[0].motion.len() == 1));
+}
+
 pub(super) fn flatten(p: &craft_aep::Project<'_, '_>, comps: &Index<'_, '_>, root: u32, scope: Scope) -> Result<Vec<Layer>, R> {
     let mut seen = HashSet::new();
     // A dense expression can exceed a nested mask's retiming or vertex

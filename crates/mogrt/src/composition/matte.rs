@@ -72,6 +72,41 @@ fn rectangle_midpoint(layer: &mut Layer, h: &CompHeader, resolved: bool) {
     }
 }
 
+// Midpoint diagnostic only. A bounding box intersection does not establish
+// alpha coverage, particularly for paired mattes and hollow strokes.
+fn retry_bounds(receiver: &Mask, plates: &[Mask], t: i32) -> Option<&'static str> {
+    let bounds = |m: &Mask| {
+        let path = super::masks::interpolate(&m.keys, t, |a, b, u| a.iter().zip(b).map(|(a, b)| super::masks::mix(a, b, u)).collect())?;
+        let mut lo = [f64::INFINITY; 2];
+        let mut hi = [f64::NEG_INFINITY; 2];
+        for p in path {
+            for i in 0..2 {
+                for value in [p[i], p[i] + p[i + 2], p[i] + p[i + 4]] {
+                    lo[i] = lo[i].min(value);
+                    hi[i] = hi[i].max(value);
+                }
+            }
+        }
+        Some((lo, hi))
+    };
+    let (lo, hi) = bounds(receiver)?;
+    if receiver.sample_edges(t).0 <= 0. || (0..2).any(|i| lo[i] >= hi[i]) {
+        return Some("rect_retry_mid_empty");
+    }
+    let mut tag = "rect_retry_mid_hidden";
+    for m in plates {
+        if m.sample_edges(t).0 <= 0. {
+            continue;
+        }
+        let (a, b) = bounds(m)?;
+        if (0..2).all(|i| a[i].max(lo[i]) < b[i].min(hi[i])) {
+            return Some("rect_retry_mid_bounds_overlap");
+        }
+        tag = "rect_retry_mid_bounds_disjoint";
+    }
+    Some(tag)
+}
+
 pub(super) fn apply<'f, 'a>(
     p: &Project<'f, 'a>,
     comp: &Comp<'f, 'a>,
@@ -126,6 +161,13 @@ pub(super) fn apply<'f, 'a>(
         });
         let static_effect = rect.as_ref().zip(projected.as_deref()).is_some_and(|(r, masks)| r.unresolved_static_effect(masks));
         if let Some(masks) = projected.filter(|_| !static_effect) {
+            if !resolve_matte
+                && l.literal.fx_channels.contains("vector_rect_approximate")
+                && let Some(receiver) = l.masks.first()
+                && let Some(tag) = retry_bounds(receiver, &masks, (h.duration_units / 2) as i32)
+            {
+                l.literal.fx_channels.insert(tag);
+            }
             l.masks.extend(masks);
             if let Some(r) = rect.as_ref() {
                 for &reason in &r.omitted {
@@ -241,6 +283,19 @@ struct PlateTransform {
 }
 
 impl PlateMotion {
+    // The measured ink box already includes the first anchor. Subtract
+    // subsequent anchor motion in baseline pixels, before layer scaling.
+    fn ink_anchor(track: &[(i32, XY)]) -> Option<(XY, Option<Self>)> {
+        if !valid_matte_position(track) {
+            return None;
+        }
+        let first = track[0].1;
+        let motion = track
+            .iter()
+            .any(|(_, p)| *p != first)
+            .then(|| Self { offset: track.iter().map(|&(t, [x, y])| (t, [first[0] - x, first[1] - y])).collect(), ..Default::default() });
+        Some((first, motion))
+    }
     fn transform_point(&self, point: XY, center: XY, t: i32) -> XY {
         let Some(tr) = &self.transform else { return point };
         let delta = sample(&self.group, [0.; 2], t, pair);
@@ -479,9 +534,12 @@ fn plates<'f, 'a>(
             if shape.position.source == ValueSource::Keyframed && !motion.group.is_empty() {
                 shape.position.source = ValueSource::Stored;
             }
-            // Keep stored geometry as a unit when an expression can change
-            // the pivot independently of the unresolved rectangle bounds.
-            if !transform.entries().iter().any(|e| matches!(e.node,PropNode::Property(p) if p.expression_enabled()==Some(true))) {
+            // Translation and alpha are sampled separately. An expression
+            // on either must not discard a stored pivot, rotation or scale.
+            if !transform.entries().iter().any(|e| {
+                !matches!(e.match_name.as_str(), "ADBE Vector Position" | "ADBE Vector Group Opacity")
+                    && matches!(e.node,PropNode::Property(p) if p.expression_enabled()==Some(true))
+            }) {
                 match plate_transform(h, delay, transform, None) {
                     Ok(Some(tr)) => {
                         if !omitted.contains(&"matte_group_transform_projected") {
@@ -579,7 +637,9 @@ fn plates<'f, 'a>(
             vector_curve(rect.get("ADBE Vector Rect Position"), position.value, (project, l), h, delay, omitted, "rect_position_expression")?;
         if rectangle_receiver
             && let Some(PropNode::Group(group)) = v.get("ADBE Vector Transform Group")
-            && matches!(group.get("ADBE Vector Anchor"),Some(PropNode::Property(anchor)) if anchor.expression_enabled()==Some(true))
+            && ["ADBE Vector Anchor", "ADBE Vector Scale"]
+                .iter()
+                .any(|name| matches!(group.get(name),Some(PropNode::Property(p)) if p.expression_enabled()==Some(true)))
         {
             let tag = match resolve_plate((project, l, h, delay), group, rect, [shape.position.value, size.value, position.value], &motion) {
                 Ok(resolved) => {
@@ -1132,9 +1192,10 @@ impl Rectangle {
                     }
                     let expr = prop.expression()?;
                     let track = super::controllers::vector_expr::matte_position(p, l, h, &expr, [x, y], &mut trace.details)?;
-                    let (_, point) = *track.first()?;
-                    if !valid_matte_position(&track) || track.iter().any(|(_, p)| *p != point) {
-                        return None;
+                    let (point, motion) = PlateMotion::ink_anchor(&track)?;
+                    if let Some(motion) = motion {
+                        motions.push(motion);
+                        omitted.push("matte_ink_anchor_motion");
                     }
                     omitted.push("matte_ink_anchor_resolved");
                     point
@@ -1927,6 +1988,40 @@ fn synthetic_plate() -> Rectangle {
         opacities: vec![],
     }
 }
+#[test]
+fn moving_ink_anchor_uses_child_ticks_and_pre_scale_baseline_pixels() -> Result<(), &'static str> {
+    let (anchor, motion) = PlateMotion::ink_anchor(&[(0, [3., 4.]), (10, [18., -6.])]).ok_or("track")?;
+    let mut ink = synthetic_plate();
+    ink.size = [20., 10.];
+    ink.center = [13. - anchor[0], 4. - anchor[1]];
+    ink.scale = [2., 1.];
+    ink.position = [60., 30.];
+    ink.motions.push(motion.ok_or("motion")?);
+    let mut viewport = synthetic_plate();
+    viewport.size = [200., 100.];
+    viewport.center = [100., 50.];
+    viewport.inner = Some((5, Box::new(ink)));
+    let mut ticks = vec![];
+    viewport.times(0, &mut ticks).ok_or("times")?;
+    assert_eq!(ticks, [5, 15]);
+    assert_eq!(viewport.local_corners(5).ok_or("start")?[0], [60., 25.]);
+    assert_eq!(viewport.local_corners(10).ok_or("middle")?[0], [45., 30.]);
+    assert_eq!(viewport.local_corners(15).ok_or("end")?[0], [30., 35.]);
+    Ok(())
+}
+
+#[test]
+fn retry_bounds_follow_motion_and_alpha() {
+    let rect = |x: f64| vec![[x, 0., 0., 0., 0., 0.], [x + 5., 0., 0., 0., 0., 0.], [x + 5., 5., 0., 0., 0., 0.], [x, 5., 0., 0., 0., 0.]];
+    let receiver = Mask { mode: "add", inverted: false, opacity: 1., feather: 0., expansion: 0., keys: vec![(0, rect(0.))], edges: vec![] };
+    let plate =
+        Mask { mode: "subtract", keys: vec![(0, rect(-10.)), (10, rect(10.))], edges: vec![(0, [1., 0., 0.]), (10, [0.; 3])], ..receiver.clone() };
+    let tag = |t| retry_bounds(&receiver, std::slice::from_ref(&plate), t);
+    assert_eq!(tag(0), Some("rect_retry_mid_bounds_disjoint"));
+    assert_eq!(tag(5), Some("rect_retry_mid_bounds_overlap"));
+    assert_eq!(tag(10), Some("rect_retry_mid_hidden"));
+}
+
 #[test]
 fn grouped_matte_scales_around_moving_anchor_before_layer_placement() -> Result<(), &'static str> {
     let mut plate = synthetic_plate();
