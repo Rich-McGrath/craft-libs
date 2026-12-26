@@ -68,7 +68,12 @@ fn literal_color(s: &str) -> Option<Color> {
     let mut out = [1.; 4];
     for (i, component) in out.iter_mut().enumerate() {
         let Some(token) = parts.next() else { return (i == 3).then_some(out) };
-        let n = literal::decimal(token.as_bytes())?;
+        let value = token.trim_ascii();
+        let n = if value.starts_with('.') && value.len() <= 31 {
+            literal::decimal(format!("0{value}").as_bytes())?
+        } else {
+            literal::decimal(value.as_bytes())?
+        };
         if !(0.0..=1.0).contains(&n) {
             return None;
         }
@@ -119,6 +124,20 @@ fn number(x: &EffectParam<'_, '_>) -> Option<f64> {
 }
 
 impl Context<'_, '_, '_> {
+    // Color controls use different native units. Resolve only typed constant
+    // sliders and validate the range at each use site.
+    fn constant_slider(&self, x: &EffectParam<'_, '_>) -> Option<f64> {
+        if x.is_animated() || !matches!(x.kind, ParamKind::IntSlider | ParamKind::FixedSlider | ParamKind::FloatSlider) {
+            return None;
+        }
+        if !expression(x) {
+            return number(x);
+        }
+        let h = self.comps.get(&self.id)?.header()?;
+        let (v, _) = controllers::glow_scalar(self.p, self.owner, &h, x).ok()?;
+        v.is_finite().then_some(v)
+    }
+
     fn paint(&self, x: &EffectParam<'_, '_>) -> Result<Paint, &'static str> {
         if !expression(x) {
             let c = static_color(x).ok_or("color_value")?;
@@ -190,7 +209,7 @@ impl Context<'_, '_, '_> {
         }
         let mut blend = None;
         for f in fields.iter().filter(|f| matches!(f.kind, ParamKind::FloatSlider | ParamKind::IntSlider | ParamKind::FixedSlider)) {
-            let v = number(f).ok_or("solid_ramp_mix_driven")?;
+            let v = self.constant_slider(f).ok_or("solid_ramp_mix_driven")?;
             // Ramp's two controls have distinct stored units. A borrowed
             // definition may be localized, so the typed ranges disambiguate.
             if f.name.eq_ignore_ascii_case("Ramp Scatter") || f.valid_max() == Some(512.) {
@@ -228,7 +247,7 @@ impl Context<'_, '_, '_> {
         let weight = fields
             .iter()
             .find(|f| f.name == "Opacity" && f.kind == ParamKind::FixedSlider)
-            .and_then(number)
+            .and_then(|x| self.constant_slider(x))
             .filter(|v| (0.0..=1.).contains(v))
             .ok_or("fill_opacity")?;
         if fields
@@ -251,13 +270,13 @@ impl Context<'_, '_, '_> {
             }
             self.paint(field)
         };
-        let blend = number(get(4)?).filter(|n| (0.0..=100.).contains(n)).ok_or("tritone_blend")?;
+        let blend = self.constant_slider(get(4)?).filter(|n| (0.0..=100.).contains(n)).ok_or("tritone_blend")?;
         Ok(Filter::Tritone(color(3)?, color(2)?, color(1)?, 1. - (blend / 100.) as f32))
     }
 
     fn tint(&self, fields: &[EffectParam<'_, '_>]) -> Result<Filter, &'static str> {
         let get = |i| fields.iter().find(|x| x.index == i).ok_or("tint_fields");
-        let amount = number(get(3)?).filter(|n| (0.0..=100.).contains(n)).ok_or("tint_amount")?;
+        let amount = self.constant_slider(get(3)?).filter(|n| (0.0..=100.).contains(n)).ok_or("tint_amount")?;
         Ok(Filter::Tint(self.paint(get(1)?)?, self.paint(get(2)?)?, (amount / 100.) as f32))
     }
 }
@@ -803,6 +822,72 @@ fn style_tags(ctx: &Context<'_, '_, '_>, owner: craft_aep::Layer<'_, '_>, items:
     }
 }
 
+// Report only known operation classes. Never emit private names, parameter
+// labels, expression strings or externally supplied diagnostic keys.
+fn formula_stage(name: &str) -> &'static str {
+    match name {
+        "ADBE Ramp" => "formula_stage_ramp",
+        "ADBE 4ColorGradient" | "ADBE Four Color Gradient" => "formula_stage_four_color",
+        "ADBE Tritone" => "formula_stage_tritone",
+        "ADBE Solid Composite" => "formula_stage_solid",
+        "ADBE Stroke" | "ADBE Vegas" | "ADBE Write-on" => "formula_stage_stroke",
+        "ADBE Beam" | "ADBE Laser" => "formula_stage_beam",
+        "ADBE Lens Flare" | "ADBE Advanced Lightning" | "ADBE Lightning" => "formula_stage_lighting",
+        "ADBE Change To Color" | "ADBE Change Color" | "ADBE Colorama" => "formula_stage_remap",
+        "CC Light Sweep" | "CC Light Rays" | "CC Light Burst 2.5" | "CC Spotlight" => "formula_stage_cc_light",
+        "CC Toner" | "CC Color Offset" | "CC Color Neutralizer" => "formula_stage_cc_color",
+        "ADBE Easy Levels2" | "ADBE Easy Levels" | "ADBE Pro Levels2" => "formula_stage_levels",
+        "ADBE Linear Color Key" | "ADBE Color Key" => "formula_stage_key",
+        "ADBE Grid" => "formula_stage_grid",
+        "ADBE Checkerboard" => "formula_stage_checkerboard",
+        "ADBE Radio Waves" => "formula_stage_waves",
+        "ADBE Color Balance 2" | "ADBE HUE SATURATION" => "formula_stage_balance",
+        "ADBE Fractal Noise" | "ADBE Turbulent Noise" => "formula_stage_noise",
+        "ADBE Geometry2" | "ADBE Geometry" => "formula_stage_geometry",
+        "ADBE Shift Channels" | "ADBE Channel Combiner" | "ADBE Set Channels" => "formula_stage_channels",
+        _ if name.starts_with("ADBE ") => {
+            let token = name.to_ascii_lowercase();
+            for (word, category) in [
+                ("shadow", "shadow_family"),
+                ("glo", "glow_family"),
+                ("light", "light_family"),
+                ("color", "color_family"),
+                ("fill", "fill_family"),
+                ("grad", "gradient_family"),
+                ("tint", "tint_family"),
+                ("ramp", "ramp_family"),
+                ("style", "style_family"),
+                ("generat", "generator_family"),
+                ("key", "key_family"),
+                ("noise", "noise_family"),
+                ("tone", "tone_family"),
+                ("blur", "blur_family"),
+                ("stroke", "stroke_family"),
+                ("lens", "lens_family"),
+                ("flare", "flare_family"),
+                ("balance", "balance_family"),
+                ("channel", "channel_family"),
+                ("composite", "composite_family"),
+            ] {
+                if token.contains(word) {
+                    return category;
+                }
+            }
+            "formula_stage_other_builtin"
+        }
+        _ if name.starts_with("CC ") => "formula_stage_other_cc",
+        _ => "formula_stage_other_plugin",
+    }
+}
+
+#[test]
+fn diagnostic_classes_never_echo_unknown_effects() {
+    assert_eq!(formula_stage("ADBE Ramp"), "formula_stage_ramp");
+    assert_eq!(formula_stage("CC Light Sweep"), "formula_stage_cc_light");
+    assert_eq!(formula_stage("ADBE Unlisted"), "formula_stage_other_builtin");
+    assert_eq!(formula_stage("Unknown effect"), "formula_stage_other_plugin");
+}
+
 fn unresolved_color(p: &Project<'_, '_>, fx: &craft_aep::Effect<'_, '_>) -> Option<&'static str> {
     if matches!(fx.match_name(), "ADBE Fill" | "ADBE Tint" | "ADBE Color Control" | "ADBE Drop Shadow" | "ADBE Glo2" | "ADBE Glow") {
         return None;
@@ -900,10 +985,55 @@ pub(in super::super) fn project<'f, 'a>(
                 item.literal.fx_channels.insert(tag);
             }
         }
+        // Re-evaluate the generator paint after the complete composition
+        // index is available. The initial scan only knows direct links.
+        if fx.match_name() == "ADBE Grid" {
+            let ctx = Context { p, owner, comps, slot, id };
+            for item in items.iter_mut().filter(|l| l.composition == id && owner.header().is_some_and(|h| h.id == l.id)) {
+                let (Some(grid), Content::Rectangle { size, .. }) = (&mut item.literal.grid, &item.content) else { continue };
+                let mut resolved = false;
+                let paint = std::cell::Cell::new(false);
+                if let Ok(g) = craft_aep::project_grid(p, fx, *size, |f| {
+                    let color = ctx.paint(f).ok()?.0;
+                    paint.set(true);
+                    Some(color)
+                }) && paint.get()
+                {
+                    *grid = g;
+                    resolved = true;
+                }
+                if resolved {
+                    item.literal.fx_channels.insert("grid_formula_projected");
+                }
+            }
+        }
         let color_issue = unresolved_color(p, fx);
         let generic_issue = color_issue.filter(|_| fx.match_name() != "ADBE Tritone");
+        let mut stages = std::collections::BTreeSet::new();
+        if generic_issue == Some("unresolved_color_formula") && !items.is_empty() {
+            let ctx = Context { p, owner, comps, slot, id };
+            stages.insert(formula_stage(fx.match_name()));
+            let fields = p.effect_params(fx);
+            for field in fields.iter().filter(|f| f.kind == ParamKind::Color && expression(f)).take(4) {
+                stages.insert(match ctx.paint(field) {
+                    Ok((_, Some(_))) => "formula_stage_linked",
+                    Ok((_, None)) => "formula_stage_derived",
+                    Err(tag) => tag,
+                });
+            }
+            if fields.iter().any(|f| f.kind != ParamKind::Color && f.is_animated()) {
+                stages.insert("formula_stage_keys");
+            }
+            if fields.iter().any(|f| f.kind != ParamKind::Color && expression(f)) {
+                stages.insert("formula_stage_driven");
+            }
+        }
         for tag in [category(fx.match_name()), generic_issue].into_iter().flatten() {
             for item in items.iter_mut() {
+                if fx.match_name() == "ADBE Grid" && tag == "unresolved_color_formula" && item.literal.fx_channels.contains("grid_formula_projected")
+                {
+                    continue;
+                }
                 // The dedicated solid path reports its own exact outcome. Do
                 // not mark a successfully evaluated HSL ramp unresolved.
                 if fx.match_name() == "ADBE Ramp"
@@ -913,6 +1043,14 @@ pub(in super::super) fn project<'f, 'a>(
                     && owner.header().is_some_and(|h| h.id == item.id && h.layer_type == craft_aep::LayerType::Av)
                 {
                     continue;
+                }
+                if tag == "unresolved_color_formula" {
+                    item.literal.fx_channels.extend(&stages);
+                    item.literal.fx_channels.insert(match &item.content {
+                        Content::Text { .. } => "formula_stage_text",
+                        Content::Rectangle { .. } if item.literal.fx_channels.contains("vector_plate") => "formula_stage_vector",
+                        Content::Rectangle { .. } => "formula_stage_rectangle",
+                    });
                 }
                 item.literal.fx_channels.insert(tag);
             }
@@ -1108,13 +1246,18 @@ pub(in super::super) fn project<'f, 'a>(
                 Content::Rectangle { fill, stroke, .. }
                     if item.literal.fx_channels.contains("vector_plate")
                         && item.literal.vector_gradient.is_none()
-                        && item.composition == id
-                        && owner.header().is_some_and(|h| h.id == item.id) =>
+                        && ((item.composition == id && owner.header().is_some_and(|h| h.id == item.id))
+                            || (item.composition != id
+                                && item.literal.fx_channels.contains("vector_rect_preview")
+                                && matches!(filter, Ok(Filter::Fill(_, 1.))))) =>
                 {
+                    if item.composition != id {
+                        item.literal.fx_channels.insert("ancestor_fill_projected");
+                    }
                     if let Ok(f) = &filter {
                         let alpha = stroke[3];
                         if alpha > 0. {
-                            *stroke = f.apply((*stroke, None)).0;
+                            (*stroke, item.literal.stroke_source) = f.apply((*stroke, item.literal.stroke_source));
                             stroke[3] = alpha;
                         }
                     }
@@ -1207,7 +1350,8 @@ mod tests {
     #[test]
     fn literal_colors_reject_suffixes_and_preserve_transparency() {
         assert_eq!(literal_color(" [0, 1, 0.25]; "), Some([0., 1., 0.25, 1.]));
-        for bad in ["[1,0,0];x", "[1,2,0]", "[0,1]", "[1,0,0,0,0]"] {
+        assert_eq!(literal_color("[.125, 1, 0, .75]"), Some([0.125, 1., 0., 0.75]));
+        for bad in ["[.,1,0]", "[.2e1,0,0]", "[.2*value,0,0]", "[1,0,0];x", "[1,2,0]", "[0,1]", "[1,0,0,0,0]"] {
             assert!(literal_color(bad).is_none());
         }
         let src = ([0., 1., 0., 0.5], None);

@@ -1772,6 +1772,9 @@ impl Rectangle {
             }
             keys.push((t, vertices));
         }
+        if self.inner.is_some() && !self.has_path() {
+            normalize_clipped(&mut keys)?;
+        }
         Some(Mask {
             edges,
             keys,
@@ -1783,6 +1786,9 @@ impl Rectangle {
         })
     }
     fn local_corners(&self, t: i32) -> Option<[XY; 4]> {
+        self.local_polygon(t)?.try_into().ok()
+    }
+    fn local_polygon(&self, t: i32) -> Option<Vec<XY>> {
         let (mut size, mut center) = (self.size, self.center);
         if let Some(m) = self.motions.get(self.part) {
             size = sample(&m.sizes, size, t, pair);
@@ -1792,22 +1798,14 @@ impl Rectangle {
                 center[1] += delta[1];
             }
         }
-        let mut corners = [[0., 0.], [size[0], 0.], size, [0., size[1]]];
-        if let Some((delay, child)) = self.active_child() {
+        let mut corners = if let Some((delay, child)) = self.active_child() {
             let at = t.checked_sub(*delay)?;
             let position = sample(&child.positions, child.position, at, pair);
             let points = child.vertices([0.; 2], position, [1.; 2], 0., at)?;
-            let aligned = points[0][1] == points[1][1] && points[1][0] == points[2][0];
-            for (p, v) in corners.iter_mut().zip(points) {
-                for i in 0..2 {
-                    p[i] = v[i].clamp(0., self.size[i]);
-                    // Clipping a rotated rectangle may require more vertices.
-                    if !aligned && p[i] != v[i] {
-                        return None;
-                    }
-                }
-            }
-        }
+            clip_plate(points.into_iter().map(|v| [v[0], v[1]]).collect(), self.size)?
+        } else {
+            vec![[0., 0.], [size[0], 0.], size, [0., size[1]]]
+        };
         for p in &mut corners {
             for (i, v) in p.iter_mut().enumerate() {
                 *v += center[i] - size[i] * 0.5;
@@ -1876,7 +1874,7 @@ impl Rectangle {
                 points.push(point);
             }
         } else {
-            for p in self.local_corners(t)? {
+            for p in self.local_polygon(t)? {
                 let [x, y] = project(p)?;
                 points.push([x, y, 0., 0., 0., 0.]);
             }
@@ -1884,6 +1882,95 @@ impl Rectangle {
         Some(points)
     }
 }
+// A rectangle gains at most four vertices per nested raster viewport.
+// Intersect each half plane in child pixels, before the outer transform.
+// Only straight, convex plates take this route, never paths or stroke rings.
+fn clip_plate(mut polygon: Vec<XY>, size: XY) -> Option<Vec<XY>> {
+    if !(3..=12).contains(&polygon.len()) || !size.iter().all(|v| v.is_finite() && *v > 0.) {
+        return None;
+    }
+    let clamp = |p: XY| [p[0].clamp(0., size[0]), p[1].clamp(0., size[1])];
+    if polygon.len() == 4
+        && polygon[0][1] == polygon[1][1]
+        && polygon[1][0] == polygon[2][0]
+        && polygon[2][1] == polygon[3][1]
+        && polygon[3][0] == polygon[0][0]
+    {
+        polygon.iter_mut().for_each(|p| *p = clamp(*p));
+        return Some(polygon);
+    }
+    for (axis, bound, lower) in [(0, 0., true), (0, size[0], false), (1, 0., true), (1, size[1], false)] {
+        let inside = |p: XY| if lower { p[axis] >= bound } else { p[axis] <= bound };
+        if polygon.iter().all(|&p| inside(p)) {
+            continue;
+        }
+        let mut out = Vec::with_capacity(polygon.len() + 1);
+        let mut prev = *polygon.last()?;
+        for &p in &polygon {
+            if inside(prev) != inside(p) {
+                let mut crossing = pair(prev, p, (bound - prev[axis]) / (p[axis] - prev[axis]));
+                crossing[axis] = bound;
+                out.push(crossing);
+            }
+            if inside(p) {
+                out.push(p);
+            }
+            prev = p;
+        }
+        out.dedup();
+        if out.len() > 1 && out.first() == out.last() {
+            out.pop();
+        }
+        if out.len() < 3 {
+            // Keep the clock and zero area at the viewport boundary.
+            let p = clamp(out.first().copied().unwrap_or(polygon[0]));
+            return Some(vec![p; 4]);
+        }
+        if out.len() > 12 {
+            return None;
+        }
+        polygon = out;
+    }
+    Some(polygon)
+}
+
+// Clipping can change the number and first index of corners across a
+// reveal. Zero-length edges preserve the exact polygon at authored samples.
+fn normalize_clipped(keys: &mut [(i32, Vec<[f64; 6]>)]) -> Option<()> {
+    let count = keys.iter().map(|k| k.1.len()).max()?;
+    if count > 12 || count * keys.len() > 8192 {
+        return None;
+    }
+    if count == 4 && keys.iter().all(|k| k.1.len() == count) {
+        return Some(());
+    }
+    for (_, v) in keys.iter_mut() {
+        if v.len() < 3 {
+            return None;
+        }
+        if v.len() < count {
+            *v = (0..count).map(|i| v[i * v.len() / count]).collect();
+        }
+    }
+    for i in 1..keys.len() {
+        let (past, current) = keys.split_at_mut(i);
+        let a = &past[i - 1].1;
+        let b = &mut current[0].1;
+        let distance = |offset: usize| {
+            a.iter()
+                .enumerate()
+                .map(|(j, p)| {
+                    let q = b[(j + offset) % count];
+                    (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)
+                })
+                .sum::<f64>()
+        };
+        let shift = (0..count).min_by(|&x, &y| distance(x).total_cmp(&distance(y)))?;
+        b.rotate_left(shift);
+    }
+    Some(())
+}
+
 // Clipping both axis-aligned loops retains the retraced bridge, including
 // when one or both loops collapse at a viewport edge.
 fn clip_ring(points: &mut [[f64; 6]], size: XY) {
@@ -1988,6 +2075,33 @@ fn synthetic_plate() -> Rectangle {
         opacities: vec![],
     }
 }
+#[test]
+fn rotated_plate_clips_at_child_edges_before_outer_transform() -> Result<(), &'static str> {
+    let mut child = synthetic_plate();
+    child.size = [70. * 2_f64.sqrt(); 2];
+    child.rotation = 45.;
+    child.positions = vec![(0, [50., 50.]), (10, [-100., 50.])];
+    let mut viewport = synthetic_plate();
+    viewport.size = [100.; 2];
+    viewport.scale = [2., 3.];
+    viewport.inner = Some((5, Box::new(child)));
+    let at = |t| viewport.vertices([0.; 2], [100., 150.], [1.; 2], 0., t).ok_or("vertices");
+    let mut keys = vec![(5, at(5)?), (10, at(10)?), (15, at(15)?)];
+    assert_eq!(keys[0].1.len(), 8);
+    assert!(keys[0].1.iter().all(|p| (0.0..=200.).contains(&p[0]) && (0.0..=300.).contains(&p[1])));
+    let area = |v: &[[f64; 6]]| v.iter().zip(v.iter().cycle().skip(1)).map(|(a, b)| a[0] * b[1] - a[1] * b[0]).sum::<f64>().abs() / 2.;
+    let areas = keys.iter().map(|(_, v)| area(v)).collect::<Vec<_>>();
+    assert!((areas[0] - 8200. * 6.).abs() < 1e-6);
+    assert!(areas[1] > 0. && areas[1] < areas[0]);
+    assert_eq!(areas[2], 0.);
+    normalize_clipped(&mut keys).ok_or("normalize")?;
+    for ((_, v), expected) in keys.iter().zip(areas) {
+        assert_eq!(v.len(), 8);
+        assert!((area(v) - expected).abs() < 1e-6);
+    }
+    Ok(())
+}
+
 #[test]
 fn moving_ink_anchor_uses_child_ticks_and_pre_scale_baseline_pixels() -> Result<(), &'static str> {
     let (anchor, motion) = PlateMotion::ink_anchor(&[(0, [3., 4.]), (10, [18., -6.])]).ok_or("track")?;
@@ -2367,7 +2481,10 @@ fn single_plate_precomp_uses_child_bounds_and_outer_scale() -> Result<(), Reason
     assert_eq!(points[1][0] - points[0][0], 340.);
     let (_, child) = plate.inner.as_mut().ok_or(Reason::Matte)?;
     child.rotation = 45.;
-    assert!(plate.local_corners(60).is_none());
+    let polygon = plate.local_polygon(60).ok_or(Reason::Matte)?;
+    let left = plate.center[0] - plate.size[0] * 0.5;
+    assert!(polygon.iter().all(|p| p[0] >= left));
+    assert_eq!(polygon.iter().filter(|p| p[0] == left).count(), 2);
     Ok(())
 }
 #[test]
