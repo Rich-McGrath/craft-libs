@@ -64,8 +64,14 @@ fn pair(x: [f64; 2], y: [f64; 2], u: f64) -> [f64; 2] {
     [scalar(x[0], y[0], u), scalar(x[1], y[1], u)]
 }
 
-// Partial grids only. FilmCraft exports rotation and two scales, with no
-// shear channel. Orthogonalize the transformed axes while preserving the
+impl Layer {
+    /// Horizontal shear in grid-local coordinates before scale and rotation.
+    pub fn grid_shear_keys(&self) -> &[(i32, f64)] {
+        &self.literal.grid_shear
+    }
+}
+
+// Carry residual shear separately. Orthogonalize the transformed axes while preserving the
 // horizontal basis and signed area. Apply the angular correction to the
 // authored turn so a crossing of +/-180 degrees cannot add a full spin.
 fn grid_axes(turn: f64, x: f64, y: f64) -> Result<(f64, f64, f64), R> {
@@ -117,7 +123,9 @@ impl Motion<'_> {
         for curve in [self.anchors, self.positions, &l.positions] {
             times.extend(curve.iter().map(|k| k.0));
         }
-        for curve in [self.widths, &l.literal.width_keys, self.rotations, self.scales, self.fades, &l.rotations, &l.keys, &l.opacities] {
+        for curve in
+            [self.widths, &l.literal.width_keys, &l.literal.grid_shear, self.rotations, self.scales, self.fades, &l.rotations, &l.keys, &l.opacities]
+        {
             times.extend(curve.iter().map(|k| k.0));
         }
         times.retain(|t| (0..=end).contains(t));
@@ -131,6 +139,7 @@ impl Motion<'_> {
         let mut scales = Vec::new();
         let mut fades = Vec::new();
         let mut widths = Vec::new();
+        let mut skews = Vec::new();
         // A reflected uniform parent reverses the local rotation. For
         // unequal magnitudes only axis-aligned child rotations commute
         // (an odd quarter-turn also exchanges the two scale factors).
@@ -146,6 +155,7 @@ impl Motion<'_> {
             let (x, y) = ((pos[0] - anchor[0]) * kx, (pos[1] - anchor[1]) * k);
             let pt = [origin[0] + cos * x - sin * y, origin[1] + sin * x + cos * y];
             let turn = sample(&l.rotations, l.rotation, t, scalar);
+            let local_turn = turn;
             let (turn, horizontal, vertical) = if shear {
                 grid_axes(turn, kx, k)?
             } else {
@@ -156,6 +166,19 @@ impl Motion<'_> {
             let sx = l.literal.width.map_or(sy, |v| sample(&l.literal.width_keys, v, t, scalar));
             let scale = sy * vertical;
             let width = sx * horizontal;
+            if shear {
+                // Project the transformed second basis onto the first. A
+                // pre-existing local shear adds directly to this coefficient.
+                let (s, c) = local_turn.to_radians().sin_cos();
+                let skew = sample(&l.literal.grid_shear, 0., t, scalar) + (k * k - kx * kx) * s * c * sy / (horizontal * width);
+                if skew.is_finite() && skew.abs() <= 1000. {
+                    skews.push((t, skew));
+                } else {
+                    l.literal.fx_channels.insert("grid_shear_approximate");
+                    l.literal.skipped_animation = true;
+                    skews.push((t, 0.));
+                }
+            }
             let alpha = sample(self.fades, self.opacity, t, scalar) / 100. * sample(&l.opacities, l.opacity, t, scalar);
             if !pt.iter().all(|v| v.abs() <= 100_000.) {
                 return Err(R::TransformPosition);
@@ -182,13 +205,13 @@ impl Motion<'_> {
         l.scale = scales[0].1;
         l.literal.width = (scales != widths).then_some(widths[0].1);
         if shear {
-            l.literal.fx_channels.insert("grid_shear_approximate");
-            l.literal.skipped_animation = true;
+            l.literal.grid_shear = skews;
+            l.literal.fx_channels.insert("grid_shear_projected");
         }
         if !changing_axes && l.rotations.is_empty() && self.rotations.is_empty() {
             rotations.clear()
         }
-        if !changing_axes && l.keys.is_empty() && self.scales.is_empty() {
+        if !changing_axes && l.keys.is_empty() && self.scales.is_empty() && l.literal.width_keys.is_empty() && self.widths.is_empty() {
             scales.clear();
             widths.clear()
         }

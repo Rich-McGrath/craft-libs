@@ -165,6 +165,7 @@ impl Window {
                 .keys
                 .iter_mut()
                 .chain(&mut l.literal.width_keys)
+                .chain(&mut l.literal.grid_shear)
                 .chain(&mut l.opacities)
                 .chain(&mut l.rotations)
                 .chain(l.literal.characters.iter_mut().flatten().flatten())
@@ -180,6 +181,7 @@ impl Window {
         }
         clip(&mut l.keys, blend)?;
         clip(&mut l.literal.width_keys, blend)?;
+        clip(&mut l.literal.grid_shear, blend)?;
         if let Some(k) = l.literal.width_keys.first() {
             l.literal.width = Some(k.1);
         }
@@ -438,7 +440,7 @@ impl Warp {
         range.ok_or(R::TimingWindow)
     }
     fn apply(&self, l: &mut Layer, frame: u32) -> Result<(), R> {
-        for curve in [&mut l.keys, &mut l.literal.width_keys, &mut l.rotations, &mut l.opacities] {
+        for curve in [&mut l.keys, &mut l.literal.width_keys, &mut l.literal.grid_shear, &mut l.rotations, &mut l.opacities] {
             self.retime(curve, |a, b, f| blend(*a, *b, f), 512)?;
         }
         for track in l.literal.characters.iter_mut().flatten() {

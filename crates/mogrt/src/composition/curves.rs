@@ -23,10 +23,10 @@ impl Ease {
         Some(Self { time: [0., x, 1. - y, 1.], value: [a, a + seconds * m * x, b - seconds * n * y, b] })
     }
     // The typed mask-path key exposes one pair of influence handles.
-    // At zero endpoint speeds they describe normalized progress regardless
+    // At zero endpoint speeds or zero handle widths they describe normalized progress regardless
     // of the path's spatial units. Do not guess the units of nonzero speeds.
     pub(super) fn contour(out: Option<(f64, f64)>, incoming: Option<(f64, f64)>) -> Option<Self> {
-        if out.into_iter().chain(incoming).any(|(v, _)| v != 0.) {
+        if out.into_iter().chain(incoming).any(|(v, width)| v != 0. && width != 0.) {
             return None;
         }
         Self::new(0., 1., 1., out, incoming)
@@ -172,6 +172,14 @@ pub(super) fn keys<T>(p: Property<'_, '_>, convert: impl Fn(&[f64]) -> Option<T>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn zero_influence_has_no_velocity_contribution() {
+        let a = Ease::contour(Some((23., 0.)), Some((0., 0.4)));
+        let b = Ease::contour(Some((0., 0.)), Some((0., 0.4)));
+        assert!(a.zip(b).is_some_and(|(a, b)| a.at(0.25) == b.at(0.25)));
+        assert!(Ease::contour(Some((23., 0.2)), None).is_none());
+        assert!(Ease::contour(Some((f64::NAN, 0.)), None).is_none());
+    }
     #[test]
     fn spatial_tangents_follow_arc_length() {
         let point = |x| SpatialKey {

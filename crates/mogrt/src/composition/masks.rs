@@ -101,7 +101,32 @@ fn edge(
     super::curves::keys(p, convert).ok_or(Reason::Mask)
 }
 
-fn path_times(path: craft_aep::Property<'_, '_>, clock: u32, count: usize) -> Result<Vec<(i32, bool)>, Reason> {
+enum Segment {
+    Linear,
+    Hold,
+    Eased(super::curves::Ease),
+}
+
+fn segment(a: craft_aep::Keyframe<'_>, b: craft_aep::Keyframe<'_>) -> Option<Segment> {
+    if a.interpolation_out()? == Interpolation::Hold {
+        return Some(Segment::Hold);
+    }
+    let out = if a.interpolation_out()? == Interpolation::Bezier {
+        let k = a.ease()?;
+        Some((k.out_speed, k.out_influence))
+    } else {
+        None
+    };
+    let incoming = if b.interpolation_in()? == Interpolation::Bezier {
+        let k = b.ease()?;
+        Some((k.in_speed, k.in_influence))
+    } else {
+        None
+    };
+    if out.is_none() && incoming.is_none() { Some(Segment::Linear) } else { super::curves::Ease::contour(out, incoming).map(Segment::Eased) }
+}
+
+fn path_times(path: craft_aep::Property<'_, '_>, clock: u32, count: usize) -> Result<Vec<(i32, Segment)>, Reason> {
     if path.time_scale() != Some(clock) || clock == 0 {
         return Err(Reason::TimingClock);
     }
@@ -110,18 +135,54 @@ fn path_times(path: craft_aep::Property<'_, '_>, clock: u32, count: usize) -> Re
         return Err(Reason::Mask);
     }
     let mut times = Vec::new();
+    let mut previous = None;
     for k in list.keyframes() {
         let t = k.time_units().ok_or(Reason::Mask)?;
         if t < 0
             || times.last().is_some_and(|(last, _)| *last >= t)
-            || !matches!(k.interpolation_in(), Some(Interpolation::Linear | Interpolation::Hold))
-            || !matches!(k.interpolation_out(), Some(Interpolation::Linear | Interpolation::Hold))
+            || !matches!(k.interpolation_in(), Some(Interpolation::Linear | Interpolation::Hold | Interpolation::Bezier))
+            || !matches!(k.interpolation_out(), Some(Interpolation::Linear | Interpolation::Hold | Interpolation::Bezier))
         {
             return Err(Reason::Mask);
         }
-        times.push((t, k.interpolation_out() == Some(Interpolation::Hold)));
+        let incoming = match previous {
+            Some(a) => segment(a, k).ok_or(Reason::Mask)?,
+            None => Segment::Linear,
+        };
+        times.push((t, incoming));
+        previous = Some(k);
     }
     Ok(times)
+}
+
+fn append_path(keys: &mut Vec<(i32, Path)>, next: (i32, Path), incoming: Segment, delay: i32, frame: u32, budget: usize) -> Result<(), Reason> {
+    let cap = 512.min(budget.checked_div(next.1.len()).ok_or(Reason::Mask)?);
+    let remaining = cap.checked_sub(keys.len() + 1).ok_or(Reason::Mask)?;
+    if let Some((last, prev)) = keys.last() {
+        if prev.len() != next.1.len() || next.0 <= *last {
+            return Err(Reason::Mask);
+        }
+        match incoming {
+            Segment::Hold if next.0 - last > 1 => {
+                if remaining == 0 {
+                    return Err(Reason::Mask);
+                }
+                keys.push((next.0 - 1, prev.clone()));
+            }
+            Segment::Eased(curve) => {
+                // Sample on composition frame boundaries. Return to layer time
+                // before merging edge tracks, including the trim at time zero.
+                let a = (last.checked_add(delay).ok_or(Reason::TimingClock)?, prev.clone());
+                let b = (next.0.checked_add(delay).ok_or(Reason::TimingClock)?, next.1.clone());
+                let mut extra = Vec::new();
+                super::layers::sample_contour(&a, &b, frame, curve, remaining, &mut extra).ok_or(Reason::Mask)?;
+                keys.extend(extra.into_iter().map(|(t, p)| (t - delay, p)));
+            }
+            _ => {}
+        }
+    }
+    keys.push(next);
+    Ok(())
 }
 
 pub(super) fn vertices(shape: &ShapePath, canvas: (f64, f64)) -> Option<Vec<[f64; 6]>> {
@@ -184,28 +245,16 @@ pub(super) fn read(layer: Layer<'_, '_>, comp: &CompHeader, delay: i32) -> Resul
             curves += 1;
             path_times(path, clock, atom.path_shapes.len())?
         } else {
-            vec![(0, false)]
+            vec![(0, Segment::Linear)]
         };
         if times.len() != atom.path_shapes.len() {
             return Err(Reason::Mask);
         }
         let mut keys: Vec<(i32, Path)> = vec![];
-        let mut held = false;
-        for ((t, hold), s) in times.into_iter().zip(atom.path_shapes) {
+        for ((t, incoming), s) in times.into_iter().zip(atom.path_shapes) {
             let s = s.ok_or(Reason::Mask)?;
-            if let Some((last, prev)) = keys.last() {
-                if prev.len() != s.vertex_count() {
-                    return Err(Reason::Mask);
-                }
-                if held && t - last > 1 {
-                    keys.push((t - 1, prev.clone()));
-                }
-            }
-            if (keys.len() + 1) * s.vertex_count() > budget {
-                return Err(Reason::Mask);
-            }
-            keys.push((t, vertices(&s, (comp.width.into(), comp.height.into())).ok_or(Reason::Mask)?));
-            held = hold;
+            let points = vertices(&s, (comp.width.into(), comp.height.into())).ok_or(Reason::Mask)?;
+            append_path(&mut keys, (t, points), incoming, delay, comp.time_base.frame_duration, budget)?;
         }
         let mut mask = Mask {
             edges: vec![],
@@ -231,6 +280,20 @@ pub(super) fn read(layer: Layer<'_, '_>, comp: &CompHeader, delay: i32) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mask_ease_samples_trim_and_preserves_hold_boundary() -> Result<(), Reason> {
+        let mut keys = vec![(0, vec![[0.; 6]; 2])];
+        let curve = || super::super::curves::Ease::contour(Some((0., 1. / 3.)), Some((0., 1. / 3.))).ok_or(Reason::Mask);
+        let end = (16, vec![[100.; 6]; 2]);
+        assert!(append_path(&mut keys, end.clone(), Segment::Eased(curve()?), -4, 8, 6).is_err());
+        assert_eq!(keys.len(), 1);
+        append_path(&mut keys, end, Segment::Eased(curve()?), -4, 8, 12)?;
+        append_path(&mut keys, (20, vec![[0.; 6]; 2]), Segment::Hold, -4, 8, 12)?;
+        assert_eq!(keys.iter().map(|k| k.0).collect::<Vec<_>>(), [0, 4, 12, 16, 19, 20]);
+        assert!((keys[1].1[0][0] - 15.625).abs() < 1e-6);
+        assert_eq!(keys[4].1, keys[3].1);
+        Ok(())
+    }
     #[test]
     fn edges_and_vertices_share_clock_after_trim() -> Result<(), Reason> {
         let mut m = Mask {

@@ -582,9 +582,59 @@ fn point_text_matte_uses_one_box_for_layer_time() {
     assert!(static_ink_component("sourceRectAtTime(0, false).foo", measure).is_none());
 }
 
+// Resolve the parent by its stored layer ID, never by a display name or by
+// proximity in the stack. Only direct, local transform reads are supported.
+fn parent_index(ids: impl Iterator<Item = Option<u32>>, parent: u32) -> Option<usize> {
+    let mut matched = None;
+    for (index, id) in ids.take(129).enumerate() {
+        if index == 128 || (id? == parent && matched.replace(index + 1).is_some()) {
+            return None;
+        }
+    }
+    matched
+}
+
+fn parent_pick<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>) -> Option<Pick<'static>> {
+    let info = layer.header()?;
+    let parent = info.parent_id?;
+    if parent == info.id {
+        return None;
+    }
+    let caller = layer.chunk().as_chunk()?;
+    let comp = super::exactly(
+        p.all_items()
+            .into_iter()
+            .filter_map(|item| item.comp())
+            .filter(|c| c.layers().take(128).any(|l| l.chunk().as_chunk().is_some_and(|x| std::ptr::eq(x, caller)))),
+    )?;
+    parent_index(comp.layers().map(|l| l.header().map(|x| x.id)), parent).map(Pick::Index)
+}
+
+#[test]
+fn transform_parent_requires_one_unambiguous_local_id() {
+    assert_eq!(parent_index([Some(39), Some(10), Some(11)].into_iter(), 10), Some(2));
+    assert_eq!(parent_index([Some(39), Some(10), Some(10)].into_iter(), 10), None);
+    assert_eq!(parent_index([Some(39), None, Some(10)].into_iter(), 10), None);
+    assert_eq!(parent_index([Some(39)].into_iter(), 10), None);
+    assert_eq!(parent_index((0..129).map(Some), 10), None);
+}
+
 fn matte_source<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader, s: &str, walk: &mut MatteWalk) -> Result<Value, &'static str> {
     walk.read()?;
     if let Some((name, pick, tail)) = selector(s) {
+        if name.is_none()
+            && pick.is_none()
+            && let Some(member) = tail.strip_prefix("parent.")
+        {
+            let member = member.strip_prefix("transform.").unwrap_or(member);
+            for (prefix, scale) in [("position", false), ("scale", true)] {
+                if let Some(suffix) = member.strip_prefix(prefix) {
+                    let parent = parent_pick(p, layer).ok_or("matte_parent_missing")?;
+                    return matte_channel(p, layer, h, (None, Some(parent), suffix, scale), walk);
+                }
+            }
+            return Err("matte_parent_member");
+        }
         if name.is_none() && pick.is_none() && tail.starts_with("sourceRectAtTime") && layer.header().is_some_and(|i| i.layer_type == LayerType::Text)
         {
             // A single stored point-text document has one measured box.
@@ -926,6 +976,51 @@ fn matte_channel<'f, 'a>(
         value
     };
     component(value, suffix.strip_prefix(".value").unwrap_or(suffix)).ok_or(if scale { "matte_scale_component" } else { "matte_pos_component" })
+}
+
+// Reuse the same channel clocks, key shifting and dependency budget as
+// mattes. Seed the root before the first lookup to reject indirect cycles.
+pub(super) fn transform_chain<'f, 'a>(
+    p: &Project<'f, 'a>,
+    layer: Layer<'f, 'a>,
+    h: &CompHeader,
+    scale: bool,
+) -> Result<formula::Motion, &'static str> {
+    let info = layer.header().ok_or("transform_chain_layer")?;
+    if info.is_three_d() || !matches!(info.layer_type, LayerType::Av | LayerType::Shape | LayerType::Text) {
+        return Err("transform_chain_dimension");
+    }
+    let mut walk = MatteWalk { remaining: 64, ..Default::default() };
+    let result = walk.enter(info.id, scale, |walk| matte_target(p, layer, h, (true, "", scale), walk));
+    chain_motion(result)
+}
+
+fn chain_motion(result: Result<Value, &'static str>) -> Result<formula::Motion, &'static str> {
+    let Value::Pair([x, y]) = result.map_err(|reason| match reason {
+        "matte_ref_cycle" | "matte_pos_self" => "transform_chain_cycle",
+        "matte_ref_budget" | "matte_ref_depth" | "matte_channel_budget" => "transform_chain_limit",
+        "matte_pos_leader_bounds" | "matte_scale_bounds" => "transform_chain_bounds",
+        "matte_pos_leader_control" | "matte_scale_control" => "transform_chain_control",
+        "matte_pos_key_clock" | "matte_pos_clock" | "matte_pos_sibling_clock" | "matte_pos_split_clock" => "transform_chain_clock",
+        "matte_pos_leader_syntax" | "matte_scale_syntax" => "transform_chain_syntax",
+        "matte_pos_missing" | "matte_pos_ambiguous" | "matte_parent_missing" => "transform_chain_target",
+        _ => "transform_chain_unsupported",
+    })?
+    else {
+        return Err("transform_chain_dimension");
+    };
+    crate::composition::layers::join_positions(&x, &y).ok_or("transform_chain_keys")
+}
+
+#[test]
+fn transform_chain_preserves_key_clock_and_rejects_recursion() {
+    let keys = [(-12, [35., 90.]), (21, [25., 12.])];
+    assert_eq!(chain_motion(matte_track(&keys, true, "")), Ok(keys.to_vec()));
+    assert_eq!(chain_motion(matte_track(&[(8, [10., 2.])], true, "")), Ok(vec![(0, [10., 2.])]));
+    assert_eq!(chain_motion(Ok(scalar(1.))), Err("transform_chain_dimension"));
+    let mut walk = MatteWalk { remaining: 64, ..Default::default() };
+    let result = walk.enter(8, true, |w| w.enter(4, false, |w| w.enter(8, true, |_| Ok(pair([1., 2.])))));
+    assert_eq!(chain_motion(result), Err("transform_chain_cycle"));
 }
 
 fn matte_target<'f, 'a>(

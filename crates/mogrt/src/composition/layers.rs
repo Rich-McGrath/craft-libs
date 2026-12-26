@@ -356,7 +356,14 @@ fn ease_contours(keys: &mut ContourKeys, prop: craft_aep::Property<'_, '_>, dela
 }
 
 type ContourKey = (i32, Vec<[f64; 6]>);
-fn sample_contour(a: &ContourKey, b: &ContourKey, frame: u32, curve: super::curves::Ease, budget: usize, extra: &mut ContourKeys) -> Option<()> {
+pub(super) fn sample_contour(
+    a: &ContourKey,
+    b: &ContourKey,
+    frame: u32,
+    curve: super::curves::Ease,
+    budget: usize,
+    extra: &mut ContourKeys,
+) -> Option<()> {
     let (start, end, step) = (i64::from(a.0), i64::from(b.0), i64::from(frame));
     if step == 0 || end <= start || a.1.len() != b.1.len() {
         return None;
@@ -1361,7 +1368,7 @@ pub(super) fn convert(
         R::Expression
     })?;
     if partial {
-        super::controllers::apply(project, layer, comp, &mut literal, false);
+        super::controllers::apply(project, layer, comp, &mut literal, super::controllers::Scope::Layer);
         if h.layer_type == LayerType::Shape && shape_group.is_some() && layer.track_matte().is_some() {
             receiver_transform(project, layer, comp, &tr, &mut literal);
         }

@@ -522,6 +522,7 @@ pub(super) struct Inspection {
     pub switches: Vec<(String, bool)>,
     pub width: Option<f64>,
     pub width_keys: Vec<(i32, f64)>,
+    pub grid_shear: Vec<(i32, f64)>,
     pub grid: Option<craft_aep::Grid>,
     pub vector_gradient: Option<VectorGradient>,
     pub characters: Vec<[Vec<(i32, f64)>; 9]>,

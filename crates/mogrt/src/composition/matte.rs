@@ -1103,7 +1103,7 @@ impl Rectangle {
             shape_features(l, &mut tags);
             omitted.extend(tags.into_iter().filter(|s| matches!(*s, "other_vector_expression" | "fill_expression")));
         }
-        super::controllers::apply(p, l, h, &mut scan, false);
+        super::controllers::apply(p, l, h, &mut scan, super::controllers::Scope::Matte);
         *stage = "matte_channels";
         if scan.animated != [positions.len(), scales.len(), rotations.len(), opacities.len()].iter().filter(|n| **n > 0).count() {
             return None;

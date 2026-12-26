@@ -266,7 +266,7 @@ fn visit(
                 super::literal::scan(layer, false, false, false, &h).ok_or(R::Expression)?
             };
             if partial {
-                super::controllers::apply(p, layer, &h, &mut scan, false);
+                super::controllers::apply(p, layer, &h, &mut scan, super::controllers::Scope::Layer);
             }
             if let Some(expr) = scan.remap.take()
                 && window
@@ -453,6 +453,7 @@ fn attach_nested(l: &mut Layer, masks: &[super::masks::Mask], canvas: [u16; 2], 
         || !l.keys.is_empty()
         || !l.rotations.is_empty()
         || !l.horizontal_keys().is_empty()
+        || !l.grid_shear_keys().is_empty()
         || l.horizontal_scale().is_some_and(|v| v != l.scale);
     if (moving && l.grid().is_none()) || (!moving && l.scale.abs() < 0.01) || masks.len() + l.masks.len() > 16 || canvas.contains(&0) {
         return Err(R::Mask);
@@ -504,7 +505,7 @@ fn project_grid_mask(l: &Layer, mask: &mut super::masks::Mask, ratio: [f64; 2], 
         .map(|k| k.0)
         .chain(mask.edges.iter().map(|k| k.0))
         .chain(l.positions.iter().map(|k| k.0))
-        .chain(l.keys.iter().chain(&l.rotations).chain(l.horizontal_keys()).map(|k| k.0))
+        .chain(l.keys.iter().chain(&l.rotations).chain(l.horizontal_keys()).chain(l.grid_shear_keys()).map(|k| k.0))
         .collect();
     let first = i64::from(*times.iter().min().ok_or(R::Mask)?);
     let end = i64::from(*times.iter().max().ok_or(R::Mask)?);
@@ -526,6 +527,7 @@ fn project_grid_mask(l: &Layer, mask: &mut super::masks::Mask, ratio: [f64; 2], 
         let pos = interpolate(&l.positions, t, mix).unwrap_or(l.position);
         let angle = scalar(&l.rotations, l.rotation);
         let sy = scalar(&l.keys, l.scale);
+        let skew = scalar(l.grid_shear_keys(), 0.);
         let sx = scalar(l.horizontal_keys(), l.horizontal_scale().unwrap_or(sy));
         if ![sx, sy].iter().all(|v| (0.01..=100000.).contains(&v.abs())) {
             return Err(R::Mask);
@@ -534,7 +536,7 @@ fn project_grid_mask(l: &Layer, mask: &mut super::masks::Mask, ratio: [f64; 2], 
         for v in &mut vertices {
             inverse_vertex(v, ratio, pos, angle, sy)?;
             for i in [0, 2, 4] {
-                v[i] *= sy / sx;
+                v[i] = v[i] * sy / sx - skew * v[i + 1];
                 if v[i].abs() > 100000. {
                     return Err(R::Mask);
                 }
@@ -845,6 +847,11 @@ mod tests {
         let mut l = child();
         l.rotation = 45.;
         assert_eq!(motion.apply(&mut l, clock, duration), Err(super::R::ScaleShear));
+        let mut wide = child();
+        wide.literal.width = Some(40.);
+        wide.literal.width_keys = vec![(0, 40.), (900, 60.)];
+        assert_eq!(motion.apply(&mut wide, clock, duration), Ok(()));
+        assert_eq!(wide.horizontal_keys(), &[(0, 80.), (900, 120.)]);
         let mirror = super::sampled::Motion { width: Some(-50.), ..motion };
         assert_eq!(mirror.apply(&mut l, clock, duration), Ok(()));
         assert_eq!((l.horizontal_scale(), l.scale, l.rotation), (Some(-40.), 40., -45.));
@@ -873,11 +880,15 @@ mod tests {
         let clock = craft_aep::TimeBase { timescale: 10, frame_duration: 5 };
         motion.apply(&mut l, clock, craft_aep::Rational { num: 1, den: 1 })?;
         assert_eq!(l.position, [1240., 520.]);
-        assert!(l.literal.fx_channels.contains("grid_shear_approximate"));
+        assert!(l.literal.fx_channels.contains("grid_shear_projected"));
         assert_eq!(l.horizontal_keys().len(), 3);
         for (i, turn) in [45_f64, 90., 135.].into_iter().enumerate() {
             let (s, c) = l.rotations[i].1.to_radians().sin_cos();
             let width = l.horizontal_keys()[i].1;
+            let skew = l.grid_shear_keys()[i].1;
+            let height = l.keys[i].1;
+            assert!((width * c * skew - height * s + 160. * turn.to_radians().sin()).abs() < 1e-8);
+            assert!((width * s * skew + height * c - 40. * turn.to_radians().cos()).abs() < 1e-8);
             assert!((width * c - 160. * turn.to_radians().cos()).abs() < 1e-8);
             assert!((width * s - 40. * turn.to_radians().sin()).abs() < 1e-8);
             assert!((width * l.keys[i].1 - 6400.).abs() < 1e-8);

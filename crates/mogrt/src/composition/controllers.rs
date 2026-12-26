@@ -977,12 +977,45 @@ pub(super) fn group_opacity<'f, 'a>(
     Some(keys)
 }
 
-fn vector<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader, name: &str) -> Option<formula::Motion> {
+fn vector<'f, 'a>(
+    p: &Project<'f, 'a>,
+    layer: Layer<'f, 'a>,
+    h: &CompHeader,
+    name: &str,
+    scan: &mut Inspection,
+    scope: Scope,
+) -> Option<formula::Motion> {
     let PropNode::Property(prop) = layer.properties()?.find(&["ADBE Transform Group", name])? else { return None };
+    if prop.expression_enabled() != Some(true) {
+        return None;
+    }
     let tr = layer.transform(h.width.into(), h.height.into())?;
     let position = name == "ADBE Position";
     let base = if position { tr.position.value } else { tr.scale_percent.value };
-    vector_source(p, layer, h, prop, [base[0], base[1]], position)
+    if let Some(keys) = vector_source(p, layer, h, prop, [base[0], base[1]], position) {
+        return Some(keys);
+    }
+    // Mattes have their own viewport, anchor and key clock. Their resolver
+    // evaluates shape groups after establishing these local coordinates.
+    // Unparented leaf expressions can depend on text metrics unavailable
+    // until layout. Do not bake their stored geometry into a parent track.
+    if matches!(scope, Scope::Matte) || (matches!(scope, Scope::Layer) && layer.header()?.parent_id.is_none()) {
+        return None;
+    }
+    // A failed direct lookup can still be a valid chain of layer references.
+    // Resolve before flattening so a child's projected bit cannot conceal a
+    // different, unresolved transform higher in the hierarchy.
+    match vector_expr::transform_chain(p, layer, h, !position) {
+        Ok(keys) => {
+            scan.fx_channels.insert(if position { "position_chain_projected" } else { "scale_chain_projected" });
+            Some(keys)
+        }
+        Err(category) => {
+            scan.fx_channels.insert(if position { "position_chain_unresolved" } else { "scale_chain_unresolved" });
+            scan.fx_channels.insert(category);
+            None
+        }
+    }
 }
 /// A point controller uses source pixels and is never a percentage scale.
 pub(super) fn vector_source<'f, 'a>(
@@ -1045,7 +1078,15 @@ pub(super) fn vector_source<'f, 'a>(
     Some(v)
 }
 
-pub(super) fn apply<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader, scan: &mut Inspection, spatial_only: bool) {
+#[derive(Clone, Copy)]
+pub(super) enum Scope {
+    Layer,
+    Parent,
+    Matte,
+}
+
+pub(super) fn apply<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader, scan: &mut Inspection, scope: Scope) {
+    let spatial_only = matches!(scope, Scope::Parent);
     if !formula::zero_clock(h) || !(scan.skipped_parent_expression || scan.skipped_animation) {
         return;
     }
@@ -1053,13 +1094,13 @@ pub(super) fn apply<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompH
         let _ = vector_expr::diagnostics(p, layer, h, position, scan);
     }
     if scan.position.is_empty()
-        && let Some(track) = vector(p, layer, h, "ADBE Position")
+        && let Some(track) = vector(p, layer, h, "ADBE Position", scan, scope)
     {
         scan.position = track;
         scan.projected |= 8;
     }
     if scan.scale.is_empty()
-        && let Some(track) = vector(p, layer, h, "ADBE Scale")
+        && let Some(track) = vector(p, layer, h, "ADBE Scale", scan, scope)
     {
         scan.scale = track;
         scan.projected |= 16;
