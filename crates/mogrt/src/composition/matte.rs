@@ -954,7 +954,7 @@ impl Rectangle {
         // Alpha plates union through add. Inverse alpha multiplies the
         // complement of each plate. A pre-existing receiver mask would
         // need a separate group pass for non-inverted union.
-        if !l.masks.is_empty() && !self.inverted {
+        if l.masks.len() > usize::from(l.literal.fx_channels.contains("vector_plate")) && !self.inverted {
             return Some("matte_receiver_masks");
         }
         if self.opacity != 1. || self.opacities.iter().any(|k| k.1 != 1.) {
@@ -1455,8 +1455,13 @@ fn multiple_opaque_plates_form_a_union_or_its_complement() -> Result<(), Reason>
     m.part = 0;
     m.motions[0].opacity.clear();
     assert_ne!(parts[0].keys[0].1, parts[1].keys[0].1);
+    l.masks = vec![parts[0].clone()];
+    assert_eq!(m.projection_limit(l), Some("matte_receiver_masks"));
+    l.literal.fx_channels.insert("vector_plate");
+    assert_eq!(m.projection_limit(l), None);
     l.masks = parts;
     assert_eq!(m.projection_limit(l), Some("matte_receiver_masks"));
+    l.literal.fx_channels.remove("vector_plate");
     assert!(m.project_all(l, &h, duration).is_none());
     m.inverted = true;
     assert!(m.project_all(l, &h, duration).ok_or(Reason::Matte)?.iter().all(|mask| mask.mode == "subtract"));

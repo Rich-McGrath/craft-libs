@@ -51,7 +51,7 @@ pub use effects::{DefinitionSource, Effect, EffectDefinitions, EffectParam, Laye
 pub use error::AepError;
 pub use footage::{Footage, PsdLayer, SequenceInfo};
 pub use gradient::{gradient_channels, gradient_status, gradient_stops, style_gradient_stops};
-pub use grid::{Grid, grid};
+pub use grid::{Grid, grid, project_grid};
 pub use header::{BlendMode, CompHeader, LayerHeader, LayerType, LightType, Quality, Rational, Renderer};
 pub use index::{Draft, Node, NodeWalk, Nodes, Root, TreeIndex};
 pub use keys::{ExpressionFlags, Interpolation, KeyEase, KeyframeKind, SpatialKey};

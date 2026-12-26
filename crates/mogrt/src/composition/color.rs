@@ -578,7 +578,7 @@ fn style_tags(ctx: &Context<'_, '_, '_>, owner: craft_aep::Layer<'_, '_>, items:
                     && let Group(g) = entry.node
                     && g.flags() == Some(1)
                 {
-                    for item in items.iter_mut().filter(|l| l.literal.vector_gradient.is_some()) {
+                    for item in items.iter_mut().filter(|l| l.literal.fx_channels.contains("vector_plate")) {
                         if item.composition != ctx.id || owner.header().is_none_or(|o| o.id != item.id) {
                             item.literal.fx_channels.insert("shape_parent_overlay");
                             continue;
@@ -879,7 +879,12 @@ pub(in super::super) fn project<'f, 'a>(
         for item in items.iter_mut() {
             let fill = match &mut item.content {
                 Content::Text { fill, .. } => fill,
-                Content::Rectangle { fill, stroke, .. } if item.literal.fx_channels.contains("vector_rect_preview") => {
+                Content::Rectangle { fill, stroke, .. }
+                    if item.literal.fx_channels.contains("vector_plate")
+                        && item.literal.vector_gradient.is_none()
+                        && item.composition == id
+                        && owner.header().is_some_and(|h| h.id == item.id) =>
+                {
                     if let Ok(f) = &filter {
                         let alpha = stroke[3];
                         if alpha > 0. {

@@ -32,7 +32,7 @@ fn stored_spatial_only(tags: &[&str]) -> bool {
 fn full_canvas<'f, 'a>(comps: &graph::Index<'f, 'a>, root: u32, path: &[u32], grid: Option<&Project<'f, 'a>>) -> Result<(), &'static str> {
     use craft_aep::ValueSource::{Default, Stored};
     let mut comp = comps.get(&root).ok_or("nested_record")?;
-    for step in path.iter().take(path.len().checked_sub(1).ok_or("nested_record")?) {
+    'ancestor: for step in path.iter().take(path.len().checked_sub(1).ok_or("nested_record")?) {
         let h = comp.header().ok_or("nested_record")?;
         let mut prev = None;
         let mut solo = false;
@@ -82,7 +82,7 @@ fn full_canvas<'f, 'a>(comps: &graph::Index<'f, 'a>, root: u32, path: &[u32], gr
         if tr.rotation_degrees.value != 0. {
             return Err("nested_rotation");
         }
-        if tr.opacity_percent.value != 100. {
+        if !(tr.opacity_percent.value > 0. && tr.opacity_percent.value <= 100.) {
             return Err("nested_opacity");
         }
         let enclosing = comp;
@@ -108,15 +108,17 @@ fn full_canvas<'f, 'a>(comps: &graph::Index<'f, 'a>, root: u32, path: &[u32], gr
                 if !scan.omitted_channels().is_empty() || !scan.projected_channels().is_empty() {
                     return Err("grid_parent_expression");
                 }
-                if scan.animated != 0 {
-                    return Err("grid_parent_animation");
-                }
+                // Keyed non-spatial controls do not move the parent canvas.
+                // Validate each spatial property below.
                 let t = parent.transform(h.width.into(), h.height.into()).ok_or("grid_parent_transform")?;
-                if [t.position.source, t.anchor_fraction.source, t.scale_percent.source, t.rotation_degrees.source]
-                    .iter()
-                    .any(|s| !matches!(s, Default | Stored))
-                    || t.rotation_degrees.value != 0.
-                {
+                // The grid is clipped to its solid. For a moving parent let
+                // graph::parent apply the complete transform to that solid.
+                // Only the grid preview can take this partial path.
+                let axes = [t.position.source, t.anchor_fraction.source, t.scale_percent.source, t.rotation_degrees.source];
+                if axes.contains(&craft_aep::ValueSource::Keyframed) && !axes.contains(&craft_aep::ValueSource::Unreadable) {
+                    continue 'ancestor;
+                }
+                if axes.iter().any(|s| !matches!(s, Default | Stored)) || t.rotation_degrees.value != 0. {
                     return Err("grid_parent_transform");
                 }
                 let a = match head.layer_type {
@@ -390,7 +392,15 @@ pub(super) fn append<'f, 'a>(p: &Project<'f, 'a>, comps: &graph::Index<'f, 'a>, 
                             }
                         }
                         let groups = source.shape_groups();
-                        if (1..=16).contains(&groups.len()) && !super::layers::controls_only(source) && super::layers::preview_shape(source) {
+                        let rectangles = groups.iter().any(|g| g.items.iter().any(|i| matches!(i, craft_aep::ShapeItem::Rect { .. })));
+                        let preview = if super::layers::controls_only(source) {
+                            rectangles
+                                && (super::layers::rectangle(&source).is_none()
+                                    || super::layers::group_at(source, 0).is_some_and(super::layers::vector_rect::animated))
+                        } else {
+                            super::layers::preview_shape(source)
+                        };
+                        if (1..=16).contains(&groups.len()) && preview {
                             let nested = super::layers::preview_groups(source);
                             for tag in nested.tags {
                                 report(out, tag);
@@ -459,7 +469,7 @@ pub(super) fn append<'f, 'a>(p: &Project<'f, 'a>, comps: &graph::Index<'f, 'a>, 
                         }
                         report(out, "grid_generator");
                         match super::layers::grid_source(p, src) {
-                            Ok(Some(_)) => report(out, "grid_parameters_verified"),
+                            Ok(Some(_)) => report(out, "grid_parameters_read"),
                             Err(reason) => report(out, reason),
                             _ => (),
                         }
@@ -603,10 +613,16 @@ pub(super) fn append<'f, 'a>(p: &Project<'f, 'a>, comps: &graph::Index<'f, 'a>, 
                         continue;
                     }
                     let Some(mut l) = layers.pop() else { continue };
+                    // Vector animation can begin before the visible composition.
+                    // Clip only after all precomposition offsets have been applied.
+                    if l.masks.iter_mut().any(|m| m.trim().is_err()) {
+                        report(out, "mask_trim_failed");
+                        continue;
+                    }
                     if grid {
                         if l.grid().is_none()
-                            || l.omitted_animation()
-                            || l.omitted_parent_expression()
+                            || l.omitted_channels().contains(&"timing")
+                            || (l.omitted_parent_expression() && !stored_spatial_only(&l.omitted_channels()))
                             || l.omitted_matte()
                             || !l.matte_omissions().is_empty()
                             || l.literal.skipped_effects
@@ -670,14 +686,41 @@ pub(super) fn append<'f, 'a>(p: &Project<'f, 'a>, comps: &graph::Index<'f, 'a>, 
                         && l.matte_omissions().contains(&"matte_bezier_path")
                         && !l.literal.fx_channels.contains("solid_parent_opacity_unresolved")
                         && !l.omitted_channels().contains(&"timing");
-                    let vector =
-                        !solid && l.literal.fx_channels.contains("vector_plate") && !l.masks.is_empty() && !l.omitted_channels().contains(&"timing");
+                    let timing = l.omitted_channels().contains(&"timing");
+                    let bounded_rect =
+                        l.literal.fx_channels.contains("vector_rect_approximate") && l.literal.fx_channels.contains("vector_rect_preview");
+                    if timing && bounded_rect {
+                        // This small decoration has passed the area and stroke
+                        // budget. Retain its stored clock like the text preview.
+                        l.literal.fx_channels.insert("vector_rect_stored_clock");
+                    }
+                    let vector = !solid && l.literal.fx_channels.contains("vector_plate") && !l.masks.is_empty() && (!timing || bounded_rect);
+                    // A vector outline becomes the drawing path. Remaining
+                    // masks are evaluated as their own coverage stack, just
+                    // like an approximate animated matte on a text layer.
+                    let projected_rect = l.literal.fx_channels.contains("vector_rect_preview")
+                        && l.masks.len() > 1
+                        && !l.omitted_matte()
+                        && l.masks[1..].iter().all(|m| !m.keys.is_empty() && matches!(m.mode, "intersect" | "subtract" | "add"));
+                    if projected_rect {
+                        l.literal.fx_channels.insert("vector_rect_matted");
+                    }
                     if l.literal.fx_channels.contains("vector_base_geometry")
                         && (!vector
                             || l.omitted_matte()
-                            || !l.matte_omissions().is_empty()
+                            || (!projected_rect
+                                && l.matte_omissions().iter().any(|tag| !matches!(*tag, "group_opacity_motion" | "group_opacity_keys")))
                             || l.literal.fx_channels.contains("solid_parent_opacity_unresolved"))
                     {
+                        if !vector {
+                            report(out, "vector_coverage_geometry");
+                        }
+                        if l.omitted_matte() {
+                            report(out, "vector_coverage_matte");
+                        }
+                        if l.literal.fx_channels.contains("solid_parent_opacity_unresolved") {
+                            report(out, "vector_coverage_opacity");
+                        }
                         report(out, "vector_base_coverage_lost");
                         continue;
                     }
@@ -719,7 +762,13 @@ pub(super) fn append<'f, 'a>(p: &Project<'f, 'a>, comps: &graph::Index<'f, 'a>, 
                         report(out, "solid_composite");
                     } else if matches!(l.content, Content::Rectangle { .. })
                         && !l.omitted_matte()
-                        && (path_backdrop || vector || (!l.omitted_animation() && (!l.omitted_parent_expression() || stored_parent)))
+                        && (path_backdrop
+                            || vector
+                            || (grid
+                                && l.grid().is_some()
+                                && !l.omitted_channels().contains(&"timing")
+                                && !l.literal.fx_channels.contains("solid_parent_opacity_unresolved"))
+                            || (!l.omitted_animation() && (!l.omitted_parent_expression() || stored_parent)))
                     {
                         if solid {
                             if path_backdrop {

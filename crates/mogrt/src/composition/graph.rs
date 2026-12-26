@@ -338,7 +338,7 @@ fn visit(
             for mut l in visit(p, comps, child, seen, depth + 1, child_scope)? {
                 window.apply(&mut l)?;
                 if !nested_masks.is_empty() {
-                    attach_nested(&mut l, &nested_masks, [h.width, h.height], [nh.width, nh.height])?;
+                    attach_nested(&mut l, &nested_masks, [h.width, h.height], [nh.width, nh.height], h.time_base.frame_duration)?;
                 }
                 // A path layer may inherit a keyed controller evaluated on
                 // its own precomposition clock. Retain stored fades when
@@ -435,27 +435,30 @@ fn visit(
 // A precomp mask is in its source canvas before the precomp transform.
 // Pull it back through the child's static transform. Never flatten an
 // additive group over an existing group: that would uncover hidden pixels.
-fn attach_nested(l: &mut Layer, masks: &[super::masks::Mask], canvas: [u16; 2], source: [u16; 2]) -> Result<(), R> {
-    if !l.positions.is_empty()
+fn attach_nested(l: &mut Layer, masks: &[super::masks::Mask], canvas: [u16; 2], source: [u16; 2], frame: u32) -> Result<(), R> {
+    let moving = !l.positions.is_empty()
         || !l.keys.is_empty()
         || !l.rotations.is_empty()
         || !l.horizontal_keys().is_empty()
-        || l.scale.abs() < 0.01
-        || l.horizontal_scale().is_some_and(|v| v != l.scale)
-        || masks.len() + l.masks.len() > 16
-        || canvas.contains(&0)
-    {
+        || l.horizontal_scale().is_some_and(|v| v != l.scale);
+    if (moving && l.grid().is_none()) || (!moving && l.scale.abs() < 0.01) || masks.len() + l.masks.len() > 16 || canvas.contains(&0) {
         return Err(R::Mask);
     }
     let prior = l.masks.len() > usize::from(l.literal.fx_channels.contains("vector_plate"));
     if prior && (masks.len() != 1 || masks[0].mode != "add") {
         return Err(R::Mask);
     }
+    let mut budget = 8192usize;
     for mut mask in masks.iter().cloned() {
         if prior {
             mask.mode = "intersect";
         }
         let ratios = [f64::from(source[0]) / f64::from(canvas[0]), f64::from(source[1]) / f64::from(canvas[1])];
+        if moving {
+            project_grid_mask(l, &mut mask, ratios, frame, &mut budget)?;
+            l.masks.push(mask);
+            continue;
+        }
         for (_, path) in &mut mask.keys {
             for v in path {
                 inverse_vertex(v, ratios, l.position, l.rotation, l.scale)?;
@@ -473,6 +476,69 @@ fn attach_nested(l: &mut Layer, masks: &[super::masks::Mask], canvas: [u16; 2], 
     l.literal.fx_channels.insert("nested_mask_projected");
     Ok(())
 }
+// A moving grid must stay behind the precomposition's fixed clip.
+// Sample inverse transforms at authored times and frame boundaries.
+// Reject singular transforms and mismatched topology.
+fn project_grid_mask(l: &Layer, mask: &mut super::masks::Mask, ratio: [f64; 2], frame: u32, budget: &mut usize) -> Result<(), R> {
+    use super::masks::{interpolate, mix};
+    let count = mask.keys.first().ok_or(R::Mask)?.1.len();
+    if count < 2 || frame == 0 || mask.keys.iter().any(|(_, v)| v.len() != count) {
+        return Err(R::Mask);
+    }
+    let mut times: Vec<_> = mask
+        .keys
+        .iter()
+        .map(|k| k.0)
+        .chain(mask.edges.iter().map(|k| k.0))
+        .chain(l.positions.iter().map(|k| k.0))
+        .chain(l.keys.iter().chain(&l.rotations).chain(l.horizontal_keys()).map(|k| k.0))
+        .collect();
+    let first = i64::from(*times.iter().min().ok_or(R::Mask)?);
+    let end = i64::from(*times.iter().max().ok_or(R::Mask)?);
+    let step = i64::from(frame);
+    if (end - first) / step > 512 {
+        return Err(R::Mask);
+    }
+    times.extend((first.div_euclid(step)..=end.div_euclid(step)).filter_map(|n| i32::try_from(n * step).ok()));
+    times.sort_unstable();
+    times.dedup();
+    if times.len() > 512 {
+        return Err(R::Mask);
+    }
+    *budget = budget.checked_sub(count * times.len()).ok_or(R::Mask)?;
+    let mut keys = Vec::new();
+    let mut edges = Vec::new();
+    for t in times {
+        let scalar = |v: &[(i32, f64)], base| interpolate(v, t, |a, b, k| a + (b - a) * k).unwrap_or(base);
+        let pos = interpolate(&l.positions, t, mix).unwrap_or(l.position);
+        let angle = scalar(&l.rotations, l.rotation);
+        let sy = scalar(&l.keys, l.scale);
+        let sx = scalar(l.horizontal_keys(), l.horizontal_scale().unwrap_or(sy));
+        if ![sx, sy].iter().all(|v| (0.01..=100000.).contains(&v.abs())) {
+            return Err(R::Mask);
+        }
+        let mut vertices = interpolate(&mask.keys, t, |a, b, k| a.iter().zip(b).map(|(x, y)| mix(x, y, k)).collect()).ok_or(R::Mask)?;
+        for v in &mut vertices {
+            inverse_vertex(v, ratio, pos, angle, sy)?;
+            for i in [0, 2, 4] {
+                v[i] *= sy / sx;
+                if v[i].abs() > 100000. {
+                    return Err(R::Mask);
+                }
+            }
+        }
+        let (o, f, e) = mask.sample_edges(t);
+        if sx.abs() != sy.abs() && (f != 0. || e != 0.) {
+            return Err(R::Mask);
+        }
+        edges.push((t, [o, f * 100. / sy.abs(), e * 100. / sy.abs()]));
+        keys.push((t, vertices));
+    }
+    mask.keys = keys;
+    mask.edges = edges;
+    Ok(())
+}
+
 fn inverse_vertex(v: &mut [f64; 6], ratio: [f64; 2], position: [f64; 2], angle: f64, scale: f64) -> Result<(), R> {
     let (s, c) = angle.to_radians().sin_cos();
     for i in [0, 2, 4] {
@@ -704,6 +770,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn grid_moves_under_stationary_nested_mask() -> Result<(), super::R> {
+        let mut l = child();
+        l.positions = vec![(0, [0., 0.]), (10, [10., 0.])];
+        l.keys = vec![(0, 100.), (10, 50.)];
+        let mut mask = super::super::masks::Mask {
+            mode: "add",
+            inverted: false,
+            opacity: 1.,
+            feather: 2.,
+            expansion: 0.,
+            keys: vec![(0, vec![[20., 0., 0., 0., 0., 0.]; 3])],
+            edges: vec![],
+        };
+        super::project_grid_mask(&l, &mut mask, [1., 1.], 5, &mut 30)?;
+        assert_eq!(mask.keys[1].1[0][0], 20.);
+        assert_eq!(mask.edges[2].1[1], 4.);
+        assert!(super::project_grid_mask(&l, &mut mask, [1., 1.], 5, &mut 8).is_err());
+        Ok(())
+    }
     #[test]
     fn keyed_anchor_projects_text_origin_before_ancestor_motion() {
         let mut l = child();

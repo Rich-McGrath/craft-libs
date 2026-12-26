@@ -3,13 +3,14 @@ use super::{Layer, literal::Inspection};
 use craft_aep::{CompHeader, PropGroup, PropNode};
 
 type Curve = Vec<(i32, f64)>;
-// offset, range start/end, range offset, selector amount, random seed
-pub(super) type Animator = [Curve; 7];
+// offset, start/end, range offset, amount, seed, opacity, character range, smoothness
+pub(super) type Animator = [Curve; 9];
 
 impl Layer {
     /// Character offset, percentage range start/end, range offset, amount
-    /// and optional random seed and opacity, on the same clock as the layer opacity.
-    pub fn character_tracks(&self) -> &[[Vec<(i32, f64)>; 7]] {
+    /// optional random seed, opacity, character range and selector smoothness.
+    /// All tracks use the layer opacity clock.
+    pub fn character_tracks(&self) -> &[[Vec<(i32, f64)>; 9]] {
         &self.literal.characters
     }
 }
@@ -82,6 +83,23 @@ fn read(g: PropGroup<'_, '_>, props: PropGroup<'_, '_>, h: &CompHeader, delay: i
     } else {
         vec![]
     };
+    // Shift69's default range (1) leaves spaces unchanged. A nondefault
+    // range requests unrestricted character substitution in partial mode.
+    let mode = curve(props, "ADBE Text Character Range", 1., h, delay, scan)?;
+    if mode.len() != 1 || !matches!(mode[0].1, 1. | 2.) {
+        scan.fx_channels.insert("character_range_unknown");
+        return None;
+    }
+    if mode[0].1 == 2. {
+        scan.fx_channels.insert("character_codepoint_estimate");
+    }
+    let smooth = curve(adv, "ADBE Text Selector Smoothness", 100., h, delay, scan)?;
+    if smooth.iter().any(|k| !(0.0..=100.).contains(&k.1)) {
+        return None;
+    }
+    if smooth.iter().any(|k| k.1 != 100.) {
+        scan.fx_channels.insert("character_smoothness");
+    }
     Some([
         curve(props, "ADBE Text Character Offset", 0., h, delay, scan)?,
         curve(range, "ADBE Text Percent Start", 0., h, delay, scan)?,
@@ -90,6 +108,8 @@ fn read(g: PropGroup<'_, '_>, props: PropGroup<'_, '_>, h: &CompHeader, delay: i
         curve(adv, "ADBE Text Selector Max Amount", 100., h, delay, scan)?,
         seed,
         curve(props, "ADBE Text Opacity", 100., h, delay, scan)?,
+        mode,
+        smooth,
     ])
 }
 
@@ -105,6 +125,8 @@ pub(super) fn project(source: craft_aep::Layer<'_, '_>, h: &CompHeader, delay: i
         for p in props.entries().into_iter().take(20) {
             scan.fx_channels.insert(match p.match_name.as_str() {
                 "ADBE Text Character Offset" => "character_offset",
+                "ADBE Text Character Range" => "character_range",
+                "ADBE Text Character Change Type" => "character_alignment",
                 "ADBE Text Character Replace" => "character_replace",
                 "ADBE Text Position 3D" => "character_position",
                 "ADBE Text Opacity" => "character_opacity",
@@ -144,6 +166,8 @@ fn original_offset_range_and_random_seed() {
         let mut scan = Inspection::default();
         project(comp.layers().next().unwrap(), &h, 0, &mut scan);
         let t = &scan.characters[0];
+        assert_eq!(t[7], [(0, 1.)]);
+        assert_eq!(t[8], [(0, 100.)]);
         if name == "OpacityRange" {
             assert_eq!(t[6].first(), Some(&(0, 0.)));
             assert_eq!(t[6].last(), Some(&(h.time_base.timescale as i32, 100.)));

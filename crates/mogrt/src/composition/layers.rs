@@ -2,6 +2,8 @@
 pub(super) mod color;
 #[path = "vector_gradient.rs"]
 pub(super) mod vector_gradient;
+#[path = "vector_rect.rs"]
+pub(super) mod vector_rect;
 use super::{Content, Layer, Reason as R, Shadow};
 use craft_aep::{BlendMode, CompHeader, Justification, LayerType, ParamValue as V, Project, PropNode, Rational, ShapeItem, ValueSource};
 
@@ -54,9 +56,29 @@ pub(super) fn grid_source<'f, 'a>(p: &Project<'f, 'a>, layer: craft_aep::Layer<'
         return Ok(None);
     };
     let source = p.layer_source(&layer).and_then(|s| s.footage()).filter(|s| s.is_solid).ok_or("grid_source")?;
-    let grid = craft_aep::grid(effect, source.width.into(), source.height.into())?;
-    if effects.len() > 128 || effects.iter().filter(|e| e.enabled() != Some(false)).count() != 1 {
+    let grid = craft_aep::project_grid(p, effect, [source.width.into(), source.height.into()], |field| {
+        let text = field.stored()?.expression()?;
+        let (_, target, _) = super::controllers::linked_color(p, layer, &text).ok()?;
+        color::static_color(&target)
+    })?;
+    if effects.len() > 128 {
         return Err("grid_stack");
+    }
+    for other in effects.iter().filter(|e| e.enabled() != Some(false) && !std::ptr::eq(*e, effect)) {
+        match other.match_name() {
+            "ADBE Color Control"
+            | "ADBE Slider Control"
+            | "ADBE Checkbox Control"
+            | "ADBE Point Control"
+            | "ADBE Angle Control"
+            | "ADBE Layer Control" => {}
+            "ADBE Fill" | "ADBE Tint" => return Err("grid_stack_paint"),
+            "ADBE Transform Group" | "ADBE Geometry2" => return Err("grid_stack_transform"),
+            "ADBE Grid" => return Err("grid_stack_multiple"),
+            // In partial mode retain only the underlying line generator.
+            _ if other.enabled() == Some(true) => {}
+            _ => return Err("grid_stack_other"),
+        }
     }
     if layer.track_matte().is_some() || !layer.mask_atoms().is_empty() {
         return Err("grid_source_clipped");
@@ -268,7 +290,7 @@ fn vector_frames(
     let mut times = Vec::new();
     for k in list.keyframes() {
         let t = k.time_units().ok_or(R::Animation)?;
-        if t < 0 || times.last().is_some_and(|(last, _)| *last >= t) {
+        if (t < 0 && !literal.fx_channels.contains("vector_base_geometry")) || times.last().is_some_and(|(last, _)| *last >= t) {
             return Err(R::Animation);
         }
         for mode in [k.interpolation_in(), k.interpolation_out()] {
@@ -287,11 +309,24 @@ fn vector_frames(
 
 type ContourKeys = Vec<(i32, Vec<[f64; 6]>)>;
 fn vector_keys(paths: &[craft_aep::ShapePath], times: Vec<(i32, bool)>, delay: i32, offset: [f64; 2]) -> Result<(ContourKeys, [f64; 2]), R> {
+    bounded_contours(paths, times, delay, offset, false)
+}
+
+// Partial path previews rasterize the contour itself. Long diagonals can
+// travel far from the layer origin while covering a small area per frame.
+fn bounded_contours(
+    paths: &[craft_aep::ShapePath],
+    times: Vec<(i32, bool)>,
+    delay: i32,
+    offset: [f64; 2],
+    preview: bool,
+) -> Result<(ContourKeys, [f64; 2]), R> {
     if times.len() != paths.len() {
         return Err(R::Mask);
     }
     let mut keys: Vec<(i32, Vec<[f64; 6]>)> = vec![];
     let mut held = false;
+    let mut largest = [0f64; 2];
     let mut extent = [0f64; 2];
     for ((time, hold), s) in times.into_iter().zip(paths) {
         let time = time.checked_add(delay).ok_or(R::TimingClock)?;
@@ -307,21 +342,31 @@ fn vector_keys(paths: &[craft_aep::ShapePath], times: Vec<(i32, bool)>, delay: i
             return Err(R::Mask);
         }
         let mut points = super::masks::vertices(s, (1., 1.)).ok_or(R::Mask)?;
+        let mut min = [f64::INFINITY; 2];
+        let mut max = [f64::NEG_INFINITY; 2];
         for point in &mut points {
             for i in 0..2 {
                 point[i] += offset[i];
                 for n in [point[i], point[i] + point[i + 2], point[i] + point[i + 4]] {
-                    if n.abs() > 8192. || !n.is_finite() {
+                    min[i] = min[i].min(n);
+                    max[i] = max[i].max(n);
+                    if n.abs() > (if preview { 32768. } else { 8192. }) || !n.is_finite() {
                         return Err(R::Transform);
                     }
                     extent[i] = extent[i].max(n.abs());
                 }
             }
         }
+        for i in 0..2 {
+            largest[i] = largest[i].max(max[i] - min[i]);
+        }
         keys.push((time, points));
         held = hold;
     }
-    if extent.iter().any(|n| *n <= 0.) || extent[0] * extent[1] * 4. > 16_777_216. {
+    if preview && (extent[0] * extent[1] * 4. > 16_777_216. || extent.iter().any(|v| *v > 8192.)) {
+        extent = largest.map(|v| v * 0.5);
+    }
+    if extent.iter().any(|n| *n <= 0. || *n > 8192.) || extent[0] * extent[1] * 4. > 16_777_216. {
         return Err(R::Mask);
     }
     Ok((keys, extent))
@@ -362,7 +407,11 @@ impl<'f, 'a> PreviewGroups<'f, 'a> {
         let Some(PropNode::Group(contents)) = owner.get("ADBE Vectors Group") else {
             return;
         };
-        if !matches!(shape.position.source, ValueSource::Default | ValueSource::Stored) {
+        let rect_only = shape.items.iter().any(|v| matches!(v, ShapeItem::Rect { .. }))
+            && !shape.items.iter().any(|v| matches!(v, ShapeItem::Path { .. } | ShapeItem::Other { .. } | ShapeItem::GradientFill { .. }));
+        if !(matches!(shape.position.source, ValueSource::Default | ValueSource::Stored)
+            || rect_only && shape.position.source == ValueSource::Keyframed)
+        {
             self.tags.insert("vector_group_motion");
             return;
         }
@@ -373,6 +422,10 @@ impl<'f, 'a> PreviewGroups<'f, 'a> {
                 };
                 let name = e.match_name.as_str();
                 if prop.is_animated() || prop.expression_enabled() == Some(true) {
+                    if rect_only && matches!(name, "ADBE Vector Position" | "ADBE Vector Group Opacity") {
+                        self.tags.insert("vector_rect_dynamic");
+                        continue;
+                    }
                     self.tags.insert("vector_group_dynamic");
                     return;
                 }
@@ -385,7 +438,7 @@ impl<'f, 'a> PreviewGroups<'f, 'a> {
                     }
                     "ADBE Vector Scale" => v.get(..2) == Some(&[100., 100.]),
                     "ADBE Vector Rotation" | "ADBE Vector Skew" => v.first() == Some(&0.),
-                    "ADBE Vector Group Opacity" => v.first() == Some(&100.),
+                    "ADBE Vector Group Opacity" => v.first() == Some(&100.) || rect_only && vector_gradient::paint_percent(&v).is_some(),
                     "ADBE Vector Position" | "ADBE Vector Skew Axis" => true,
                     _ => false,
                 };
@@ -479,10 +532,11 @@ fn vector_stroke<'f, 'a>(
     let PropNode::Group(props) = group.find(&["ADBE Vectors Group", "ADBE Vector Graphic - Stroke"])? else {
         return None;
     };
-    let PropNode::Property(w) = props.get("ADBE Vector Stroke Width")? else { return None };
-    if w.is_animated() {
-        return None;
-    }
+    let width_prop = match props.get("ADBE Vector Stroke Width") {
+        Some(PropNode::Property(w)) if !w.is_animated() => Some(w),
+        None if stroke.width.is_none() => None,
+        _ => return None,
+    };
     let mut color = match props.get("ADBE Vector Stroke Color") {
         None if stroke.color.is_none() => {
             // T4 verified the default white in the same Stroke group.
@@ -503,7 +557,10 @@ fn vector_stroke<'f, 'a>(
         }
         _ => return None,
     };
-    let width = if w.expression_enabled() == Some(true) {
+    let width = if width_prop.is_none() {
+        literal.fx_channels.insert("vector_stroke_width_default");
+        2.
+    } else if let Some(w) = width_prop.filter(|v| v.expression_enabled() == Some(true)) {
         super::controllers::linked_scalar(p, layer, h, &w.expression()?)?
     } else {
         let w = stroke.width.as_ref()?;
@@ -556,41 +613,49 @@ fn vector_plate<'f, 'a>(
         (groups, group_at(layer, 0).ok_or(R::Graph)?, 0)
     };
     let g = groups.get(index).ok_or(R::LayerLimit)?;
-    if masks.len() >= 16 || !matches!(g.position.source, ValueSource::Default | ValueSource::Stored) {
+    if masks.len() >= 16
+        || !(matches!(g.position.source, ValueSource::Default | ValueSource::Stored)
+            || selected.is_some() && g.position.source == ValueSource::Keyframed)
+    {
         return Err(R::Transform);
     }
     let mut rect = None;
     let mut shapes = None;
     let selected_path = selected.map_or(0, |s| s.1);
     let mut path_index = 0;
+    let mut rect_index = 0;
+    let mut contour_index = 0;
+    let mut selected_contour = 0;
     let preview = literal.fx_channels.contains("vector_base_geometry");
     let mut stroke_style = None;
     let mut fill = None;
     let mut gradient = None;
     for (index, item) in g.items.iter().enumerate() {
         match item {
-            ShapeItem::Rect { size: Some(v), .. }
-                if preview && v.source == ValueSource::Stored && v.value.iter().all(|n| (0.01..=16384.).contains(n)) =>
-            {
+            ShapeItem::Rect { size: Some(v), .. } if preview && matches!(v.source, ValueSource::Stored | ValueSource::Keyframed) => {
                 if path_index == selected_path {
                     let pos = g
                         .details
                         .iter()
                         .find_map(|d| match d {
                             craft_aep::ShapeDetail::RectPosition { item_index, position }
-                                if *item_index == index && matches!(position.source, ValueSource::Stored | ValueSource::Default) =>
+                                if *item_index == index
+                                    && matches!(position.source, ValueSource::Stored | ValueSource::Default | ValueSource::Keyframed) =>
                             {
                                 Some(position.value)
                             }
                             _ => None,
                         })
                         .ok_or(R::Shape)?;
-                    rect = Some((v.value, pos));
+                    rect = Some((v.value, pos, rect_index));
                 }
+                rect_index += 1;
                 path_index += 1;
             }
             ShapeItem::Path { paths, .. } if selected.is_some() || shapes.is_none() => {
+                contour_index += 1;
                 if path_index == selected_path {
+                    selected_contour = contour_index - 1;
                     shapes = Some(paths);
                 }
                 path_index += 1;
@@ -636,26 +701,12 @@ fn vector_plate<'f, 'a>(
         literal.fx_channels.insert("vector_native_stroke");
     }
     let (stroke, width) = stroke_style.unwrap_or(([0.; 4], 0.));
-    if let Some(([w, h], [x, y])) = rect {
-        let [x, y] = [x + g.position.value[0], y + g.position.value[1]];
-        if ![x, y].iter().all(|v| v.abs() < 80000.) {
-            return Err(R::Shape);
-        }
-        let vertices = [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]].map(|[u, v]| [x + u * w / 2., y + v * h / 2., 0., 0., 0., 0.]);
-        masks.insert(
-            0,
-            super::masks::Mask {
-                mode: "add",
-                inverted: false,
-                opacity: 1.,
-                feather: 0.,
-                expansion: 0.,
-                keys: vec![(0, vertices.to_vec())],
-                edges: vec![],
-            },
-        );
+    if let Some((size, pos, ordinal)) = rect {
+        let (mask, size) =
+            vector_rect::project((p, layer, h, delay), group, ordinal, [size, pos, g.position.value], (width, fill[3] == 0.), literal)?;
+        masks.insert(0, mask);
         literal.fx_channels.extend(["vector_plate", "vector_rect_preview"]);
-        return Ok(Content::Rectangle { size: [w, h], fill, stroke, width });
+        return Ok(Content::Rectangle { size, fill, stroke, width });
     }
     let paths = shapes.ok_or(R::Shape)?;
     if !(1..=256).contains(&paths.len()) {
@@ -665,7 +716,7 @@ fn vector_plate<'f, 'a>(
         return Err(R::Graph);
     };
     let Some(PropNode::Group(path_group)) =
-        contents.entries().into_iter().filter(|e| e.match_name == "ADBE Vector Shape - Group").nth(selected_path).map(|e| e.node)
+        contents.entries().into_iter().filter(|e| e.match_name == "ADBE Vector Shape - Group").nth(selected_contour).map(|e| e.node)
     else {
         return Err(R::Graph);
     };
@@ -703,7 +754,7 @@ fn vector_plate<'f, 'a>(
         keys
     } else {
         let times = if prop.is_animated() { vector_frames(prop, h.time_base.timescale, paths.len(), literal)? } else { vec![(0, false)] };
-        vector_keys(paths, times, delay, g.position.value)?
+        bounded_contours(paths, times, delay, g.position.value, preview)?
     };
     literal.fx_channels.insert("vector_plate");
     if keys.len() > 1 {
@@ -884,23 +935,29 @@ pub(super) fn controls_only(layer: craft_aep::Layer<'_, '_>) -> bool {
 
 pub(super) fn preview_shape(layer: craft_aep::Layer<'_, '_>) -> bool {
     let fx = layer.effects();
+    // A closed gradient contour provides its own bounded coverage and paint.
+    // The opt-out base artwork preview never evaluates an unknown effect.
+    let mut tags = Vec::new();
+    super::matte::shape_features(layer, &mut tags);
+    let authored = tags.contains(&"path") && tags.contains(&"gradient");
     fx.len() <= 128
         && fx.iter().all(|e| {
             e.enabled() == Some(false)
                 || (e.enabled() == Some(true)
-                    && matches!(
-                        e.match_name(),
-                        "ADBE Geometry2"
-                            | "ADBE Fill"
-                            | "ADBE Transform"
-                            | "ADBE Drop Shadow"
-                            | "ADBE Color Control"
-                            | "ADBE Slider Control"
-                            | "ADBE Checkbox Control"
-                            | "ADBE Point Control"
-                            | "ADBE Angle Control"
-                            | "ADBE Layer Control"
-                    ))
+                    && (authored
+                        || matches!(
+                            e.match_name(),
+                            "ADBE Geometry2"
+                                | "ADBE Fill"
+                                | "ADBE Transform"
+                                | "ADBE Drop Shadow"
+                                | "ADBE Color Control"
+                                | "ADBE Slider Control"
+                                | "ADBE Checkbox Control"
+                                | "ADBE Point Control"
+                                | "ADBE Angle Control"
+                                | "ADBE Layer Control"
+                        )))
         })
 }
 
@@ -971,6 +1028,11 @@ pub(super) fn convert(
         super::controllers::apply(project, layer, comp, &mut literal, false);
     }
     literal.grid = grid;
+    if grid.is_some() {
+        // Instance values are approximate when a controller cannot be resolved.
+        literal.skipped_effects = false;
+        literal.fx_channels.insert("grid_base_preview");
+    }
     let animated = literal.animated;
     literal.visible_time_range = window.visible;
     let rotation = literal.rotation.unwrap_or(rotation);
@@ -1075,15 +1137,15 @@ pub(super) fn convert(
             literal.skipped_animation |= partial && !fx.is_empty() && (shadow.is_none() || fx.len() > 1);
             Content::Text { value: d.text, face: d.font.ok_or(R::Text)?, size: d.font_size, fill: rgba(d.fill_argb).ok_or(R::Text)?, shadow }
         }
-        LayerType::Shape if partial && controls_only(layer) => match rectangle(&layer) {
+        LayerType::Shape if partial && shape_group.is_none() && controls_only(layer) => match rectangle(&layer) {
             Some(c) => c,
             None => vector_plate(project, layer, &mut masks, shape_group, comp, window.delay, &mut literal)?,
         },
-        LayerType::Shape if partial && preview_shape(layer) => {
+        LayerType::Shape if partial && (preview_shape(layer) || controls_only(layer)) => {
             // Only a bounded, closed shape from the author's own paint is
             // available here. Expose it separately from validated effects.
             literal.fx_channels.insert("vector_base_geometry");
-            literal.skipped_effects = true;
+            literal.skipped_effects = !controls_only(layer);
             vector_plate(project, layer, &mut masks, shape_group, comp, window.delay, &mut literal)?
         }
         LayerType::Shape if fx.is_empty() => rectangle(&layer).ok_or(R::Shape)?,
@@ -1151,6 +1213,9 @@ mod position_tests {
         assert_eq!(keys[0].1, keys[1].1);
         assert_ne!(keys[1].1, keys[2].1);
         assert!(super::vector_keys(&paths, times.clone(), 0, [6000., 6000.]).is_err());
+        let (preview, extent) = super::bounded_contours(&paths, times.clone(), 0, [6000., 6000.], true)?;
+        assert!(extent.iter().all(|v| *v <= 1.));
+        assert_eq!(preview[0].1[0][0], 6000.);
         let mut bad = paths;
         bad[1].open = true;
         assert!(super::vector_keys(&bad, times, 0, [0., 0.]).is_err());

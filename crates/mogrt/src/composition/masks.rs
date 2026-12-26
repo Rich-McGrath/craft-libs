@@ -19,7 +19,7 @@ pub struct Mask {
 type Path = Vec<[f64; 6]>;
 type Curve = Vec<(i32, f64)>;
 
-fn interpolate<T: Clone>(keys: &[(i32, T)], time: i32, mix: impl Fn(&T, &T, f64) -> T) -> Option<T> {
+pub(super) fn interpolate<T: Clone>(keys: &[(i32, T)], time: i32, mix: impl Fn(&T, &T, f64) -> T) -> Option<T> {
     let i = keys.partition_point(|k| k.0 < time);
     let (a, x) = keys.get(i.saturating_sub(1))?;
     let Some((b, y)) = keys.get(i) else { return Some(x.clone()) };
@@ -29,7 +29,7 @@ fn interpolate<T: Clone>(keys: &[(i32, T)], time: i32, mix: impl Fn(&T, &T, f64)
     Some(mix(x, y, (f64::from(time) - f64::from(*a)) / (f64::from(*b) - f64::from(*a))))
 }
 
-fn mix<const N: usize>(x: &[f64; N], y: &[f64; N], u: f64) -> [f64; N] {
+pub(super) fn mix<const N: usize>(x: &[f64; N], y: &[f64; N], u: f64) -> [f64; N] {
     std::array::from_fn(|i| x[i] + (y[i] - x[i]) * u)
 }
 
