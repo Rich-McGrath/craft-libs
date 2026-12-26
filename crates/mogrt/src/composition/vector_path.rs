@@ -2,6 +2,62 @@
 //! original cases 456–461: scale and opacity are percentages, angles degrees.
 use super::{ContourKeys, R};
 
+// An un-stroked filled shape closes along a straight edge. Discard only
+// the two unused handles, never the handles of the authored segments.
+pub(super) fn close_fill(s: &craft_aep::ShapePath) -> Result<craft_aep::ShapePath, R> {
+    if !s.open || s.closed_flag != 1 || !(3..=512).contains(&s.vertex_count()) || !s.points.len().is_multiple_of(3) {
+        return Err(R::Mask);
+    }
+    let mut closed = s.clone();
+    let n = closed.points.len();
+    closed.open = false;
+    closed.points[n - 1] = closed.points[0];
+    closed.points[n - 2] = closed.points[n - 3];
+    Ok(closed)
+}
+
+// The rasterizer accepts filled loops. A static straight butt stroke
+// has an exact rectangular outline, with no extra edge between endpoints.
+pub(super) fn butt_line(s: &craft_aep::ShapePath, width: f64) -> Result<craft_aep::ShapePath, R> {
+    if !s.open || s.closed_flag != 1 || s.points.len() != 6 || !(0.001..=1000.).contains(&width) {
+        return Err(R::Mask);
+    }
+    let v = s.vertices((1., 1.));
+    if v[0].out_handle != v[0].position || v[1].in_handle != v[1].position {
+        return Err(R::Mask);
+    }
+    let [x, y] = v[0].position;
+    let [r, b] = v[1].position;
+    let len = (r - x).hypot(b - y);
+    if !len.is_finite() || len < 1e-6 {
+        return Err(R::Mask);
+    }
+    let (u, t) = ((y - b) * width / (2. * len), (r - x) * width / (2. * len));
+    let corners = [[x + u, y + t], [r + u, b + t], [r - u, b - t], [x - u, y - t]].map(|p| p.map(|c| c as f32));
+    let points = (0..4).flat_map(|i| [corners[i], corners[i], corners[(i + 1) % 4]]).collect();
+    Ok(craft_aep::ShapePath { bbox: [0., 0., 1., 1.], closed_flag: 1, open: false, points })
+}
+
+#[test]
+fn open_geometry_does_not_stroke_the_closing_edge() -> Result<(), R> {
+    let mut line = craft_aep::ShapePath {
+        bbox: [0., 0., 20., 10.],
+        closed_flag: 1,
+        open: true,
+        points: vec![[0., 0.], [0., 0.], [1., 0.], [1., 0.], [1., 1.], [0., 1.]],
+    };
+    assert!(close_fill(&line).is_err());
+    let p = butt_line(&line, 4.)?.vertices((1., 1.));
+    assert_eq!(p[0].position, [0., 2.]);
+    assert_eq!(p[2].position, [20., -2.]);
+    line.points.extend([[1., 1.], [0.5, 1.], [0., 0.5]]);
+    let q = close_fill(&line)?.vertices((1., 1.));
+    assert_eq!(q[0].in_handle, q[0].position);
+    assert_eq!(q[2].out_handle, q[2].position);
+    assert!(butt_line(&line, 4.).is_err());
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Step {
     pub pivot: [f64; 2],
@@ -68,10 +124,7 @@ pub(super) fn project(keys: &mut ContourKeys, chain: &[Step], width: f64) -> Res
             extent[i] = extent[i].max((hi[i] - lo[i] + stroke) * 0.5);
         }
     }
-    if extent.iter().any(|v| *v <= 0. || *v > 8192.) || extent[0] * extent[1] * 4. > 16_777_216. {
-        return Err(R::Mask);
-    }
-    Ok((extent, stroke, opacity))
+    Ok((super::outline_carrier(extent), stroke, opacity))
 }
 
 #[test]

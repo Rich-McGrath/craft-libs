@@ -699,7 +699,14 @@ pub(super) fn append<'f, 'a>(p: &Project<'f, 'a>, comps: &graph::Index<'f, 'a>, 
                                         R::Source => "vector_paint",
                                         R::Graph => "vector_record",
                                         R::Animation => "vector_keys",
-                                        R::Mask => "vector_open",
+                                        R::Mask => "vector_mask_unresolved",
+                                        R::ContourTopology
+                                        | R::ContourExtent
+                                        | R::ContourOpenStroke
+                                        | R::ContourStrokeLine
+                                        | R::ContourVertices
+                                        | R::ContourTransform
+                                        | R::ContourKeyBudget => e.code(),
                                         R::LayerBlend => "vector_blend",
                                         _ => "vector_unsupported",
                                     },

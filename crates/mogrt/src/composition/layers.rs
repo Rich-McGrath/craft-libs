@@ -272,9 +272,8 @@ fn vector_blend(mode: BlendMode) -> Option<&'static str> {
     }
 }
 
-// The positions come from the original key samples. Preserve authored
-// holds. Temporal Bezier interpolation is approximated as linear, and
-// reported separately from the spatial Bezier curve which remains exact.
+// Preserve key positions and holds first. Recover easing after validation,
+// so a malformed ease record cannot remove otherwise usable geometry.
 fn vector_frames(
     prop: craft_aep::Property<'_, '_>,
     clock: u32,
@@ -297,10 +296,7 @@ fn vector_frames(
         }
         for mode in [k.interpolation_in(), k.interpolation_out()] {
             match mode {
-                Some(Interpolation::Bezier) => {
-                    literal.fx_channels.insert("vector_temporal_linear");
-                }
-                Some(Interpolation::Linear | Interpolation::Hold) => (),
+                Some(Interpolation::Bezier | Interpolation::Linear | Interpolation::Hold) => (),
                 _ => return Err(R::Animation),
             }
         }
@@ -310,12 +306,102 @@ fn vector_frames(
 }
 
 type ContourKeys = Vec<(i32, Vec<[f64; 6]>)>;
+
+// The runtime interpolates vertices and relative handles linearly. Sample
+// the common easing curve at local frame boundaries, subject to the same
+// vertex and key caps as the original track. Always retain every source key.
+fn ease_contours(keys: &mut ContourKeys, prop: craft_aep::Property<'_, '_>, delay: i32, frame: u32, literal: &mut super::literal::Inspection) {
+    use craft_aep::Interpolation as I;
+    let Some(list) = prop.keys() else { return };
+    let frames: Vec<_> = list.keyframes().collect();
+    let mut extra = Vec::new();
+    for pair in frames.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let left = a.interpolation_out() == Some(I::Bezier);
+        let right = b.interpolation_in() == Some(I::Bezier);
+        if a.interpolation_out() == Some(I::Hold) || !(left || right) {
+            continue;
+        }
+        let mut sample = |extra: &mut ContourKeys| {
+            let t = a.time_units()?.checked_add(delay)?;
+            let i = keys.binary_search_by_key(&t, |x| x.0).ok()?;
+            let out = if left {
+                let k = a.ease()?;
+                Some((k.out_speed, k.out_influence))
+            } else {
+                None
+            };
+            let incoming = if right {
+                let k = b.ease()?;
+                Some((k.in_speed, k.in_influence))
+            } else {
+                None
+            };
+            if out.into_iter().chain(incoming).any(|(v, _)| v != 0.) {
+                literal.fx_channels.insert("vector_temporal_velocity");
+            }
+            let curve = super::curves::Ease::contour(out, incoming)?;
+            let budget = 256.min(8192usize.checked_div(keys[i].1.len())?).checked_sub(keys.len() + extra.len())?;
+            sample_contour(&keys[i], keys.get(i + 1)?, frame, curve, budget, extra)
+        };
+        if sample(&mut extra).is_none() {
+            literal.fx_channels.insert("vector_temporal_linear");
+        }
+    }
+    if !extra.is_empty() {
+        literal.fx_channels.insert("vector_temporal_eased");
+        keys.extend(extra);
+        keys.sort_unstable_by_key(|k| k.0);
+    }
+}
+
+type ContourKey = (i32, Vec<[f64; 6]>);
+fn sample_contour(a: &ContourKey, b: &ContourKey, frame: u32, curve: super::curves::Ease, budget: usize, extra: &mut ContourKeys) -> Option<()> {
+    let (start, end, step) = (i64::from(a.0), i64::from(b.0), i64::from(frame));
+    if step == 0 || end <= start || a.1.len() != b.1.len() {
+        return None;
+    }
+    let first = (start.div_euclid(step) + 1) * step;
+    if first >= end {
+        return Some(());
+    }
+    if (end - 1 - first) / step + 1 > i64::try_from(budget).ok()? {
+        return None;
+    }
+    for t in (first..end).step_by(frame as usize) {
+        let u = curve.at((t - start) as f64 / (end - start) as f64);
+        let points = a.1.iter().zip(&b.1).map(|(x, y)| super::masks::mix(x, y, u)).collect();
+        extra.push((t as i32, points));
+    }
+    Some(())
+}
 fn vector_keys(paths: &[craft_aep::ShapePath], times: Vec<(i32, bool)>, delay: i32, offset: [f64; 2]) -> Result<(ContourKeys, [f64; 2]), R> {
     bounded_contours(paths, times, delay, offset, false)
 }
 
 // Partial path previews rasterize the contour itself. Long diagonals can
 // travel far from the layer origin while covering a small area per frame.
+fn outline_carrier(extent: [f64; 2]) -> [f64; 2] {
+    let [x, y] = extent.map(|v| v.max(0.5));
+    let fit = (8192. / x.max(y)).min(2047. / (x * y).sqrt()).min(1.);
+    [x, y].map(|v| (v * fit).max(0.5))
+}
+
+#[test]
+fn large_outline_keeps_authored_coordinates_inside_bounded_carrier() -> Result<(), R> {
+    let shape = craft_aep::ShapePath {
+        bbox: [0., 0., 6000., 5000.],
+        closed_flag: 1,
+        open: false,
+        points: [[0., 0.], [1., 0.], [1., 1.], [0., 1.]].into_iter().flat_map(|v| [v; 3]).collect(),
+    };
+    let (keys, extent) = bounded_contours(&[shape], vec![(0, false)], 0, [0., 0.], true)?;
+    assert!(extent[0] * extent[1] * 4. <= 16_777_216.);
+    assert_eq!(&keys[0].1[2][..2], &[6000., 5000.]);
+    assert_eq!(outline_carrier([0., 20.]), [0.5, 20.]);
+    Ok(())
+}
+
 fn bounded_contours(
     paths: &[craft_aep::ShapePath],
     times: Vec<(i32, bool)>,
@@ -323,6 +409,16 @@ fn bounded_contours(
     offset: [f64; 2],
     preview: bool,
 ) -> Result<(ContourKeys, [f64; 2]), R> {
+    checked_contours(paths, times, delay, offset, preview).map(|(keys, extent, _)| (keys, extent))
+}
+
+fn checked_contours(
+    paths: &[craft_aep::ShapePath],
+    times: Vec<(i32, bool)>,
+    delay: i32,
+    offset: [f64; 2],
+    preview: bool,
+) -> Result<(ContourKeys, [f64; 2], bool), R> {
     if times.len() != paths.len() {
         return Err(R::Mask);
     }
@@ -334,16 +430,16 @@ fn bounded_contours(
         let time = time.checked_add(delay).ok_or(R::TimingClock)?;
         if let Some((last, prev)) = keys.last() {
             if prev.len() != s.vertex_count() {
-                return Err(R::Mask);
+                return Err(R::ContourTopology);
             }
             if held && time.saturating_sub(*last) > 1 {
                 keys.push((time - 1, prev.clone()));
             }
         }
         if (keys.len() + 1) * s.vertex_count() > 8192 {
-            return Err(R::Mask);
+            return Err(R::ContourKeyBudget);
         }
-        let mut points = super::masks::vertices(s, (1., 1.)).ok_or(R::Mask)?;
+        let mut points = super::masks::vertices(s, (1., 1.)).ok_or(if preview { R::ContourVertices } else { R::Mask })?;
         let mut min = [f64::INFINITY; 2];
         let mut max = [f64::NEG_INFINITY; 2];
         for point in &mut points {
@@ -365,13 +461,23 @@ fn bounded_contours(
         keys.push((time, points));
         held = hold;
     }
-    if preview && (extent[0] * extent[1] * 4. > 16_777_216. || extent.iter().any(|v| *v > 8192.)) {
-        extent = largest.map(|v| v * 0.5);
+    let mut oversized = false;
+    if preview {
+        // For a vector outline the stored rectangle is only an editor
+        // carrier. The actual bounds come from the path at the sampled
+        // time and are clipped at raster_window. Never scale the vertices
+        // to fit this metadata rectangle or reject an offscreen endpoint.
+        if extent[0] * extent[1] * 4. > 16_777_216. || extent.iter().any(|v| *v > 8192.) {
+            extent = largest.map(|v| v * 0.5);
+        }
+        let bounded = outline_carrier(extent);
+        oversized = bounded != extent;
+        extent = bounded;
     }
     if extent.iter().any(|n| *n <= 0. || *n > 8192.) || extent[0] * extent[1] * 4. > 16_777_216. {
-        return Err(R::Mask);
+        return Err(if preview { R::ContourExtent } else { R::Mask });
     }
-    Ok((keys, extent))
+    Ok((keys, extent, oversized))
 }
 
 // Keep the same filtered file order as craft_aep::Layer::shape_groups.
@@ -785,11 +891,11 @@ fn vector_plate<'f, 'a>(
     if fill.is_none() && stroke_style.is_none() && literal.vector_gradient.is_none() {
         return Err(R::Source);
     }
-    let fill = fill.unwrap_or([0.; 4]);
+    let mut fill = fill.unwrap_or([0.; 4]);
     if stroke_style.is_some() {
         literal.fx_channels.insert("vector_native_stroke");
     }
-    let (stroke, width) = stroke_style.unwrap_or(([0.; 4], 0.));
+    let (mut stroke, mut width) = stroke_style.unwrap_or(([0.; 4], 0.));
     if let Some((size, pos, ordinal)) = rect {
         let (mask, size) =
             vector_rect::project((p, layer, h, delay), group, ordinal, [size, pos, g.position.value], (width, fill[3] == 0.), literal)?;
@@ -843,12 +949,54 @@ fn vector_plate<'f, 'a>(
         keys
     } else {
         let times = if prop.is_animated() { vector_frames(prop, h.time_base.timescale, paths.len(), literal)? } else { vec![(0, false)] };
-        bounded_contours(paths, times, delay, g.position.value, preview)?
+        let open;
+        let paths = if preview && paths.iter().any(|s| s.open) {
+            let butt = |item: &ShapeItem| {
+                let ShapeItem::Stroke { stroke, .. } = item else { return false };
+                stroke.cap.value == craft_aep::StrokeCap::Butt && matches!(stroke.cap.source, ValueSource::Stored | ValueSource::Default)
+            };
+            if width == 0. && !g.items.iter().any(|i| matches!(i, ShapeItem::Stroke { .. })) {
+                if paths.iter().map(|s| s.vertex_count()).sum::<usize>() > 8192 {
+                    return Err(R::Mask);
+                }
+                open = paths.iter().map(vector_path::close_fill).collect::<Result<Vec<_>, _>>()?;
+                literal.fx_channels.insert("vector_open_fill");
+            } else if let [shape] = paths.as_slice()
+                && fill[3] == 0.
+                && literal.vector_gradient.is_none()
+                && literal.stroke_source.is_none()
+                && literal.fill_source.is_none()
+                && g.items.iter().any(butt)
+            {
+                open = vec![vector_path::butt_line(shape, width).map_err(|_| R::ContourStrokeLine)?];
+                fill = stroke;
+                stroke = [0.; 4];
+                width = 0.;
+                literal.fx_channels.remove("vector_native_stroke");
+                literal.fx_channels.insert("vector_open_butt_outline");
+            } else {
+                return Err(R::ContourOpenStroke);
+            }
+            &open
+        } else {
+            paths
+        };
+        let (mut contours, extent, oversized) = checked_contours(paths, times, delay, g.position.value, preview)?;
+        if oversized {
+            literal.fx_channels.insert("vector_extended_outline");
+        }
+        if preview && contours.iter().flat_map(|(_, path)| path).any(|v| v[0].abs() > extent[0] || v[1].abs() > extent[1]) {
+            literal.fx_channels.insert("vector_tight_carrier");
+        }
+        if prop.is_animated() {
+            ease_contours(&mut contours, prop, delay, h.time_base.frame_duration, literal);
+        }
+        (contours, extent)
     };
     let (extent, width, opacity) = if transforms.is_empty() {
         (extent, width, 1.)
     } else {
-        let projected = vector_path::project(&mut keys, &transforms, width)?;
+        let projected = vector_path::project(&mut keys, &transforms, width).map_err(|r| if r == R::Mask { R::ContourTransform } else { r })?;
         literal.fx_channels.insert("vector_path_transform");
         projected
     };
@@ -1388,6 +1536,23 @@ pub(super) fn convert(
 
 #[cfg(test)]
 mod position_tests {
+    #[test]
+    fn path_ease_keeps_source_endpoints_and_interpolates_handles() -> Result<(), super::R> {
+        use crate::composition::curves::Ease;
+        let curve = || Ease::contour(Some((0., 1. / 3.)), Some((0., 1. / 3.))).ok_or(super::R::Animation);
+        let a = (-4, vec![[0.; 6]; 2]);
+        let b = (12, vec![[32.; 6]; 2]);
+        let mut extra = vec![];
+        assert!(super::sample_contour(&a, &b, 4, curve()?, 2, &mut extra).is_none());
+        assert!(extra.is_empty());
+        super::sample_contour(&a, &b, 4, curve()?, 3, &mut extra).ok_or(super::R::Animation)?;
+        assert_eq!(extra.iter().map(|p| p.0).collect::<Vec<_>>(), vec![0, 4, 8]);
+        for (sample, v) in extra.iter().zip([5., 16., 27.]) {
+            assert!(sample.1.iter().flatten().all(|x| (x - v).abs() < 1e-6));
+        }
+        assert!(Ease::contour(Some((1., 0.5)), None).is_none());
+        Ok(())
+    }
     #[test]
     fn contour_offsets_keep_handles_and_hold_frames() -> Result<(), super::R> {
         let first = craft_aep::ShapePath {

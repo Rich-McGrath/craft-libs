@@ -8,7 +8,7 @@ fn cubic(p: [f64; 4], t: f64) -> f64 {
     u * u * u * a + 3. * u * u * t * b + 3. * u * t * t * c + t * t * t * d
 }
 
-struct Ease {
+pub(super) struct Ease {
     time: [f64; 4],
     value: [f64; 4],
 }
@@ -22,7 +22,16 @@ impl Ease {
         }
         Some(Self { time: [0., x, 1. - y, 1.], value: [a, a + seconds * m * x, b - seconds * n * y, b] })
     }
-    fn at(&self, t: f64) -> f64 {
+    // The typed mask-path key exposes one pair of influence handles.
+    // At zero endpoint speeds they describe normalized progress regardless
+    // of the path's spatial units. Do not guess the units of nonzero speeds.
+    pub(super) fn contour(out: Option<(f64, f64)>, incoming: Option<(f64, f64)>) -> Option<Self> {
+        if out.into_iter().chain(incoming).any(|(v, _)| v != 0.) {
+            return None;
+        }
+        Self::new(0., 1., 1., out, incoming)
+    }
+    pub(super) fn at(&self, t: f64) -> f64 {
         let (mut lo, mut hi) = (0., 1.);
         for _ in 0..32 {
             let k = (lo + hi) * 0.5;

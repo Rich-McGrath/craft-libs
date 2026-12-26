@@ -43,6 +43,13 @@ pub enum Reason {
     LayerLimit,
     LayerType,
     Mask,
+    ContourTopology,
+    ContourExtent,
+    ContourOpenStroke,
+    ContourStrokeLine,
+    ContourVertices,
+    ContourTransform,
+    ContourKeyBudget,
     Matte,
     Timing,
     TimingClock,
@@ -132,6 +139,14 @@ impl Reason {
             Self::LayerLimit => "layer_limit",
             Self::LayerType => "layer_type",
             Self::Mask => "mask",
+            Self::ContourTopology => "contour_topology",
+            Self::ContourExtent => "contour_extent",
+            Self::ContourOpenStroke => "contour_open_stroke",
+            Self::ContourStrokeLine => "contour_stroke_line",
+            Self::ContourVertices => "contour_vertices",
+            Self::ContourTransform => "contour_transform",
+            Self::ContourKeyBudget => "contour_key_budget",
+
             Self::Matte => "matte",
             Self::Timing => "timing",
             Self::TimingClock => "timing_clock",
@@ -201,6 +216,13 @@ impl From<Reason> for DecodeError {
             | LayerLimit
             | LayerType
             | Mask
+            | ContourTopology
+            | ContourExtent
+            | ContourOpenStroke
+            | ContourStrokeLine
+            | ContourVertices
+            | ContourTransform
+            | ContourKeyBudget
             | Matte
             | Timing
             | TimingClock

@@ -180,6 +180,125 @@ pub(super) fn read(file: Node<'_, '_>, source: &Template, partial: bool) -> Resu
     Ok(Panel { links: result, allow_style_match })
 }
 
+// Recover a published point only through its unique panel row and destination.
+// A point's parameter units are relative to the owner's source, not the comp.
+#[derive(Debug, PartialEq)]
+enum PointPath {
+    Effect(usize),
+    Position,
+}
+
+fn point_path(bytes: &[u8]) -> Option<PointPath> {
+    if bytes.len() > 4096 {
+        return None;
+    }
+    let json = crate::json::parse(bytes).ok()?;
+    let path = json.as_object()?;
+    let part = |k: &str| {
+        let v = path.get(k)?;
+        Some((v.get("matchName")?.as_str()?, v.get("index")?.as_u64()?))
+    };
+    const GROUP: u64 = u32::MAX as u64;
+    match (path.len(), part("0")?, part("1")?) {
+        (2, ("ADBE Transform Group", GROUP), ("ADBE Position", GROUP)) => Some(PointPath::Position),
+        (3, ("ADBE Effect Parade", GROUP), ("ADBE Point Control", s)) if s < 128 && part("2")? == ("ADBE Point Control-0001", 1) => {
+            Some(PointPath::Effect(s as usize))
+        }
+        _ => None,
+    }
+}
+
+/// Resolve a single unknown published field if it points directly to a static
+/// position or point effect. This does not establish the driven layers.
+pub fn published_point(report: &crate::ReadReport) -> Option<(&str, [f64; 2])> {
+    let t = &report.template;
+    let crate::Project::Aep { bytes, .. } = t.project.as_ref()? else { return None };
+    if t.kind != crate::Kind::AfterEffects || bytes.len() > 16 << 20 || t.items.len() > 512 {
+        return None;
+    }
+    let mut fields = t.items.iter().filter(|i| !i.hidden && matches!(i.role, Role::Unknown));
+    let item = fields.next()?;
+    if fields.next().is_some() || item.id.is_empty() || t.items.iter().filter(|i| i.id == item.id).count() != 1 {
+        return None;
+    }
+    let file = craft_aep::parse_with_limits(bytes, craft_aep::Limits { max_depth: 48, max_chunks: 100_000 }).ok()?;
+    let project = craft_aep::Project::new(&file)?;
+    let (id, comps) = super::graph::index(&project, t)?;
+    let root = project.all_items().into_iter().find(|i| i.id() == Some(id) && i.comp().is_some())?.chunk();
+    let tag = [b"CIF3", b"CIF2", b"CIFO"].into_iter().find(|tag| root.child_list(tag).is_some())?;
+    let mut panels = root.children().filter(|n| n.is_list(tag));
+    let panel = panels.next()?;
+    if panels.next().is_some() {
+        return None;
+    }
+    let mut rows = panel.children().filter(|v| v.is_list(b"CCtl") && v.child(b"Utf8").and_then(|x| x.bytes()) == Some(item.id.as_bytes()));
+    let c = rows.next()?;
+    if rows.next().is_some()
+        || number(c, b"CprC")? != 1
+        || i64::from(number(c, b"CTyp")?) != item.client_type
+        || c.children().filter(|n| n.is(b"Utf8")).count() != 1
+    {
+        return None;
+    }
+    let mut targets = c.children().filter(|n| n.is_list(b"CPrp"));
+    let p = targets.next()?;
+    let mut paths = p.children().filter(|n| n.is(b"Utf8"));
+    let path = point_path(paths.next()?.bytes()?)?;
+    if paths.next().is_some() || targets.next().is_some() {
+        return None;
+    }
+    let comp = comps.get(&number(p, b"CCId")?)?;
+    let lid = number(p, b"CLId")?;
+    let mut owners = comp.layers().filter(|l| l.header().is_some_and(|h| h.id == lid));
+    let layer = owners.next()?;
+    if owners.next().is_some() {
+        return None;
+    }
+    let point = match path {
+        PointPath::Effect(slot) => {
+            let effects = layer.effects();
+            let effect = effects.get(slot)?;
+            if effect.match_name() != "ADBE Point Control" {
+                return None;
+            }
+            let fields = project.effect_params(effect);
+            let mut matching =
+                fields.iter().filter(|f| f.index == 1 && f.kind == craft_aep::ParamKind::Point && f.match_name == "ADBE Point Control-0001");
+            let f = matching.next()?;
+            if matching.next().is_some() || f.is_animated() || f.stored().is_some_and(|p| p.expression_enabled() == Some(true)) {
+                return None;
+            }
+            let (w, h) = project.layer_source_size(&layer)?;
+            if w == 0 || h == 0 {
+                return None;
+            }
+            f.point_px(w.into(), h.into())?
+        }
+        PointPath::Position => {
+            let props = layer.properties()?;
+            if ["ADBE Position_0", "ADBE Position_1"].iter().any(|k| props.find(&["ADBE Transform Group", k]).is_some()) {
+                return None;
+            }
+            let craft_aep::PropNode::Property(pr) = props.find(&["ADBE Transform Group", "ADBE Position"])? else { return None };
+            if pr.is_animated() || pr.expression_enabled() == Some(true) {
+                return None;
+            }
+            let v = pr.static_value()?;
+            [*v.first()?, *v.get(1)?]
+        }
+    };
+    point.iter().all(|n| n.abs() <= 100_000.).then_some((item.id.as_str(), point))
+}
+
+#[test]
+fn point_targets_require_exact_channel_and_slot() {
+    let s = r#"{"0":{"matchName":"ADBE Effect Parade","index":4294967295},"1":{"matchName":"ADBE Point Control","index":3},"2":{"matchName":"ADBE Point Control-0001","index":1}}"#;
+    assert_eq!(point_path(s.as_bytes()), Some(PointPath::Effect(3)));
+    assert!(point_path(s.replace("0001", "0002").as_bytes()).is_none());
+    assert!(point_path(s.replace(":3}", ":128}").as_bytes()).is_none());
+    assert!(point_path(s.replace("Point Control", "Slider Control").as_bytes()).is_none());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

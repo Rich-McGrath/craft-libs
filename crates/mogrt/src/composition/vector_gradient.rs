@@ -83,7 +83,11 @@ pub(super) fn linked_keys<'f, 'a>(
     } else {
         vec![(0, false)]
     };
-    super::vector_keys(&paths, frames, delay, offset).map_err(|_| "gradient_link_vertices")
+    let (mut contours, extent) = super::vector_keys(&paths, frames, delay, offset).map_err(|_| "gradient_link_vertices")?;
+    if prop.is_animated() {
+        super::ease_contours(&mut contours, prop, delay, h.time_base.frame_duration, literal);
+    }
+    Ok((contours, extent))
 }
 
 pub(super) fn path_hints(prop: craft_aep::Property<'_, '_>, tags: &mut std::collections::BTreeSet<&'static str>) {
