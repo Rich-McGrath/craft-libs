@@ -517,8 +517,13 @@ pub type RadialRamp = ([f32; 4], [f32; 4], [f64; 2], f64);
 
 type Midtone = ((u32, u32, usize, usize), [f32; 4], [f32; 2]);
 
+pub type NestedGroup = (u32, u32, f64, Vec<(i32, f64)>);
+type LeafOpacity = (f64, Vec<(i32, f64)>);
+
 #[derive(Default, Debug)]
 pub(super) struct Inspection {
+    pub groups: Vec<NestedGroup>,
+    pub local_opacity: Option<LeafOpacity>,
     pub switches: Vec<(String, bool)>,
     pub width: Option<f64>,
     pub width_keys: Vec<(i32, f64)>,

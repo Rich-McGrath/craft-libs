@@ -1,4 +1,4 @@
-//! Resolve a unique root and flatten precompositions covering the playback interval.
+//! Resolve a unique root and preserve composition boundaries alongside projected geometry.
 //! A property is identified by both its composition and its layer.
 use super::{Layer, Reason as R, layers};
 use crate::{Project, Template};
@@ -13,6 +13,34 @@ mod sampled;
 pub(super) mod timing;
 
 pub(super) type Index<'f, 'a> = HashMap<u32, Comp<'f, 'a>>;
+
+impl Layer {
+    /// Outer to inner precomposition instances. Each tuple contains the
+    /// owning composition ID, AV layer ID, opacity percentage and opacity
+    /// keys on the presentation clock. Use the whole prefix as identity,
+    /// since several AV layers may reference a single source composition.
+    pub fn nested_groups(&self) -> &[super::literal::NestedGroup] {
+        &self.literal.groups
+    }
+
+    /// Leaf opacity percentage and keys before applying any parent fades.
+    /// The ordinary opacity fields still describe the flattened projection.
+    pub fn local_opacity(&self) -> (f64, &[(i32, f64)]) {
+        match &self.literal.local_opacity {
+            Some((base, keys)) => (*base, keys),
+            None => (self.opacity, &self.opacities),
+        }
+    }
+
+    fn retain_group(&mut self, owner: u32, instance: u32, opacity: f64, fades: &[(i32, f64)]) {
+        // Capture before the first multiplication. Dividing the flattened
+        // result by the parent loses the leaf during a fully transparent fade.
+        if self.literal.local_opacity.is_none() {
+            self.literal.local_opacity = Some((self.opacity, self.opacities.clone()));
+        }
+        self.literal.groups.insert(0, (owner, instance, opacity, fades.to_vec()));
+    }
+}
 
 pub(super) fn index<'f, 'a>(p: &craft_aep::Project<'f, 'a>, source: &Template) -> Option<(u32, Index<'f, 'a>)> {
     let mut comps = HashMap::new();
@@ -398,6 +426,9 @@ fn visit(
                     );
                 }
                 l.literal.inherit(&scan, scan.animated > accounted, partial && info.is_auto_oriented(), partial && !layer.effects().is_empty());
+                if partial {
+                    l.retain_group(id, info.id, inherited, fades);
+                }
                 let m = sampled::Motion {
                     anchor: a,
                     anchors: &extra.anchors,
@@ -765,7 +796,7 @@ mod tests {
         assert!(!super::covers(interval, Rational { num: 0, den: 1 }));
     }
 
-    fn child() -> Layer {
+    pub(super) fn child() -> Layer {
         Layer {
             masks: vec![],
             matte_loss: vec![],

@@ -8,6 +8,34 @@ use craft_aep::{LayerHeader, PropNode, Rational};
 mod tests {
     use super::*;
     #[test]
+    fn group_opacity_survives_transparency_trim_and_reverse_without_moving_outer_keys() -> Result<(), R> {
+        let mut leaf = super::super::tests::child();
+        leaf.opacity = 60.;
+        leaf.opacities = vec![(0, 60.), (100, 80.)];
+        assert!(leaf.nested_groups().is_empty());
+        assert_eq!(leaf.local_opacity(), (60., leaf.opacities.as_slice()));
+        leaf.retain_group(8, 17, 0., &[(0, 0.), (100, 100.)]);
+        // Simulate the independent flattened projection. At the first
+        // sample the complete leaf is hidden but must stay editable.
+        leaf.opacity = 0.;
+        leaf.opacities = vec![(0, 0.), (100, 80.)];
+        let mut w =
+            Window { authored: vec![], warp: None, scale: (1, 1), delay: -50, visible: None, source: Rational { num: 1, den: 1 }, remap: false };
+        w.apply(&mut leaf, 5)?;
+        assert_eq!(leaf.local_opacity().0, 70.);
+        assert_eq!(leaf.local_opacity().1, [(0, 70.), (50, 80.)]);
+        assert_eq!(leaf.nested_groups(), [(8, 17, 50., vec![(0, 50.), (50, 100.)])]);
+        w.warp = Some(Warp::new(vec![(0, 50.), (20, 0.)], 0, 20)?);
+        w.apply(&mut leaf, 5)?;
+        leaf.retain_group(1, 17, 25., &[(0, 25.), (20, 75.)]);
+        assert_eq!(leaf.local_opacity().0, 80.);
+        assert_eq!(leaf.local_opacity().1, [(0, 80.), (20, 70.)]);
+        assert_eq!(leaf.nested_groups(), [(1, 17, 25., vec![(0, 25.), (20, 75.)]), (8, 17, 100., vec![(0, 100.), (20, 50.)]),]);
+        assert_eq!(leaf.opacities, [(0, 80.), (20, 40.)]);
+        Ok(())
+    }
+
+    #[test]
     fn mapping_never_rounds_a_key_or_wraps_an_offset() {
         let mut window =
             Window { authored: vec![], warp: None, scale: (3, 2), delay: 0, visible: None, source: Rational { num: 2, den: 1 }, remap: true };
@@ -145,17 +173,29 @@ impl Window {
         i32::try_from(n / d).ok().and_then(|t| t.checked_add(self.delay)).ok_or(R::Timing)
     }
 
+    fn scalar_track(&self, keys: &mut Vec<(i32, f64)>) -> Result<(), R> {
+        if let Some(warp) = &self.warp {
+            warp.retime(keys, |a, b, f| blend(*a, *b, f), 512)?;
+        } else {
+            for key in keys.iter_mut() {
+                key.0 = self.map(key.0)?;
+            }
+        }
+        clip(keys, blend)
+    }
+
     pub fn apply(&self, l: &mut Layer, frame: u32) -> Result<(), R> {
+        // Only the already collected descendants cross this boundary.
+        // The AV instance's own keys are on the destination clock.
+        for (base, keys) in l.literal.local_opacity.iter_mut().map(|(v, k)| (v, k)).chain(l.literal.groups.iter_mut().map(|(_, _, v, k)| (v, k))) {
+            self.scalar_track(keys)?;
+            if let Some(first) = keys.first() {
+                *base = first.1;
+            }
+        }
         if let crate::composition::Content::Text { shadow: Some(shadow), .. } = &mut l.content {
             for keys in &mut shadow.motion {
-                if let Some(warp) = &self.warp {
-                    warp.retime(keys, |a, b, f| blend(*a, *b, f), 512)?;
-                } else {
-                    for key in keys.iter_mut() {
-                        key.0 = self.map(key.0)?;
-                    }
-                }
-                clip(keys, blend)?;
+                self.scalar_track(keys)?;
             }
         }
         if let Some(warp) = &self.warp {
