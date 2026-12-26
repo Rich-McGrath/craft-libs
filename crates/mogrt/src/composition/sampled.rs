@@ -64,6 +64,21 @@ fn pair(x: [f64; 2], y: [f64; 2], u: f64) -> [f64; 2] {
     [scalar(x[0], y[0], u), scalar(x[1], y[1], u)]
 }
 
+// Partial grids only. FilmCraft exports rotation and two scales, with no
+// shear channel. Orthogonalize the transformed axes while preserving the
+// horizontal basis and signed area. Apply the angular correction to the
+// authored turn so a crossing of +/-180 degrees cannot add a full spin.
+fn grid_axes(turn: f64, x: f64, y: f64) -> Result<(f64, f64, f64), R> {
+    if ![x, y].iter().all(|v| v.is_finite() && v.abs() >= 1e-6) || !turn.is_finite() {
+        return Err(R::ScaleShear);
+    }
+    let (s, c) = turn.to_radians().sin_cos();
+    let width = (x * c).hypot(y * s).copysign(x);
+    let correction = ((y.abs() - x.abs()) * s * c).atan2(x.abs() * c * c + y.abs() * s * s);
+    let rotation = (turn + correction.to_degrees()) * (x * y).signum();
+    Ok((rotation, width, x * y / width))
+}
+
 impl Motion<'_> {
     pub fn needs_samples(&self, l: &Layer) -> bool {
         self.width.is_some()
@@ -83,7 +98,17 @@ impl Motion<'_> {
     pub fn apply(&self, l: &mut Layer, clock: TimeBase, duration: Rational) -> Result<(), R> {
         let step = i32::try_from(clock.frame_duration).map_err(|_| R::TransformSamples)?;
         let end = super::timing::ticks(duration, clock.timescale)?;
-        let grid = self.nonlinear(l);
+        let mirrored = self.width.is_some_and(|x| !self.widths.is_empty() || x == -self.scale)
+            && self.widths.len() == self.scales.len()
+            && self.widths.iter().zip(self.scales).all(|(x, y)| x.0 == y.0 && x.1 == -y.1);
+        let anisotropic = self.width.is_some() && !mirrored;
+        let start = sample(&l.rotations, l.rotation, 0, scalar);
+        let shear = anisotropic && (start % 90. != 0. || l.rotations.iter().any(|k| k.1 != start));
+        if shear && l.grid().is_none() {
+            return Err(R::ScaleShear);
+        }
+        let changing_axes = shear && (!self.widths.is_empty() || !self.scales.is_empty() || !l.rotations.is_empty());
+        let grid = self.nonlinear(l) || changing_axes;
         if step <= 0 || end <= 0 || (grid && end / step >= 512) {
             return Err(R::TransformSamples);
         }
@@ -109,14 +134,6 @@ impl Motion<'_> {
         // A reflected uniform parent reverses the local rotation. For
         // unequal magnitudes only axis-aligned child rotations commute
         // (an odd quarter-turn also exchanges the two scale factors).
-        let mirrored = self.width.is_some_and(|x| !self.widths.is_empty() || x == -self.scale)
-            && self.widths.len() == self.scales.len()
-            && self.widths.iter().zip(self.scales).all(|(x, y)| x.0 == y.0 && x.1 == -y.1);
-        let anisotropic = self.width.is_some() && !mirrored;
-        let start = sample(&l.rotations, l.rotation, 0, scalar);
-        if anisotropic && (start % 90. != 0. || l.rotations.iter().any(|k| k.1 != start)) {
-            return Err(R::ScaleShear);
-        }
         let swap = anisotropic && start % 180. != 0.;
         for t in times {
             let pos = sample(&l.positions, l.position, t, pair);
@@ -129,11 +146,16 @@ impl Motion<'_> {
             let (x, y) = ((pos[0] - anchor[0]) * kx, (pos[1] - anchor[1]) * k);
             let pt = [origin[0] + cos * x - sin * y, origin[1] + sin * x + cos * y];
             let turn = sample(&l.rotations, l.rotation, t, scalar);
-            let rotation = if mirrored { angle - turn } else { angle + turn };
+            let (turn, horizontal, vertical) = if shear {
+                grid_axes(turn, kx, k)?
+            } else {
+                (if mirrored { -turn } else { turn }, if swap { k } else { kx }, if swap { kx } else { k })
+            };
+            let rotation = angle + turn;
             let sy = sample(&l.keys, l.scale, t, scalar);
             let sx = l.literal.width.map_or(sy, |v| sample(&l.literal.width_keys, v, t, scalar));
-            let scale = sy * if swap { kx } else { k };
-            let width = sx * if swap { k } else { kx };
+            let scale = sy * vertical;
+            let width = sx * horizontal;
             let alpha = sample(self.fades, self.opacity, t, scalar) / 100. * sample(&l.opacities, l.opacity, t, scalar);
             if !pt.iter().all(|v| v.abs() <= 100_000.) {
                 return Err(R::TransformPosition);
@@ -159,10 +181,14 @@ impl Motion<'_> {
         l.rotation = rotations[0].1;
         l.scale = scales[0].1;
         l.literal.width = (scales != widths).then_some(widths[0].1);
-        if l.rotations.is_empty() && self.rotations.is_empty() {
+        if shear {
+            l.literal.fx_channels.insert("grid_shear_approximate");
+            l.literal.skipped_animation = true;
+        }
+        if !changing_axes && l.rotations.is_empty() && self.rotations.is_empty() {
             rotations.clear()
         }
-        if l.keys.is_empty() && self.scales.is_empty() {
+        if !changing_axes && l.keys.is_empty() && self.scales.is_empty() {
             scales.clear();
             widths.clear()
         }

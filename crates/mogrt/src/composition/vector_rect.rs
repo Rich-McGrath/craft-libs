@@ -76,6 +76,52 @@ struct Rect {
     opacity: Vec<(i32, [f64; 1])>,
 }
 
+// AEP format 456–461: group scale uses percentages, group rotation uses
+// degrees. Group translation is already included in the flattened offset.
+fn transform(mask: &mut Mask, motion: &Rect, base: XY, offset: XY, anchor: XY, scale: XY, angle: f64) -> Result<XY, R> {
+    let (s, c) = angle.to_radians().sin_cos();
+    let mut extent = [0f64; 2];
+    for (time, vertices) in &mut mask.keys {
+        let group = sample(&motion.groups, base, *time);
+        let pivot: XY = std::array::from_fn(|i| offset[i] + anchor[i] + (group[i] - base[i]));
+        let mut lo = [f64::INFINITY; 2];
+        let mut hi = [f64::NEG_INFINITY; 2];
+        for p in vertices {
+            let x = (p[0] - pivot[0]) * scale[0] / 100.;
+            let y = (p[1] - pivot[1]) * scale[1] / 100.;
+            p[0] = pivot[0] + c * x - s * y;
+            p[1] = pivot[1] + s * x + c * y;
+            for i in 0..2 {
+                if !p[i].is_finite() || p[i].abs() > 100000. {
+                    return Err(R::Transform);
+                }
+                lo[i] = lo[i].min(p[i]);
+                hi[i] = hi[i].max(p[i]);
+            }
+        }
+        for i in 0..2 {
+            extent[i] = extent[i].max(hi[i] - lo[i]);
+        }
+    }
+    if extent.iter().any(|v| !(0.01..=16384.).contains(v)) {
+        return Err(R::Shape);
+    }
+    Ok(extent)
+}
+
+#[test]
+fn local_reflection_and_rotation_follow_group_pivot() -> Result<(), R> {
+    let motion = Rect { groups: vec![(0, [40., 10.]), (30, [50., 20.])], ..Default::default() };
+    let base = [40., 10.];
+    let offset = [38., 10.];
+    let (mut mask, _) = motion.project([[10., 20.], [2., 0.], offset, base])?;
+    let size = transform(&mut mask, &motion, base, offset, [2., 0.], [-200., 50.], 90.)?;
+    assert!((size[0] - 10.).abs() < 1e-6 && (size[1] - 20.).abs() < 1e-6);
+    assert_eq!(mask.keys[0].1[0][..2], [45., 20.]);
+    assert_eq!(mask.keys[1].1[0][..2], [55., 30.]);
+    Ok(())
+}
+
 impl Rect {
     fn project(&self, [size, position, offset, base]: [XY; 4]) -> Result<(Mask, XY), R> {
         let mut times: Vec<_> =
@@ -196,10 +242,38 @@ pub(super) fn project<'f, 'a>(
     if literal.vector_gradient.is_some() && !motion.groups.is_empty() {
         return Err(R::Transform);
     }
-    let (mask, extent) = motion.project([size, pos, offset, base])?;
+    let (mut mask, mut extent) = motion.project([size, pos, offset, base])?;
+    if let Some(PropNode::Group(tr)) = owner.get("ADBE Vector Transform Group") {
+        let fixed = |name, default: XY| match tr.get(name) {
+            None => Ok(default),
+            Some(PropNode::Property(p)) if !p.is_animated() && p.expression_enabled() != Some(true) => {
+                let v = p.static_value().ok_or(R::Transform)?;
+                Ok([*v.first().ok_or(R::Transform)?, *v.get(1).ok_or(R::Transform)?])
+            }
+            _ => Err(R::Transform),
+        };
+        let scale = fixed("ADBE Vector Scale", [100.; 2])?;
+        let angle = match tr.get("ADBE Vector Rotation") {
+            None => 0.,
+            Some(PropNode::Property(p)) if !p.is_animated() && p.expression_enabled() != Some(true) => {
+                *p.static_value().ok_or(R::Transform)?.first().ok_or(R::Transform)?
+            }
+            _ => return Err(R::Transform),
+        };
+        if scale != [100.; 2] || angle != 0. {
+            if scale.contains(&0.) || literal.vector_gradient.is_some() {
+                return Err(R::Transform);
+            }
+            extent = transform(&mut mask, &motion, base, offset, fixed("ADBE Vector Anchor", [0.; 2])?, scale, angle)?;
+            literal.fx_channels.insert("vector_rect_transform");
+        }
+    }
     if !fallback.is_empty() {
         let canvas = [h.width.into(), h.height.into()];
-        let edge_only = outline_only && thin_outline(extent, canvas, stroke_width);
+        // A stored expression input can be a full-frame carrier. Its
+        // perimeter is thin, but the authored size is unknown, so it can
+        // flash a spurious border when a small accent was intended.
+        let edge_only = outline_only && !fallback.contains(&"vector_rect_stored_size") && thin_outline(extent, canvas, stroke_width);
         if literal.vector_gradient.is_some() || !(edge_only || small_artwork(extent, canvas, stroke_width)) {
             return Err(R::LayerLimit);
         }

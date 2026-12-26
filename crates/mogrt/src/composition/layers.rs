@@ -436,8 +436,11 @@ impl<'f, 'a> PreviewGroups<'f, 'a> {
                         shape.position.value[1] -= v[1];
                         true
                     }
-                    "ADBE Vector Scale" => v.get(..2) == Some(&[100., 100.]),
-                    "ADBE Vector Rotation" | "ADBE Vector Skew" => v.first() == Some(&0.),
+                    "ADBE Vector Scale" => {
+                        v.get(..2) == Some(&[100., 100.]) || rect_only && v.get(..2).is_some_and(|s| s.iter().all(|x| x.abs() <= 10000.))
+                    }
+                    "ADBE Vector Rotation" => v.first().is_some_and(|a| *a == 0. || rect_only && a.abs() <= 36000.),
+                    "ADBE Vector Skew" => v.first() == Some(&0.),
                     "ADBE Vector Group Opacity" => v.first() == Some(&100.) || rect_only && vector_gradient::paint_percent(&v).is_some(),
                     "ADBE Vector Position" | "ADBE Vector Skew Axis" => true,
                     _ => false,
@@ -632,8 +635,27 @@ fn vector_plate<'f, 'a>(
     let mut gradient = None;
     for (index, item) in g.items.iter().enumerate() {
         match item {
-            ShapeItem::Rect { size: Some(v), .. } if preview && matches!(v.source, ValueSource::Stored | ValueSource::Keyframed) => {
+            ShapeItem::Rect { size, .. } if preview => {
                 if path_index == selected_path {
+                    let size = match size {
+                        Some(v) if matches!(v.source, ValueSource::Stored | ValueSource::Keyframed) => v.value,
+                        None => {
+                            // AEP examples 333/519: a 100 px square omits
+                            // the size record. Resolve by item occurrence.
+                            let Some(PropNode::Group(items)) = group.get("ADBE Vectors Group") else { return Err(R::Shape) };
+                            let Some(PropNode::Group(props)) =
+                                items.entries().into_iter().filter(|e| e.match_name == "ADBE Vector Shape - Rect").nth(rect_index).map(|e| e.node)
+                            else {
+                                return Err(R::Shape);
+                            };
+                            if props.get("ADBE Vector Rect Size").is_some() {
+                                return Err(R::Shape);
+                            }
+                            literal.fx_channels.insert("vector_rect_default_size");
+                            [100.; 2]
+                        }
+                        _ => return Err(R::Shape),
+                    };
                     let pos = g
                         .details
                         .iter()
@@ -647,7 +669,7 @@ fn vector_plate<'f, 'a>(
                             _ => None,
                         })
                         .ok_or(R::Shape)?;
-                    rect = Some((v.value, pos, rect_index));
+                    rect = Some((size, pos, rect_index));
                 }
                 rect_index += 1;
                 path_index += 1;
@@ -935,11 +957,12 @@ pub(super) fn controls_only(layer: craft_aep::Layer<'_, '_>) -> bool {
 
 pub(super) fn preview_shape(layer: craft_aep::Layer<'_, '_>) -> bool {
     let fx = layer.effects();
-    // A closed gradient contour provides its own bounded coverage and paint.
+    // Only preview authored path paint. vector_plate still validates the
+    // actual closed contour, paint and raster bounds before drawing.
     // The opt-out base artwork preview never evaluates an unknown effect.
     let mut tags = Vec::new();
     super::matte::shape_features(layer, &mut tags);
-    let authored = tags.contains(&"path") && tags.contains(&"gradient");
+    let authored = (tags.contains(&"path") || tags.contains(&"animated_path")) && tags.iter().any(|t| matches!(*t, "gradient" | "stroke" | "fill"));
     fx.len() <= 128
         && fx.iter().all(|e| {
             e.enabled() == Some(false)
@@ -959,6 +982,23 @@ pub(super) fn preview_shape(layer: craft_aep::Layer<'_, '_>) -> bool {
                                 | "ADBE Layer Control"
                         )))
         })
+}
+
+// AE stores solid anchors relative to the top-left in source fractions.
+// The native grid is positioned at its center before ancestor transforms.
+fn grid_anchor(raw: &[f64], size: [f64; 2]) -> Option<[f64; 2]> {
+    let xy = [*raw.first()?, *raw.get(1)?];
+    let centered = std::array::from_fn(|i| (xy[i] - 0.5) * size[i]);
+    centered.iter().all(|x| x.abs() <= 100_000.).then_some(centered)
+}
+
+#[test]
+fn grid_anchor_uses_source_size_and_retains_offsets() {
+    let size = [800., 200.];
+    assert_eq!(grid_anchor(&[0.5, 0.5], size), Some([0., 0.]));
+    assert_eq!(grid_anchor(&[0.25, 1.25], size), Some([-200., 150.]));
+    assert_eq!(grid_anchor(&[f64::NAN, 0.], size), None);
+    assert_eq!(grid_anchor(&[0.], size), None);
 }
 
 pub(super) fn convert(
@@ -987,6 +1027,15 @@ pub(super) fn convert(
     let opacity = tr.opacity_percent.value;
     let mut anchors = if tr.anchor_fraction.source == ValueSource::Default || stored_plate_anchor {
         vec![]
+    } else if grid.is_some() && tr.anchor_fraction.source == ValueSource::Keyframed {
+        let Some(Content::Rectangle { size, .. }) = &plate else { return Err(R::TransformAnchor) };
+        let Some(PropNode::Property(prop)) = layer.properties().and_then(|g| g.find(&["ADBE Transform Group", "ADBE Anchor Point"])) else {
+            return Err(R::TransformAnchor);
+        };
+        if prop.expression_enabled() == Some(true) || prop.time_scale() != Some(comp.time_base.timescale) {
+            return Err(R::TransformAnchor);
+        }
+        super::curves::keys(prop, |v| grid_anchor(v, *size)).ok_or(R::TransformAnchor)?
     } else if partial && matches!(h.layer_type, LayerType::Text | LayerType::Shape) && tr.anchor_fraction.source != ValueSource::Unreadable {
         linear_keys(layer, tr.anchor_fraction.source, "ADBE Anchor Point", |v| Some([*v.first()?, *v.get(1)?])).ok_or(R::TransformAnchor)?
     } else {
@@ -1032,6 +1081,9 @@ pub(super) fn convert(
         // Instance values are approximate when a controller cannot be resolved.
         literal.skipped_effects = false;
         literal.fx_channels.insert("grid_base_preview");
+        if !anchors.is_empty() {
+            literal.fx_channels.insert("grid_keyed_anchor");
+        }
     }
     let animated = literal.animated;
     literal.visible_time_range = window.visible;

@@ -575,6 +575,10 @@ pub(super) fn append<'f, 'a>(p: &Project<'f, 'a>, comps: &graph::Index<'f, 'a>, 
                     let mut layers = match graph::flatten(p, comps, root, scope) {
                         Ok(v) => v,
                         Err(e) => {
+                            if grid {
+                                report(out, "grid_projection_failed");
+                                report(out, e.code());
+                            }
                             if !solid {
                                 use crate::composition::Reason as R;
                                 report(
@@ -620,16 +624,40 @@ pub(super) fn append<'f, 'a>(p: &Project<'f, 'a>, comps: &graph::Index<'f, 'a>, 
                         continue;
                     }
                     if grid {
-                        if l.grid().is_none()
-                            || l.omitted_channels().contains(&"timing")
-                            || (l.omitted_parent_expression() && !stored_spatial_only(&l.omitted_channels()))
-                            || l.omitted_matte()
-                            || !l.matte_omissions().is_empty()
-                            || l.literal.skipped_effects
-                            || (!l.masks.is_empty() && !l.literal.fx_channels.contains("nested_mask_projected"))
-                        {
+                        let tags = l.omitted_channels();
+                        // Partial preview only. A verified nested mask keeps a
+                        // rear grid clipped even when an ancestor's rotation
+                        // expression must use its stored transform.
+                        let estimated = l.omitted_parent_expression()
+                            && !stored_spatial_only(&tags)
+                            && behind(&order, &back)
+                            && !l.masks.is_empty()
+                            && tags.contains(&"nested_mask_projected")
+                            && tags.contains(&"rotation")
+                            && !tags.contains(&"orientation")
+                            && !tags.contains(&"solid_parent_opacity_unresolved")
+                            && (!tags.contains(&"opacity") || tags.contains(&"solid_parent_opacity_projected"));
+                        let mut blocked = false;
+                        for (test, code) in [
+                            (l.grid().is_none(), "grid_missing"),
+                            (tags.contains(&"timing"), "grid_timing"),
+                            (l.omitted_parent_expression() && !stored_spatial_only(&tags) && !estimated, "grid_parent_unresolved"),
+                            (l.omitted_matte(), "grid_matte_lost"),
+                            (!l.matte_omissions().is_empty(), "grid_matte_partial"),
+                            (l.literal.skipped_effects, "grid_effect_unresolved"),
+                            (!l.masks.is_empty() && !tags.contains(&"nested_mask_projected"), "grid_local_mask"),
+                        ] {
+                            if test {
+                                report(out, code);
+                                blocked = true;
+                            }
+                        }
+                        if blocked {
                             report(out, "grid_projection_unverified");
                             continue;
+                        }
+                        if estimated {
+                            l.literal.fx_channels.insert("grid_stored_rotation");
                         }
                         l.literal.fx_channels.insert("grid_projected");
                     }

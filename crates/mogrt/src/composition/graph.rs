@@ -838,6 +838,41 @@ mod tests {
     }
 
     #[test]
+    fn grid_preview_preserves_area_center_and_rotating_horizontal_axis() -> Result<(), super::R> {
+        let mut l = child();
+        l.rotation = 45.;
+        l.rotations = vec![(0, 45.), (10, 135.)];
+        l.literal.grid = Some(craft_aep::Grid { anchor: [0.; 2], cell: [20.; 2], border: 1., rgba: [1.; 4] });
+        let motion = super::sampled::Motion {
+            anchor: [960., 540., 0.],
+            anchors: &[],
+            origin: [960., 540., 0.],
+            positions: &[],
+            scale: 50.,
+            scales: &[],
+            width: Some(200.),
+            widths: &[],
+            rotation: 0.,
+            rotations: &[],
+            opacity: 100.,
+            fades: &[],
+        };
+        let clock = craft_aep::TimeBase { timescale: 10, frame_duration: 5 };
+        motion.apply(&mut l, clock, craft_aep::Rational { num: 1, den: 1 })?;
+        assert_eq!(l.position, [1240., 520.]);
+        assert!(l.literal.fx_channels.contains("grid_shear_approximate"));
+        assert_eq!(l.horizontal_keys().len(), 3);
+        for (i, turn) in [45_f64, 90., 135.].into_iter().enumerate() {
+            let (s, c) = l.rotations[i].1.to_radians().sin_cos();
+            let width = l.horizontal_keys()[i].1;
+            assert!((width * c - 160. * turn.to_radians().cos()).abs() < 1e-8);
+            assert!((width * s - 40. * turn.to_radians().sin()).abs() < 1e-8);
+            assert!((width * l.keys[i].1 - 6400.).abs() < 1e-8);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn simultaneous_motion_samples_frame_grid_and_authored_boundaries() {
         use craft_aep::{Rational, TimeBase};
         let mut l = child();
