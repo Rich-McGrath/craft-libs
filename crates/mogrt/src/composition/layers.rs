@@ -2,6 +2,8 @@
 pub(super) mod color;
 #[path = "vector_gradient.rs"]
 pub(super) mod vector_gradient;
+#[path = "vector_path.rs"]
+mod vector_path;
 #[path = "vector_rect.rs"]
 pub(super) mod vector_rect;
 use super::{Content, Layer, Reason as R, Shadow};
@@ -391,11 +393,15 @@ pub(super) fn group_at<'f, 'a>(layer: craft_aep::Layer<'f, 'a>, index: usize) ->
 pub(super) struct PreviewGroups<'f, 'a> {
     pub shapes: Vec<craft_aep::ShapeGroup>,
     owners: Vec<craft_aep::PropGroup<'f, 'a>>,
+    transforms: Vec<Vec<vector_path::Step>>,
     pub tags: std::collections::BTreeSet<&'static str>,
 }
 
 impl<'f, 'a> PreviewGroups<'f, 'a> {
     fn visit(&mut self, owner: craft_aep::PropGroup<'f, 'a>, offset: [f64; 2], depth: usize, left: &mut usize) {
+        self.visit_with(owner, offset, depth, left, &[]);
+    }
+    fn visit_with(&mut self, owner: craft_aep::PropGroup<'f, 'a>, offset: [f64; 2], depth: usize, left: &mut usize, ancestors: &[vector_path::Step]) {
         if depth > 4 || *left == 0 {
             self.tags.insert("vector_subgroup_budget");
             return;
@@ -415,6 +421,15 @@ impl<'f, 'a> PreviewGroups<'f, 'a> {
             self.tags.insert("vector_group_motion");
             return;
         }
+        let path_group = !shape.items.iter().any(|v| matches!(v, ShapeItem::Rect { .. } | ShapeItem::GradientFill { .. }));
+        if !ancestors.is_empty() && !path_group {
+            self.tags.insert("vector_group_transform");
+            return;
+        }
+        let single_path = path_group
+            && shape.items.iter().filter(|v| matches!(v, ShapeItem::Path { .. })).count() == 1
+            && !shape.items.iter().any(|v| matches!(v, ShapeItem::Other { .. }));
+        let mut step = vector_path::Step::identity(std::array::from_fn(|i| offset[i] + shape.position.value[i]));
         if let Some(PropNode::Group(tr)) = owner.get("ADBE Vector Transform Group") {
             for e in tr.entries() {
                 let PropNode::Property(prop) = e.node else {
@@ -436,6 +451,18 @@ impl<'f, 'a> PreviewGroups<'f, 'a> {
                         shape.position.value[1] -= v[1];
                         true
                     }
+                    "ADBE Vector Scale" if path_group && v.len() == 2 && v.iter().all(|x| x.abs() <= 10000. && *x != 0.) => {
+                        step.scale = [v[0], v[1]];
+                        true
+                    }
+                    "ADBE Vector Rotation" if path_group && v.len() == 1 && v[0].abs() <= 36000. => {
+                        step.degrees = v[0];
+                        true
+                    }
+                    "ADBE Vector Group Opacity" if single_path && v.len() == 1 && (0.0..=100.).contains(&v[0]) => {
+                        step.opacity = v[0] / 100.;
+                        true
+                    }
                     "ADBE Vector Scale" => {
                         v.get(..2) == Some(&[100., 100.]) || rect_only && v.get(..2).is_some_and(|s| s.iter().all(|x| x.abs() <= 10000.))
                     }
@@ -455,12 +482,17 @@ impl<'f, 'a> PreviewGroups<'f, 'a> {
             *x += shift;
         }
         let offset = shape.position.value;
+        let mut chain = ancestors.to_vec();
+        if step.active() {
+            chain.push(step);
+        }
         if shape.items.iter().any(|i| matches!(i, ShapeItem::Path { .. } | ShapeItem::Rect { .. })) {
             if depth != 0 {
                 self.tags.insert("vector_subgroup_path");
             }
             self.shapes.push(shape);
             self.owners.push(owner);
+            self.transforms.push(chain.clone());
         }
         for e in contents.entries() {
             if e.match_name != "ADBE Vector Group" {
@@ -468,7 +500,7 @@ impl<'f, 'a> PreviewGroups<'f, 'a> {
             }
             self.tags.insert("vector_subgroup");
             if let PropNode::Group(child) = e.node {
-                self.visit(child, offset, depth + 1, left);
+                self.visit_with(child, offset, depth + 1, left, &chain);
             }
             if *left == 0 {
                 break;
@@ -478,7 +510,7 @@ impl<'f, 'a> PreviewGroups<'f, 'a> {
 }
 
 pub(super) fn preview_groups<'f, 'a>(layer: craft_aep::Layer<'f, 'a>) -> PreviewGroups<'f, 'a> {
-    let mut groups = PreviewGroups { shapes: vec![], owners: vec![], tags: Default::default() };
+    let mut groups = PreviewGroups::default();
     let mut left = 16;
     for i in 0..16 {
         let Some(owner) = group_at(layer, i) else {
@@ -600,20 +632,20 @@ fn vector_plate<'f, 'a>(
     delay: i32,
     literal: &mut super::literal::Inspection,
 ) -> Result<Content, R> {
-    let (groups, group, index) = if let Some((i, _)) = selected {
+    let (groups, group, index, transforms) = if let Some((i, _)) = selected {
         if !literal.fx_channels.contains("vector_base_geometry") {
             return Err(R::LayerLimit);
         }
         let selected = preview_groups(layer);
         let owner = *selected.owners.get(i).ok_or(R::Graph)?;
         literal.fx_channels.insert("vector_group_geometry");
-        (selected.shapes, owner, i)
+        (selected.shapes, owner, i, selected.transforms.get(i).ok_or(R::Graph)?.clone())
     } else {
         let groups = layer.shape_groups();
         if groups.len() != 1 {
             return Err(R::LayerLimit);
         }
-        (groups, group_at(layer, 0).ok_or(R::Graph)?, 0)
+        (groups, group_at(layer, 0).ok_or(R::Graph)?, 0, vec![])
     };
     let g = groups.get(index).ok_or(R::LayerLimit)?;
     if masks.len() >= 16
@@ -772,11 +804,18 @@ fn vector_plate<'f, 'a>(
             }
         }
     }
-    let (keys, extent) = if let Some(keys) = linked {
+    let (mut keys, extent) = if let Some(keys) = linked {
         keys
     } else {
         let times = if prop.is_animated() { vector_frames(prop, h.time_base.timescale, paths.len(), literal)? } else { vec![(0, false)] };
         bounded_contours(paths, times, delay, g.position.value, preview)?
+    };
+    let (extent, width, opacity) = if transforms.is_empty() {
+        (extent, width, 1.)
+    } else {
+        let projected = vector_path::project(&mut keys, &transforms, width)?;
+        literal.fx_channels.insert("vector_path_transform");
+        projected
     };
     literal.fx_channels.insert("vector_plate");
     if keys.len() > 1 {
@@ -785,7 +824,7 @@ fn vector_plate<'f, 'a>(
     if !masks.is_empty() {
         literal.fx_channels.insert("vector_layer_masks");
     }
-    masks.insert(0, super::masks::Mask { mode: "add", inverted: false, opacity: 1., feather: 0., expansion: 0., keys, edges: vec![] });
+    masks.insert(0, super::masks::Mask { mode: "add", inverted: false, opacity, feather: 0., expansion: 0., keys, edges: vec![] });
     Ok(Content::Rectangle { size: extent.map(|x| x * 2.), fill, stroke, width })
 }
 

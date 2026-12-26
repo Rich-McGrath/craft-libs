@@ -294,6 +294,10 @@ pub(super) fn append<'f, 'a>(p: &Project<'f, 'a>, comps: &graph::Index<'f, 'a>, 
     }
     let mut ids = comps.keys().copied().collect::<Vec<_>>();
     ids.sort_unstable();
+    // Bound source lookups and flattened contours independently. A
+    // multi-path preview consumes one source lookup regardless of how
+    // many contours it contributes. Keep the same output layer limit.
+    let mut sources = 64usize;
     let mut budget = 64usize;
     for cid in ids {
         let comp = &comps[&cid];
@@ -351,10 +355,11 @@ pub(super) fn append<'f, 'a>(p: &Project<'f, 'a>, comps: &graph::Index<'f, 'a>, 
             }
         }
         for (id, solid) in shapes.into_iter().filter(|(k, _)| !mattes.contains(k)) {
-            if budget == 0 || out.len() >= 64 {
+            if sources == 0 || budget == 0 || out.len() >= 64 {
+                report(out, "preview_limit");
                 return;
             }
-            budget -= 1;
+            sources -= 1;
             let target = Target { composition: cid, layer: id, channel: Channel::LayerOpacity };
             let Ok(routes) = graph::routes(comps, root, &target) else { continue };
             for (path, order) in routes {
