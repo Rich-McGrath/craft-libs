@@ -517,7 +517,11 @@ fn matte_track(keys: &[(i32, [f64; 2])], same_clock: bool, suffix: &str) -> Resu
 
 // All nested formulas share one lookup budget. A layer's position can
 // depend on its own scale, so include the channel in the active path.
+#[derive(Default)]
 struct MatteWalk {
+    // Per-expression only. Resolve a pair once even if its x and y channels
+    // are consumed separately. Never share results across source clocks.
+    resolved: std::collections::HashMap<(usize, bool, bool), Value>,
     visited: Vec<(u32, bool)>,
     remaining: usize,
 }
@@ -540,9 +544,46 @@ impl MatteWalk {
     }
 }
 
+fn static_ink_component(tail: &str, measure: impl FnOnce() -> Option<[f64; 4]>) -> Option<Value> {
+    let (args, rest) = tail.strip_prefix("sourceRectAtTime")?.trim_ascii_start().strip_prefix('(')?.split_once(')')?;
+    let mut args = args.split(',').map(str::trim_ascii);
+    let t = args.next()?;
+    if t.len() > 128
+        || !t.bytes().all(|c| c.is_ascii_alphanumeric() || b"_ .+-*/".contains(&c))
+        || !matches!(args.next(), None | Some("false" | "true" | "0" | "1"))
+        || args.next().is_some()
+    {
+        return None;
+    }
+    component(Value::Box(measure()?), rest.trim_ascii())
+}
+
+#[test]
+fn point_text_matte_uses_one_box_for_layer_time() {
+    let measure = || Some([-1., -4., 60., 10.]);
+    assert_eq!(static_ink_component("sourceRectAtTime(time - thisLayer.inPoint, false).width", measure), Some(scalar(60.)));
+    assert!(static_ink_component("sourceRectAtTime(call(),true).height", measure).is_none());
+    assert!(static_ink_component("sourceRectAtTime(0, false).foo", measure).is_none());
+}
+
 fn matte_source<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader, s: &str, walk: &mut MatteWalk) -> Result<Value, &'static str> {
     walk.read()?;
     if let Some((name, pick, tail)) = selector(s) {
+        if name.is_none() && pick.is_none() && tail.starts_with("sourceRectAtTime") && layer.header().is_some_and(|i| i.layer_type == LayerType::Text)
+        {
+            // A single stored point-text document has one measured box.
+            // Sampling time cannot change this partial-preview measurement.
+            let result = static_ink_component(tail, || super::super::measure_text(layer));
+            if let Some(v) = result {
+                return Ok(v);
+            }
+        }
+        if tail.starts_with("content(") {
+            if name.is_some() {
+                return Err("matte_shape_external_clock");
+            }
+            return matte_shape(p, layer, h, pick, tail);
+        }
         let tail = tail.strip_prefix("transform.").unwrap_or(tail);
         for (prefix, scale) in [("position", false), ("scale", true)] {
             if let Some(suffix) = tail.strip_prefix(prefix) {
@@ -562,8 +603,186 @@ fn matte_source<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeade
         } else if s.contains("position") {
             "matte_pos_leader_position"
         } else {
-            "matte_pos_leader_unknown"
+            matte_unknown(s)
         }),
+    }
+}
+
+// Match only actual contents by one-based index or stored display name.
+// Do not infer localized default names from the item's class or ordinal.
+fn content_path(mut s: &str) -> Result<(Vec<Pick<'_>>, &str), &'static str> {
+    let mut path = Vec::new();
+    while let Some(args) = s.strip_prefix("content") {
+        if path.len() >= 4 {
+            return Err("matte_shape_depth");
+        }
+        let (pick, rest) = argument(args).ok_or("matte_shape_selector")?;
+        path.push(pick);
+        s = rest.strip_prefix('.').ok_or("matte_shape_member")?;
+    }
+    if path.is_empty() {
+        return Err("matte_shape_selector");
+    }
+    Ok((path, s))
+}
+
+fn shape_field<'a>(kind: &str, tail: &'a str) -> Result<(&'static str, &'a str, bool), &'static str> {
+    let (field, rest) = tail.split_at(tail.find(['.', '[']).unwrap_or(tail.len()));
+    let (name, scalar) = match (kind, field) {
+        ("ADBE Vector Shape - Rect", "size") => ("ADBE Vector Rect Size", false),
+        ("ADBE Vector Shape - Rect", "position") => ("ADBE Vector Rect Position", false),
+        ("ADBE Vector Graphic - Stroke", "strokeWidth") => ("ADBE Vector Stroke Width", true),
+        ("ADBE Vector Group", "position") => ("ADBE Vector Position", false),
+        ("ADBE Vector Group", "anchorPoint") => ("ADBE Vector Anchor", false),
+        ("ADBE Vector Group", "scale") => ("ADBE Vector Scale", false),
+        ("ADBE Vector Group", "rotation") => ("ADBE Vector Rotation", true),
+        _ => return Err("matte_shape_member"),
+    };
+    let rest = rest.strip_prefix(".value").unwrap_or(rest);
+    if !rest.is_empty() && (scalar || !matches!(rest, ".x" | ".y" | "[0]" | "[1]")) {
+        return Err("matte_shape_component");
+    }
+    Ok((name, rest, scalar))
+}
+
+fn matte_shape<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader, pick: Option<Pick<'_>>, tail: &str) -> Result<Value, &'static str> {
+    let (path, mut member) = content_path(tail)?;
+    let (target, _) = owner(p, layer, h, None, pick).ok_or("matte_shape_owner")?;
+    let header = target.header().ok_or("matte_shape_header")?;
+    if header.layer_type != LayerType::Shape || header.is_three_d() {
+        return Err("matte_shape_type");
+    }
+    if header.stretch_den == 0 || u32::try_from(header.stretch).ok() != Some(header.stretch_den) {
+        return Err("matte_shape_clock");
+    }
+    let delay = crate::composition::graph::timing::ticks(header.start, h.time_base.timescale).map_err(|_| "matte_shape_clock")?;
+    let mut node = target.properties().ok_or("matte_shape_properties")?;
+    let mut kind = String::new();
+    for (depth, selector) in path.into_iter().enumerate() {
+        let key = if depth == 0 { "ADBE Root Vectors Group" } else { "ADBE Vectors Group" };
+        let Some(PropNode::Group(g)) = node.get(key) else {
+            return Err("matte_shape_contents");
+        };
+        let entries = g.entries();
+        if entries.len() > 128 {
+            return Err("matte_shape_count");
+        }
+        let mut found = None;
+        let mut unnamed = false;
+        for (index, entry) in entries.into_iter().enumerate() {
+            let PropNode::Group(child) = entry.node else {
+                return Err("matte_shape_structure");
+            };
+            let name = child.user_name();
+            unnamed |= name.is_none();
+            if selector.matches(index + 1, name.as_deref()) && found.replace((entry.match_name, child)).is_some() {
+                return Err("matte_shape_ambiguous");
+            }
+        }
+        (kind, node) = found.ok_or(match selector {
+            Pick::Index(_) => "matte_shape_index",
+            Pick::Name(_) if unnamed => "matte_shape_unnamed",
+            _ => "matte_shape_name",
+        })?;
+    }
+    if kind == "ADBE Vector Group" {
+        member = member.strip_prefix("transform.").ok_or("matte_shape_transform_member")?;
+        let Some(PropNode::Group(transform)) = node.get("ADBE Vector Transform Group") else {
+            return Err("matte_shape_transform");
+        };
+        node = transform;
+    }
+    let (name, suffix, one) = shape_field(&kind, member)?;
+    let Some(PropNode::Property(prop)) = node.get(name) else {
+        return Err("matte_shape_missing_property");
+    };
+    if prop.dims() != Some(if one { 1 } else { 2 }) {
+        return Err("matte_shape_dimensions");
+    }
+    if prop.is_animated() && prop.time_scale() != Some(h.time_base.timescale) {
+        return Err("matte_shape_key_clock");
+    }
+    if one {
+        let values = if prop.expression_enabled() == Some(true) {
+            let body = prop.expression().filter(|s| s.len() <= 4096).ok_or("matte_shape_scalar_formula")?;
+            let body = super::alias::expand(&body).ok_or("matte_shape_scalar_alias")?;
+            let (r, "") = reference(body.trim_ascii().trim_end_matches(';').trim_ascii_end()).ok_or("matte_shape_scalar_formula")? else {
+                return Err("matte_shape_scalar_formula");
+            };
+            super::read(p, target, h, r).ok_or("matte_shape_scalar_control")?
+        } else if prop.is_animated() {
+            let mut samples = curves::keys(prop, |v| v.first().copied()).ok_or("matte_shape_scalar_keys")?;
+            for (t, _) in &mut samples {
+                *t = t.checked_add(delay).ok_or("matte_shape_clock")?;
+            }
+            samples
+        } else {
+            vec![(0, prop.static_value().and_then(|v| v.first().copied()).ok_or("matte_shape_scalar_value")?)]
+        };
+        if values.is_empty()
+            || values.len() > 512
+            || values.windows(2).any(|w| w[0].0 >= w[1].0)
+            || values.iter().any(|(_, v)| !v.is_finite() || v.abs() > 100_000. || (name == "ADBE Vector Stroke Width" && *v < 0.))
+        {
+            return Err("matte_shape_scalar_bounds");
+        }
+        return Ok(Value::Scalar(values));
+    }
+    let xy = |v: &[f64]| Some([*v.first()?, *v.get(1)?]);
+    let mut keys = if prop.is_animated() { curves::keys(prop, xy).ok_or("matte_shape_keys")? } else { vec![] };
+    shift_position(&mut keys, delay)?;
+    let base = if prop.is_animated() {
+        keys.first().ok_or("matte_shape_empty")?.1
+    } else {
+        prop.static_value().and_then(|v| xy(&v)).ok_or("matte_shape_base")?
+    };
+    if prop.expression_enabled() == Some(true) {
+        // shape_vector only uses the ordinary typed readers, with no
+        // route back to this content resolver or the matte walk.
+        keys = super::shape_vector(p, target, h, prop, base, delay, &keys).ok_or("matte_shape_formula")?;
+    } else if keys.is_empty() {
+        keys.push((0, base));
+    }
+    if name == "ADBE Vector Rect Size" && keys.iter().any(|k| k.1.iter().any(|n| !(0.0..=16384.).contains(n))) {
+        return Err("matte_shape_size");
+    }
+    matte_track(&keys, true, suffix)
+}
+
+#[test]
+fn matte_shape_selectors_require_literal_members_and_bounded_depth() -> Result<(), &'static str> {
+    let (path, tail) = content_path("content('Box').content(2).size.value[0]")?;
+    assert_eq!(path, [Pick::Name("Box"), Pick::Index(2)]);
+    assert_eq!(shape_field("ADBE Vector Shape - Rect", tail)?, ("ADBE Vector Rect Size", "[0]", false));
+    assert_eq!(shape_field("ADBE Vector Graphic - Stroke", "strokeWidth.value")?, ("ADBE Vector Stroke Width", "", true));
+    assert!(shape_field("ADBE Vector Group", "position.valueAtTime(0)").is_err());
+    assert!(shape_field("ADBE Vector Shape - Rect", "strokeWidth").is_err());
+    assert!(content_path("content(index).position").is_err());
+    assert!(content_path("content(1).content(2).content(3).content(4).content(5).size").is_err());
+    Ok(())
+}
+
+// Categorize an unsupported term without exposing any source or selector text.
+fn matte_unknown(s: &str) -> &'static str {
+    let Some((_, _, tail)) = selector(s) else {
+        return "matte_selector_dynamic";
+    };
+    let tail = tail.strip_prefix("transform.").unwrap_or(tail);
+    match tail.split(['.', '(', '[']).next().unwrap_or_default() {
+        "width" | "height" => "matte_extent",
+        "anchorPoint" => "matte_anchor_expr",
+        "source" | "sourceText" | "text" => "matte_source_property",
+        "opacity" | "rotation" => "matte_scalar_transform",
+        "inPoint" | "outPoint" | "startTime" | "time" | "timeRemap" => "matte_time",
+        "index" => "matte_index",
+        "toComp" | "fromComp" | "toWorld" | "fromWorld" => "matte_space_transform",
+        "parent" => "matte_parent_selector",
+        "content" => "matte_shape_property",
+        "Math" | "linear" | "ease" | "clamp" | "length" | "wiggle" => "matte_builtin",
+        "thisComp" | "comp" => "matte_comp_reference",
+        _ if tail.contains('(') => "matte_unknown_call",
+        _ if tail.contains('.') => "matte_unknown_member",
+        _ => "matte_unknown_identifier",
     }
 }
 
@@ -607,7 +826,18 @@ fn matte_channel<'f, 'a>(
     if info.is_three_d() || !matches!(info.layer_type, LayerType::Av | LayerType::Shape | LayerType::Text) {
         return Err("matte_pos_dimension");
     }
-    walk.enter(info.id, scale, |walk| matte_target(p, target, &src, (same, suffix, scale), walk))
+    let key = (std::ptr::from_ref(target.chunk().as_chunk().ok_or("matte_pos_target")?).addr(), scale, same);
+    let value = if let Some(value) = walk.resolved.get(&key) {
+        value.clone()
+    } else {
+        let value = walk.enter(info.id, scale, |walk| matte_target(p, target, &src, (same, "", scale), walk))?;
+        if walk.resolved.len() >= 16 {
+            return Err("matte_channel_budget");
+        }
+        walk.resolved.insert(key, value.clone());
+        value
+    };
+    component(value, suffix.strip_prefix(".value").unwrap_or(suffix)).ok_or(if scale { "matte_scale_component" } else { "matte_pos_component" })
 }
 
 fn matte_target<'f, 'a>(
@@ -740,7 +970,7 @@ fn matte_target<'f, 'a>(
 
 #[test]
 fn matte_walk_bounds_shared_references_and_separates_scale_from_position() -> Result<(), &'static str> {
-    let mut walk = MatteWalk { visited: vec![], remaining: 16 };
+    let mut walk = MatteWalk { remaining: 16, ..Default::default() };
     let result = walk.enter(1, false, |walk| walk.enter(1, true, |walk| walk.enter(2, false, |walk| walk.enter(1, false, |_| Ok(())))));
     assert_eq!(result, Err("matte_ref_cycle"));
     assert!(walk.visited.is_empty());
@@ -870,7 +1100,7 @@ pub(in crate::composition) fn matte_position<'f, 'a>(
         return None;
     }
     let body = super::alias::expand(src)?;
-    let mut walk = MatteWalk { visited: Vec::new(), remaining: 16 };
+    let mut walk = MatteWalk { remaining: 64, ..Default::default() };
     let mut eval = Eval {
         bindings: vec![("value".into(), pair(base))],
         budget: 64,

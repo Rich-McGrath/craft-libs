@@ -31,7 +31,7 @@ fn local_extent([w, h]: [f64; 2], short_side: f64) -> &'static str {
 }
 
 fn report_vector_loss(l: &Layer, out: &mut [(Vec<usize>, Layer)], short_side: f64) {
-    for &reason in l.matte_omissions().iter().take(32) {
+    for &reason in l.matte_omissions().iter().rev().take(48) {
         report(out, reason);
     }
     let rect = l.literal.fx_channels.contains("vector_rect_preview");
@@ -834,7 +834,9 @@ pub(super) fn append<'f, 'a>(p: &Project<'f, 'a>, comps: &graph::Index<'f, 'a>, 
                     let projected_rect = l.literal.fx_channels.contains("vector_rect_preview")
                         && l.masks.len() > 1
                         && !l.omitted_matte()
-                        && l.masks[1..].iter().all(|m| !m.keys.is_empty() && matches!(m.mode, "intersect" | "subtract" | "add" | "subtractpair"));
+                        && l.masks[1..].iter().all(|m| {
+                            !m.keys.is_empty() && matches!(m.mode, "intersect" | "subtract" | "add" | "subtractpair" | "pairadd" | "pairmatte")
+                        });
                     if projected_rect {
                         l.literal.fx_channels.insert("vector_rect_matted");
                     }
