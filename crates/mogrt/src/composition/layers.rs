@@ -1075,6 +1075,71 @@ fn grid_anchor_uses_source_size_and_retains_offsets() {
     assert_eq!(grid_anchor(&[0.], size), None);
 }
 
+// Recover an explicit transform on a shape receiver through the same
+// bounded sibling lookups as its matte. Never override keyed channels or
+// replace independently timed position axes with an estimated pair.
+fn receiver_transform<'f, 'a>(
+    project: &Project<'f, 'a>,
+    layer: craft_aep::Layer<'f, 'a>,
+    h: &CompHeader,
+    tr: &craft_aep::Transform,
+    literal: &mut super::literal::Inspection,
+) {
+    let Some(props) = layer.properties() else {
+        return;
+    };
+    let split = ["ADBE Position_0", "ADBE Position_1"].iter().any(|name| props.find(&["ADBE Transform Group", name]).is_some());
+    for (scale, name, channel) in [(false, "ADBE Position", tr.position), (true, "ADBE Scale", tr.scale_percent)] {
+        if (if scale { !literal.scale.is_empty() } else { split || !literal.position.is_empty() })
+            || !matches!(channel.source, ValueSource::Default | ValueSource::Stored)
+        {
+            continue;
+        }
+        let Some(PropNode::Property(prop)) = props.find(&["ADBE Transform Group", name]) else {
+            continue;
+        };
+        if prop.is_animated() || prop.expression_enabled() != Some(true) || !matches!(prop.dims(), Some(2 | 3)) {
+            continue;
+        }
+        let base = [channel.value[0], channel.value[1]];
+        match super::controllers::vector_expr::rectangle_formula(project, layer, h, prop, base, &[]) {
+            Ok(keys) if valid_receiver_track(&keys, scale) => {
+                if scale {
+                    literal.scale = keys;
+                    literal.projected |= 16;
+                    literal.fx_channels.insert("rect_receiver_scale");
+                } else {
+                    literal.position = keys;
+                    literal.projected |= 8;
+                    literal.fx_channels.insert("rect_receiver_position");
+                }
+            }
+            result => {
+                literal.fx_channels.insert(if scale { "rect_receiver_scale_blocked" } else { "rect_receiver_position_blocked" });
+                literal.fx_channels.insert(result.err().unwrap_or("rect_receiver_range"));
+            }
+        }
+    }
+}
+
+fn valid_receiver_track(track: &[(i32, [f64; 2])], scale: bool) -> bool {
+    (1..=512).contains(&track.len())
+        // A scale crossing zero between keys cannot be inverted when
+        // projecting the source matte into receiver-local coordinates.
+        && track.windows(2).all(|k| k[0].0 < k[1].0 && (!scale || (0..2).all(|i| k[0].1[i] * k[1].1[i] > 0.)))
+        && track.iter().all(|(_, v)| v.iter().all(|n| if scale { (0.01..=1000.).contains(&n.abs()) } else { n.abs() <= 100000. }))
+}
+
+#[test]
+fn rectangle_receiver_preserves_finite_nonzero_transforms() {
+    assert!(valid_receiver_track(&[(0, [0., 0.]), (10, [100., 50.])], false));
+    assert!(valid_receiver_track(&[(0, [-60., 50.])], true));
+    assert!(!valid_receiver_track(&[(0, [0., 50.])], true));
+    assert!(!valid_receiver_track(&[(0, [-25., 50.]), (5, [25., 50.])], true));
+    assert!(!valid_receiver_track(&[(0, [f64::NAN, 1.])], false));
+    assert!(!valid_receiver_track(&[(0, [1.; 2]), (0, [2.; 2])], false));
+}
+
 pub(super) fn convert(
     project: &Project<'_, '_>,
     layer: craft_aep::Layer<'_, '_>,
@@ -1149,6 +1214,9 @@ pub(super) fn convert(
     })?;
     if partial {
         super::controllers::apply(project, layer, comp, &mut literal, false);
+        if h.layer_type == LayerType::Shape && shape_group.is_some() && layer.track_matte().is_some() {
+            receiver_transform(project, layer, comp, &tr, &mut literal);
+        }
     }
     literal.grid = grid;
     if grid.is_some() {

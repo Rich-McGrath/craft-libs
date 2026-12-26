@@ -441,6 +441,9 @@ pub(super) fn append<'f, 'a>(p: &Project<'f, 'a>, comps: &graph::Index<'f, 'a>, 
                 shapes.push((h.id, true));
             }
         }
+        if shapes.iter().any(|(id, solid)| !solid && mattes.contains(id)) {
+            report(out, "vector_enabled_matte_source");
+        }
         for (id, solid) in shapes.into_iter().filter(|(k, _)| !mattes.contains(k)) {
             if sources == 0 || budget == 0 || out.len() >= 64 {
                 report(out, "preview_limit");

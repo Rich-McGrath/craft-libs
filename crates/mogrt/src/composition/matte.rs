@@ -27,6 +27,51 @@ fn parent_hint(code: &str) -> &'static str {
     }
 }
 
+fn rectangle_midpoint(layer: &mut Layer, h: &CompHeader, resolved: bool) {
+    if !layer.literal.fx_channels.contains("vector_rect_preview") {
+        return;
+    }
+    let Some(mask) = layer.masks.first() else {
+        return;
+    };
+    let at = (h.duration_units / 2) as i32;
+    let Some(points) = super::masks::interpolate(&mask.keys, at, |a, b, u| a.iter().zip(b).map(|(a, b)| super::masks::mix(a, b, u)).collect()) else {
+        return;
+    };
+    let [a, b, c, _] = points.as_slice() else {
+        return;
+    };
+    let w = (b[0] - a[0]).hypot(b[1] - a[1]);
+    let height = (c[0] - b[0]).hypot(c[1] - b[1]);
+    let alpha = sample(&layer.opacities, layer.opacity, at, |a, b, u| a + (b - a) * u);
+    let tag = if w.min(height) < 0.01 {
+        "rect_mid_collapsed"
+    } else if w.max(height) <= f64::from(h.width.min(h.height)) / 8. && w.min(height) >= w.max(height) * 0.9 {
+        "rect_mid_small_square"
+    } else if w.max(height) >= 4. * w.min(height) {
+        "rect_mid_strip"
+    } else {
+        "rect_mid_plate"
+    };
+    let paint = match &layer.content {
+        Content::Rectangle { fill, .. } if fill[3] > 0. => "rect_mid_fill",
+        _ => "rect_mid_outline",
+    };
+    let tags = &mut layer.literal.fx_channels;
+    tags.insert(tag);
+    tags.insert(paint);
+    tags.insert(if alpha <= 0. {
+        "rect_mid_layer_hidden"
+    } else if mask.sample_edges(at).0 <= 0. {
+        "rect_mid_group_hidden"
+    } else {
+        "rect_mid_painted"
+    });
+    if !resolved {
+        tags.insert(if paint == "rect_mid_fill" { "rect_retry_fill" } else { "rect_retry_outline" });
+    }
+}
+
 pub(super) fn apply<'f, 'a>(
     p: &Project<'f, 'a>,
     comp: &Comp<'f, 'a>,
@@ -71,6 +116,7 @@ pub(super) fn apply<'f, 'a>(
         tags
     };
     for l in out {
+        rectangle_midpoint(l, h, resolve_matte);
         let projected = rect.as_mut().and_then(|r| {
             if r.omitted.contains(&"matte_nested_ink_bounds") && (!r.inverted || !l.literal.fx_channels.contains("vector_rect_preview")) {
                 l.matte_loss.insert(0, if !r.inverted { "alpha_ink_mode" } else { "alpha_ink_receiver" });
