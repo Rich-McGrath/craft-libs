@@ -146,7 +146,15 @@ pub(super) fn apply<'f, 'a>(
     let Some(f) = field(&params, "0008") else { return Ok(()) };
     let mut tags = vec![];
     let keys = if let Some(s) = f.stored() {
-        controllers::transform_percent(p, source, h, s, delay, l, &mut tags)
+        if let Some(condition) = controllers::opacity_gate(p, source, h, s, 0) {
+            l.literal.fx_channels.insert(if condition.1 { "shape_switch_on" } else { "shape_switch_off" });
+            if !l.literal.switches.contains(&condition) {
+                l.literal.switches.push(condition);
+            }
+            Some(vec![(0, 100.)])
+        } else {
+            controllers::transform_percent(p, source, h, s, delay, l, &mut tags)
+        }
     } else if let Some(V::Number(v)) = f.value() {
         Some(vec![(0, v)])
     } else {

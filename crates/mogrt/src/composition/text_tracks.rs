@@ -57,7 +57,7 @@ fn add_controls(result: &mut HashMap<String, Target>, links: &HashMap<String, Ta
         }
         let valid = match t.channel {
             Channel::Text => true,
-            Channel::FillSource { .. } => false,
+            Channel::FillSource { .. } | Channel::CheckboxSource { .. } => false,
             Channel::Rotation => l.rotations.is_empty() && l.literal.rotation.is_none(),
             Channel::LayerOpacity => l.opacities.is_empty() && l.literal.opacity.is_none(),
             Channel::Color | Channel::Only | Channel::Opacity | Channel::ShadowDistance | Channel::ShadowSoftness => {
@@ -75,7 +75,7 @@ fn add_controls(result: &mut HashMap<String, Target>, links: &HashMap<String, Ta
 // Resolve published channels independently of unrelated effects.
 // T1 supplies both text and unrelated effect controls. Native27 supplies a
 // text binding across a composition boundary.
-fn linked(project: &craft_aep::Project<'_, '_>, source: &crate::Template, style_only: bool) -> Option<HashMap<String, Target>> {
+pub(super) fn linked(project: &craft_aep::Project<'_, '_>, source: &crate::Template, style_only: bool) -> Option<HashMap<String, Target>> {
     let (root, _) = graph::index(project, source)?;
     let item = project.all_items().into_iter().find(|i| i.id() == Some(root) && i.comp().is_some())?;
     match super::bindings::read(item.chunk(), source, true) {
@@ -95,7 +95,7 @@ fn matching<'a>(links: Option<&'a HashMap<String, Target>>, fields: &HashMap<&st
     fields.get(text).copied()
 }
 
-const LIMITS: craft_aep::Limits = craft_aep::Limits { max_depth: 48, max_chunks: 100_000 };
+pub(super) const LIMITS: craft_aep::Limits = craft_aep::Limits { max_depth: 48, max_chunks: 100_000 };
 
 /// Published source-text paths with a unique text-layer destination. The
 /// layer can be a hidden controller. No source values or render guarantee.

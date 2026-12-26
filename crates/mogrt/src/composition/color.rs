@@ -260,8 +260,12 @@ enum Filter {
     Tritone(Paint, Paint, Paint, f32),
 }
 
-fn mid_weight([r, g, b, _]: Color) -> f32 {
-    let y = if r == g && g == b { r } else { (0.299 * r + 0.587 * g + 0.114 * b).clamp(0., 1.) };
+fn luma([r, g, b, _]: Color) -> f32 {
+    if r == g && g == b { r } else { (0.299 * r + 0.587 * g + 0.114 * b).clamp(0., 1.) }
+}
+
+fn mid_weight(color: Color) -> f32 {
+    let y = luma(color);
     1. - (2. * y - 1.).abs()
 }
 fn mix(a: Paint, b: Paint, w: f32) -> Paint {
@@ -276,12 +280,46 @@ fn mix(a: Paint, b: Paint, w: f32) -> Paint {
 }
 
 impl Filter {
+    // Encoded RGB and luma vary linearly between shape stops. Tritone is
+    // piecewise linear with a break at half luma. Transforming endpoints
+    // alone drops the middle palette color on black-to-white gradients.
+    fn map_stops(&self, stops: &mut literal::GradientStops) {
+        if let Self::Tritone(_, mid, _, w) = *self
+            && w > 0.
+            && stops.len() < 64
+        {
+            let mut mapped = Vec::with_capacity(stops.len());
+            for pair in stops.windows(2) {
+                let ((p, a), (q, b)) = (pair[0], pair[1]);
+                mapped.push((p, self.apply((a, None)).0));
+                let (lo, hi) = (luma(a), luma(b));
+                if p < q && lo.min(hi) < 0.5 && lo.max(hi) > 0.5 {
+                    let u = (0.5 - lo) / (hi - lo);
+                    let at = p + (q - p) * f64::from(u);
+                    let src = std::array::from_fn(|i| a[i] * (1. - u) + b[i] * u);
+                    mapped.push((at, mix((src, None), mid, w).0));
+                }
+            }
+            // Keep every authored stop if extra breaks would exceed the
+            // native renderer's stop budget. Alpha tracks stay independent.
+            if let Some(&(p, c)) = stops.last()
+                && mapped.len() < 64
+            {
+                mapped.push((p, self.apply((c, None)).0));
+                *stops = mapped;
+                return;
+            }
+        }
+        for (_, c) in stops {
+            *c = self.apply((*c, None)).0;
+        }
+    }
+
     fn apply(&self, src: Paint) -> Paint {
         match *self {
             Self::Fill(col, w) => mix(src, col, w),
             Self::Tritone(dark, mid, light, w) => {
-                let [r, g, b, _] = src.0;
-                let y = if r == g && g == b { r } else { (0.299 * r + 0.587 * g + 0.114 * b).clamp(0., 1.) };
+                let y = luma(src.0);
                 let (a, b, t) = if y < 0.5 { (dark, mid, y * 2.) } else { (mid, light, y * 2. - 1.) };
                 mix(src, mix(a, b, t), w)
             }
@@ -941,9 +979,7 @@ pub(in super::super) fn project<'f, 'a>(
                         }
                         *stroke = f.apply((*stroke, None)).0;
                         if let Some(grad) = &mut item.literal.vector_gradient {
-                            for (_, c) in &mut grad.3 {
-                                *c = f.apply((*c, None)).0;
-                            }
+                            f.map_stops(&mut grad.3);
                         }
                         "tritone_preview"
                     }
@@ -1037,6 +1073,20 @@ pub(in super::super) fn project<'f, 'a>(
 #[cfg(test)]
 mod tests {
     use super::{Filter, literal_color, mid_weight};
+    #[test]
+    fn tritone_preserves_midtones_on_rising_and_falling_gradient_segments() {
+        let f = Filter::Tritone(([0., 0., 1., 1.], None), ([1.; 4], None), ([1., 0., 0., 1.], None), 0.5);
+        let mut stops = vec![(0., [0.; 4]), (0.25, [1.; 4]), (1., [0.; 4])];
+        f.map_stops(&mut stops);
+        assert_eq!(stops.len(), 5);
+        assert_eq!(stops[1], (0.125, [0.75, 0.75, 0.75, 0.5]));
+        assert_eq!(stops[3], (0.625, stops[1].1));
+        let mut dense = (0..63).map(|i| (i as f64 / 62., [(i % 2) as f32; 4])).collect();
+        f.map_stops(&mut dense);
+        assert_eq!(dense.len(), 63);
+        assert_eq!(dense[0].1, [0., 0., 0.5, 0.]);
+    }
+
     #[test]
     fn tritone_preserves_alpha_and_mixes_original() {
         assert_eq!(mid_weight([0.25; 4]), 0.5);

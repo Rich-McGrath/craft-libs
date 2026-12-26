@@ -19,8 +19,8 @@ mod literal;
 pub mod masks;
 mod matte;
 mod metrics;
-pub use metrics::graphic_tracks_with_metrics;
 use metrics::measure_text;
+pub use metrics::{graphic_tracks_with_metrics, graphic_tracks_with_switches};
 
 use crate::{IssueCode, Kind, Project, ReadReport, Role, Value};
 use std::collections::HashMap;
@@ -36,6 +36,9 @@ pub enum Channel {
     LayerOpacity,
     ShadowDistance,
     ShadowSoftness,
+    CheckboxSource {
+        effect: usize,
+    },
     /// Partial projection. Address a published color property by exact effect slot and parameter.
     FillSource {
         effect: usize,

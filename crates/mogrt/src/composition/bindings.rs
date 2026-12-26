@@ -29,6 +29,9 @@ fn channel(bytes: &[u8]) -> Option<Channel> {
         (2, ("ADBE Text Properties", GROUP), ("ADBE Text Document", GROUP)) => Some(Channel::Text),
         (2, ("ADBE Transform Group", GROUP), ("ADBE Opacity", GROUP)) => Some(Channel::LayerOpacity),
         (2, ("ADBE Transform Group", GROUP), ("ADBE Rotate Z", GROUP)) => Some(Channel::Rotation),
+        (3, ("ADBE Effect Parade", GROUP), ("ADBE Checkbox Control", slot)) if slot < 128 && part("2")? == ("ADBE Checkbox Control-0001", 1) => {
+            Some(Channel::CheckboxSource { effect: slot as usize })
+        }
         (3, ("ADBE Effect Parade", GROUP), (name, slot))
             if slot < 128 && matches!(name, "ADBE Color Control" | "ADBE Fill" | "ADBE Tritone" | "ADBE Ramp") =>
         {
@@ -82,7 +85,7 @@ fn compatible(role: &Role, channel: Channel) -> bool {
         (Channel::Text, Value::Text(_))
             | (Channel::LayerOpacity | Channel::Rotation, Value::Slider { .. })
             | (Channel::Color | Channel::FillSource { .. }, Value::Rgba(_))
-            | (Channel::Only, Value::Checkbox(_))
+            | (Channel::Only | Channel::CheckboxSource { .. }, Value::Checkbox(_))
             | (Channel::Opacity, Value::Slider { min: Some(0.), max: Some(100.), .. })
     )
 }
@@ -149,7 +152,7 @@ pub(super) fn read(file: Node<'_, '_>, source: &Template, partial: bool) -> Resu
                 return Ok(None);
             }
             let t = dest?;
-            if !partial && matches!(t.channel, Channel::FillSource { .. }) {
+            if !partial && matches!(t.channel, Channel::FillSource { .. } | Channel::CheckboxSource { .. }) {
                 return Err(R::PanelPath);
             }
             if targets.get(&t) != Some(&1) {
@@ -184,6 +187,9 @@ mod tests {
     fn color_controls_retain_effect_slot_and_reject_mismatched_parameter() {
         let src = r#"{"0":{"matchName":"ADBE Effect Parade","index":4294967295},"1":{"matchName":"ADBE Color Control","index":4},"2":{"matchName":"ADBE Color Control-0001","index":1}}"#;
         assert_eq!(channel(src.as_bytes()), Some(Channel::FillSource { effect: 4, parameter: 1 }));
+        let gate = src.replace("Color Control", "Checkbox Control");
+        assert_eq!(channel(gate.as_bytes()), Some(Channel::CheckboxSource { effect: 4 }));
+        assert_eq!(channel(gate.replace("0001", "0002").as_bytes()), None);
         let tritone = src.replace("Color Control", "Tritone");
         assert_eq!(channel(tritone.as_bytes()), Some(Channel::FillSource { effect: 4, parameter: 1 }));
         assert_eq!(channel(tritone.replace("0001", "0002").as_bytes()), None);

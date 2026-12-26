@@ -65,3 +65,42 @@ impl super::Layer {
         self.literal.width_response
     }
 }
+
+type Switches = std::collections::HashMap<(u32, u32, usize), String>;
+thread_local! {
+    static SWITCHES:RefCell<Option<Switches>>=const{RefCell::new(None)};
+}
+struct RestoreSwitches(Option<Switches>);
+impl Drop for RestoreSwitches {
+    fn drop(&mut self) {
+        SWITCHES.set(self.0.take());
+    }
+}
+pub(super) fn switch_id(key: (u32, u32, usize)) -> Option<String> {
+    SWITCHES.with_borrow(|s| s.as_ref()?.get(&key).cloned())
+}
+/// Opt in to isolated binary opacity gates. Callers must apply all returned
+/// visibility conditions in addition to the projected layer opacity.
+pub fn graphic_tracks_with_switches(report: &ReadReport, measure: Measure) -> Option<Composition> {
+    let source = &report.template;
+    let super::Project::Aep { bytes, .. } = source.project.as_ref()? else { return None };
+    if bytes.len() > 16 << 20 {
+        return None;
+    }
+    let file = craft_aep::parse_with_limits(bytes, super::text_tracks::LIMITS).ok()?;
+    let project = craft_aep::Project::new(&file)?;
+    let mut ids = Switches::new();
+    for (id, target) in super::text_tracks::linked(&project, source, false).unwrap_or_default() {
+        if let super::Channel::CheckboxSource { effect } = target.channel {
+            ids.insert((target.composition, target.layer, effect), id);
+        }
+    }
+    let _scope = RestoreSwitches(SWITCHES.replace(Some(ids)));
+    graphic_tracks_with_metrics(report, measure)
+}
+impl super::Layer {
+    /// Every pair is a published checkbox ID and its required state.
+    pub fn visibility_conditions(&self) -> &[(String, bool)] {
+        &self.literal.switches
+    }
+}

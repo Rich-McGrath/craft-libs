@@ -171,10 +171,85 @@ fn active_effects(layer: craft_aep::Layer<'_, '_>) -> bool {
 struct PlateMotion {
     path: Vec<craft_aep::PathVertex>,
     outline: Option<f64>,
+    // Before the layer anchor is applied, the rectangle's own offset
+    // is in the group's coordinate system. It is not part of the pivot.
+    local_position: XY,
+    transform: Option<PlateTransform>,
     opacity: Vec<(i32, f64)>,
     sizes: super::formula::Motion,
     group: super::formula::Motion,
     offset: super::formula::Motion,
+}
+
+#[derive(Clone, Default)]
+struct PlateTransform {
+    anchor: super::formula::Motion,
+    scale: super::formula::Motion,
+    rotation: f64,
+}
+
+impl PlateMotion {
+    fn transform_point(&self, point: XY, center: XY, t: i32) -> XY {
+        let Some(tr) = &self.transform else { return point };
+        let delta = sample(&self.group, [0.; 2], t, pair);
+        let anchor = sample(&tr.anchor, [0.; 2], t, pair);
+        let scale = sample(&tr.scale, [100.; 2], t, pair);
+        let pivot: XY = std::array::from_fn(|i| center[i] - self.local_position[i] + delta[i]);
+        let local = std::array::from_fn(|i| (point[i] - pivot[i] - anchor[i]) * scale[i] / 100.);
+        let rotated = turn(local, tr.rotation);
+        std::array::from_fn(|i| pivot[i] + rotated[i])
+    }
+}
+
+fn plate_transform<'f, 'a>(h: &CompHeader, delay: i32, group: craft_aep::PropGroup<'f, 'a>) -> Result<Option<PlateTransform>, &'static str> {
+    use craft_aep::PropNode;
+    let vector = |name, limit: f64, reason| -> Result<super::formula::Motion, &'static str> {
+        let Some(node) = group.get(name) else { return Ok(vec![]) };
+        let PropNode::Property(prop) = node else { return Err(reason) };
+        if !matches!(prop.dims(), Some(2 | 3)) {
+            return Err(reason);
+        }
+        let xy = |v: &[f64]| Some([*v.first()?, *v.get(1)?]);
+        let mut keys = if prop.is_animated() {
+            if prop.time_scale() != Some(h.time_base.timescale) {
+                return Err(reason);
+            }
+            let mut values = super::curves::keys(prop, xy).ok_or(reason)?;
+            for (t, _) in &mut values {
+                *t = t.checked_add(delay).ok_or(reason)?;
+            }
+            values
+        } else {
+            vec![]
+        };
+        let base = if prop.is_animated() { keys.first().ok_or(reason)?.1 } else { prop.static_value().and_then(|v| xy(&v)).ok_or(reason)? };
+        if keys.is_empty() {
+            keys.push((0, base));
+        }
+        if !valid_matte_position(&keys) || keys.iter().any(|(_, v)| v.iter().any(|n| n.abs() > limit)) {
+            return Err(reason);
+        }
+        Ok(keys)
+    };
+    let fixed = |name| -> Option<f64> {
+        match group.get(name) {
+            None => Some(0.),
+            Some(PropNode::Property(v)) if !v.is_animated() && v.expression_enabled() != Some(true) => {
+                v.static_value()?.first().copied().filter(|n| n.abs() <= 100_000.)
+            }
+            _ => None,
+        }
+    };
+    if fixed("ADBE Vector Skew") != Some(0.) {
+        return Err("matte_group_skew_blocked");
+    }
+    let rotation = fixed("ADBE Vector Rotation").ok_or("matte_group_rotation_blocked")?;
+    let scale = vector("ADBE Vector Scale", 1000., "matte_group_scale_blocked")?;
+    let anchor = vector("ADBE Vector Anchor", 100_000., "matte_group_anchor_blocked")?;
+    if rotation == 0. && scale.iter().all(|k| k.1 == [100.; 2]) && anchor.iter().all(|k| k.1 == [0.; 2]) {
+        return Ok(None);
+    }
+    Ok(Some(PlateTransform { anchor, scale, rotation }))
 }
 fn vector_curve<'f, 'a>(
     node: Option<craft_aep::PropNode<'f, 'a>>,
@@ -278,6 +353,24 @@ fn plates<'f, 'a>(
             if shape.position.source == ValueSource::Keyframed && !motion.group.is_empty() {
                 shape.position.source = ValueSource::Stored;
             }
+            // Keep stored geometry as a unit when an expression can change
+            // the pivot independently of the unresolved rectangle bounds.
+            if !transform.entries().iter().any(|e| matches!(e.node,PropNode::Property(p) if p.expression_enabled()==Some(true))) {
+                match plate_transform(h, delay, transform) {
+                    Ok(Some(tr)) => {
+                        if !omitted.contains(&"matte_group_transform_projected") {
+                            omitted.push("matte_group_transform_projected");
+                        }
+                        motion.transform = Some(tr);
+                    }
+                    Ok(None) => (),
+                    Err(tag) => {
+                        if !omitted.contains(&tag) {
+                            omitted.push(tag);
+                        }
+                    }
+                }
+            }
             if let Some(PropNode::Property(prop)) = transform.get("ADBE Vector Group Opacity") {
                 if let Some(track) = super::controllers::group_opacity(project, l, h, prop, delay, omitted) {
                     motion.opacity = track;
@@ -290,7 +383,9 @@ fn plates<'f, 'a>(
                     && (prop.is_animated() || prop.expression_enabled() == Some(true))
                 {
                     let tag = match e.match_name.as_str() {
+                        "ADBE Vector Scale" | "ADBE Vector Anchor" if motion.transform.is_some() => continue,
                         "ADBE Vector Scale" => "group_scale_motion",
+                        "ADBE Vector Anchor" => "group_anchor_motion",
                         "ADBE Vector Rotation" => "group_rotation_motion",
                         "ADBE Vector Group Opacity" => "group_opacity_motion",
                         "ADBE Vector Position" => continue,
@@ -303,6 +398,7 @@ fn plates<'f, 'a>(
             }
             if transform.entries().iter().any(|e| match e.match_name.as_str() {
                 "ADBE Vector Position" => false,
+                "ADBE Vector Scale" | "ADBE Vector Anchor" | "ADBE Vector Rotation" if motion.transform.is_some() => false,
                 "ADBE Vector Group Opacity" => motion.opacity.is_empty(),
                 _ => true,
             }) {
@@ -349,6 +445,7 @@ fn plates<'f, 'a>(
         *stage = "plate_rect_structure";
         let Some(craft_aep::ShapeItem::Rect { size: Some(size), .. }) = shape.items.first_mut() else { return None };
         let Some(craft_aep::ShapeDetail::RectPosition { position, .. }) = shape.details.first_mut() else { return None };
+        motion.local_position = position.value;
         *stage = "plate_rect_size";
         motion.sizes = vector_curve(rect.get("ADBE Vector Rect Size"), size.value, (project, l), h, delay, omitted, "size_expression")?;
         *stage = "plate_rect_offset";
@@ -1313,6 +1410,11 @@ impl Rectangle {
             for (t, _) in m.sizes.iter().chain(&m.group).chain(&m.offset) {
                 add(*t)?;
             }
+            if let Some(tr) = &m.transform {
+                for (t, _) in tr.scale.iter().chain(&tr.anchor) {
+                    add(*t)?;
+                }
+            }
         }
         if let Some((d, child)) = self.active_child() {
             child.times(delay.checked_add(*d)?, out)?;
@@ -1400,6 +1502,7 @@ impl Rectangle {
         let mut times = vec![0];
         self.times(0, &mut times)?;
         if self.parent.is_some()
+            || self.motions.get(self.part).and_then(|m| m.transform.as_ref()).is_some_and(|tr| tr.scale.len() > 1)
             || (!self.scales.is_empty() && !self.motions.is_empty())
             || self.inner.is_some()
             || !self.rotations.is_empty()
@@ -1504,7 +1607,8 @@ impl Rectangle {
     fn vertices(&self, origin: XY, pos: XY, [sx, sy]: XY, angle: f64, t: i32) -> Option<Vec<[f64; 6]>> {
         let scale = sample(&self.scales, self.scale, t, pair);
         let rotation = sample(&self.rotations, self.rotation, t, |a, b, f| a + (b - a) * f);
-        let project = |[x, y]: XY| {
+        let project = |point: XY| {
+            let [x, y] = self.motions.get(self.part).map_or(point, |m| m.transform_point(point, self.center, t));
             let a = turn([x * scale[0], y * scale[1]], rotation);
             let pt = [a[0] + pos[0], a[1] + pos[1]];
             let projected = self.parent.as_ref().map_or(pt, |p| inherit(p, t, pt));
@@ -1673,6 +1777,31 @@ fn synthetic_plate() -> Rectangle {
         opacities: vec![],
     }
 }
+#[test]
+fn grouped_matte_scales_around_moving_anchor_before_layer_placement() -> Result<(), &'static str> {
+    let mut plate = synthetic_plate();
+    plate.center = [40., 50.];
+    plate.size = [20., 10.];
+    plate.motions.push(PlateMotion {
+        local_position: [10., 5.],
+        group: vec![(0, [0., 0.]), (10, [20., 0.])],
+        transform: Some(PlateTransform {
+            anchor: vec![(0, [0., 1.]), (5, [2., 3.])],
+            scale: vec![(0, [100., 100.]), (10, [-100., 50.])],
+            rotation: 0.,
+        }),
+        ..Default::default()
+    });
+    let mut times = vec![];
+    plate.times(12, &mut times).ok_or("times")?;
+    assert!(times.contains(&17) && times.contains(&22));
+    let corner = |time| plate.vertices([0.; 2], [100., 10.], [1.; 2], 0., time).map(|v| [v[2][0], v[2][1]]);
+    assert_eq!(corner(0), Some([150., 64.]));
+    assert_eq!(corner(5), Some([140., 60.25]));
+    assert_eq!(corner(10), Some([132., 58.5]));
+    Ok(())
+}
+
 #[test]
 fn paired_groups_preserve_local_motion_and_plate_clocks() -> Result<(), &'static str> {
     let mut plate = synthetic_plate();

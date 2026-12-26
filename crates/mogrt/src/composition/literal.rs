@@ -519,6 +519,7 @@ type Midtone = ((u32, u32, usize, usize), [f32; 4], [f32; 2]);
 
 #[derive(Default, Debug)]
 pub(super) struct Inspection {
+    pub switches: Vec<(String, bool)>,
     pub width: Option<f64>,
     pub width_keys: Vec<(i32, f64)>,
     pub grid: Option<craft_aep::Grid>,
@@ -564,6 +565,11 @@ pub(super) struct Inspection {
 
 impl Inspection {
     pub fn inherit(&mut self, parent: &Self, extra: bool, oriented: bool, effects: bool) {
+        for switch in &parent.switches {
+            if !self.switches.contains(switch) {
+                self.switches.push(switch.clone());
+            }
+        }
         self.skipped_parent_expression |= parent.skipped_parent_expression;
         self.skipped_animation |= parent.skipped_animation || parent.skipped_effects || extra || oriented || effects;
         self.fx_channels.extend(&parent.fx_channels);

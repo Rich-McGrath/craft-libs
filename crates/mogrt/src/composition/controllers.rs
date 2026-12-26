@@ -1071,6 +1071,7 @@ pub(super) fn apply<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompH
         }
     }
     let Some(group) = layer.properties() else { return };
+    let visibility = if spatial_only { None } else { visibility_switch(p, layer, h) };
     let mut key_failure = false;
     let mut issue = None;
     let mut load = |name: &str| -> Option<Track> {
@@ -1176,6 +1177,14 @@ pub(super) fn apply<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompH
         scan.rotation = keys.first().map(|k| k.1);
         scan.rotation_keys = keys;
     }
+    if let Some(condition) = visibility {
+        scan.fx_channels.insert("opacity_switch");
+        scan.fx_channels.insert(if condition.1 { "opacity_switch_on" } else { "opacity_switch_off" });
+        scan.switches.push(condition);
+        scan.opacity = Some(100.);
+        scan.opacity_keys = vec![(0, 100.)];
+        scan.projected |= 2;
+    }
     scan.sampling_issue = issue;
     if key_failure {
         scan.projected |= 128;
@@ -1252,4 +1261,98 @@ fn implicit_color_owner_uses_the_source_item_name() -> Result<(), crate::composi
     assert_eq!(layer.header().ok_or(Reason::Graph)?.id, owner);
     assert!(selected_layer(&p, comp, Pick::Name("Not this layer")).is_err());
     Ok(())
+}
+
+// Accept only an unanimated formula reading one unique published checkbox
+// and producing complementary full/zero opacity for the entire composition.
+fn visibility_switch<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompHeader) -> Option<(String, bool)> {
+    let PropNode::Property(prop) = layer.properties()?.find(&["ADBE Transform Group", "ADBE Opacity"])? else { return None };
+    opacity_gate(p, layer, h, prop, 0)
+}
+
+pub(super) fn opacity_gate<'f, 'a>(
+    p: &Project<'f, 'a>,
+    layer: Layer<'f, 'a>,
+    h: &CompHeader,
+    prop: craft_aep::Property<'f, 'a>,
+    depth: u8,
+) -> Option<(String, bool)> {
+    if depth > 4 || prop.is_animated() || prop.expression_enabled() != Some(true) {
+        return None;
+    }
+    let raw = prop.expression().filter(|v| v.len() <= 4096)?;
+    if let Some((None, pick, expr)) = clean_color_expression(&raw).as_deref().and_then(opacity_expression) {
+        let (src, _) = owner(p, layer, h, None, Some(pick))?;
+        let PropNode::Property(field) = src.properties()?.find(&["ADBE Transform Group", "ADBE Opacity"])? else { return None };
+        let (id, on) = opacity_gate(p, src, h, field, depth + 1)?;
+        return Some((id, gate_polarity(&expr, on)?));
+    }
+    if !raw.contains("effect(") {
+        return None;
+    }
+    let body = alias::expand(&raw)?;
+    let mut id = None;
+    let mut reads = 0;
+    let mut probe = |value| {
+        let keys = numeric::project(
+            &body,
+            (h.time_base.timescale, h.time_base.frame_duration, i32::try_from(h.duration_units).ok()?),
+            &mut None,
+            None,
+            &[],
+            |r| {
+                reads += 1;
+                if reads > 8 {
+                    return None;
+                }
+                let (owner, v, slot) = static_field(p, layer, r).ok()?;
+                if v.kind != craft_aep::ParamKind::Checkbox
+                    || v.index != 1
+                    || v.is_animated()
+                    || v.stored().is_some_and(|x| x.expression_enabled() == Some(true))
+                {
+                    return None;
+                }
+                let comp = p.all_items().into_iter().find_map(|item| {
+                    item.comp()?
+                        .layers()
+                        .take(128)
+                        .any(|l| l.chunk().as_chunk().zip(owner.chunk().as_chunk()).is_some_and(|(a, b)| std::ptr::eq(a, b)))
+                        .then(|| item.id())
+                        .flatten()
+                })?;
+                let key = super::metrics::switch_id((comp, owner.header()?.id, slot))?;
+                if id.as_ref().is_some_and(|old| old != &key) {
+                    return None;
+                }
+                id = Some(key);
+                Some(vec![(0, value)])
+            },
+        )?;
+        let first = keys.first()?.1;
+        keys.iter().all(|k| k.1 == first).then_some(first)
+    };
+    let on = match (probe(0.)?, probe(1.)?) {
+        (0., 100.) => true,
+        (100., 0.) => false,
+        _ => return None,
+    };
+    Some((id?, on))
+}
+
+fn gate_polarity(expr: &str, on: bool) -> Option<bool> {
+    let compact: String = expr.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    match compact.as_str() {
+        "value" => Some(on),
+        "100-value" => Some(!on),
+        _ => None,
+    }
+}
+
+#[test]
+fn opacity_reference_preserves_only_full_switches() {
+    assert_eq!(gate_polarity("100 - value", true), Some(false));
+    assert_eq!(gate_polarity("100 - value", false), Some(true));
+    assert_eq!(gate_polarity("value", false), Some(false));
+    assert_eq!(gate_polarity("50 - value", true), None);
 }
