@@ -604,7 +604,17 @@ fn style_tags(ctx: &Context<'_, '_, '_>, owner: craft_aep::Layer<'_, '_>, items:
                     && let Group(g) = entry.node
                     && g.flags() == Some(1)
                 {
-                    for item in items.iter_mut().filter(|l| l.literal.fx_channels.contains("vector_plate")) {
+                    for item in items.iter_mut() {
+                        if !item.literal.fx_channels.contains("vector_plate") {
+                            item.literal.fx_channels.insert(if item.composition != ctx.id {
+                                "overlay_group_target"
+                            } else if matches!(item.content, Content::Text { .. }) {
+                                "overlay_text_target"
+                            } else {
+                                "overlay_other_target"
+                            });
+                            continue;
+                        }
                         if item.composition != ctx.id || owner.header().is_none_or(|o| o.id != item.id) {
                             item.literal.fx_channels.insert("shape_parent_overlay");
                             continue;
@@ -884,7 +894,26 @@ pub(in super::super) fn project<'f, 'a>(
                 let tag = match (&filter, &mut item.content) {
                     (Err(reason), _) => *reason,
                     (Ok(f), Content::Rectangle { fill, stroke, .. }) if direct && item.literal.fx_channels.contains("vector_plate") => {
+                        if let Filter::Tritone(a, b, c, w) = f {
+                            for (paint, label) in [(a, "tritone_dark_link"), (b, "tritone_mid_link"), (c, "tritone_light_link")] {
+                                if paint.1.is_some_and(|src| (src.0, src.1, src.2) != (id, item.id, slot)) {
+                                    item.literal.fx_channels.insert(label);
+                                }
+                                if paint.1.is_none() {
+                                    item.literal.fx_channels.insert("tritone_derived");
+                                }
+                            }
+                            if *w != 1. {
+                                item.literal.fx_channels.insert("tritone_mixed");
+                            }
+                        }
                         (*fill, item.literal.fill_source) = f.apply((*fill, item.literal.fill_source));
+                        if item.literal.fill_source.is_some() {
+                            item.literal.fx_channels.insert("tritone_fill_endpoint");
+                        }
+                        if f.apply((*stroke, None)).1.is_some() {
+                            item.literal.fx_channels.insert("tritone_stroke_endpoint");
+                        }
                         *stroke = f.apply((*stroke, None)).0;
                         if let Some(grad) = &mut item.literal.vector_gradient {
                             for (_, c) in &mut grad.3 {

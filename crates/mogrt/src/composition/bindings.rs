@@ -29,10 +29,17 @@ fn channel(bytes: &[u8]) -> Option<Channel> {
         (2, ("ADBE Text Properties", GROUP), ("ADBE Text Document", GROUP)) => Some(Channel::Text),
         (2, ("ADBE Transform Group", GROUP), ("ADBE Opacity", GROUP)) => Some(Channel::LayerOpacity),
         (2, ("ADBE Transform Group", GROUP), ("ADBE Rotate Z", GROUP)) => Some(Channel::Rotation),
-        (3, ("ADBE Effect Parade", GROUP), (name, slot)) if slot < 128 && matches!(name, "ADBE Color Control" | "ADBE Fill") => {
+        (3, ("ADBE Effect Parade", GROUP), (name, slot))
+            if slot < 128 && matches!(name, "ADBE Color Control" | "ADBE Fill" | "ADBE Tritone" | "ADBE Ramp") =>
+        {
             let parameter = match (name, part("2")?) {
                 ("ADBE Color Control", ("ADBE Color Control-0001", 1)) => 1,
                 ("ADBE Fill", ("ADBE Fill-0002", 2)) => 2,
+                ("ADBE Tritone", ("ADBE Tritone-0001", 1)) => 1,
+                ("ADBE Tritone", ("ADBE Tritone-0002", 2)) => 2,
+                ("ADBE Tritone", ("ADBE Tritone-0003", 3)) => 3,
+                ("ADBE Ramp", ("ADBE Ramp-0002", 2)) => 2,
+                ("ADBE Ramp", ("ADBE Ramp-0004", 4)) => 4,
                 _ => return None,
             };
             Some(Channel::FillSource { effect: slot as usize, parameter })
@@ -177,6 +184,9 @@ mod tests {
     fn color_controls_retain_effect_slot_and_reject_mismatched_parameter() {
         let src = r#"{"0":{"matchName":"ADBE Effect Parade","index":4294967295},"1":{"matchName":"ADBE Color Control","index":4},"2":{"matchName":"ADBE Color Control-0001","index":1}}"#;
         assert_eq!(channel(src.as_bytes()), Some(Channel::FillSource { effect: 4, parameter: 1 }));
+        let tritone = src.replace("Color Control", "Tritone");
+        assert_eq!(channel(tritone.as_bytes()), Some(Channel::FillSource { effect: 4, parameter: 1 }));
+        assert_eq!(channel(tritone.replace("0001", "0002").as_bytes()), None);
         assert_eq!(channel(src.replace("0001", "0002").as_bytes()), None);
         assert_eq!(channel(src.replace(":4}", ":128}").as_bytes()), None);
     }
