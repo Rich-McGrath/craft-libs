@@ -320,7 +320,14 @@ type ContourKeys = Vec<(i32, Vec<[f64; 6]>)>;
 // The runtime interpolates vertices and relative handles linearly. Sample
 // the common easing curve at local frame boundaries, subject to the same
 // vertex and key caps as the original track. Always retain every source key.
-fn ease_contours(keys: &mut ContourKeys, prop: craft_aep::Property<'_, '_>, delay: i32, frame: u32, literal: &mut super::literal::Inspection) {
+fn ease_contours(
+    keys: &mut ContourKeys,
+    prop: craft_aep::Property<'_, '_>,
+    delay: i32,
+    frame: u32,
+    preview: bool,
+    literal: &mut super::literal::Inspection,
+) {
     use craft_aep::Interpolation as I;
     let Some(list) = prop.keys() else { return };
     let frames: Vec<_> = list.keyframes().collect();
@@ -350,9 +357,19 @@ fn ease_contours(keys: &mut ContourKeys, prop: craft_aep::Property<'_, '_>, dela
             if out.into_iter().chain(incoming).any(|(v, _)| v != 0.) {
                 literal.fx_channels.insert("vector_temporal_velocity");
             }
-            let curve = super::curves::Ease::contour(out, incoming)?;
+            let (curve, estimated) = match super::curves::Ease::contour(out, incoming) {
+                Some(c) => (c, false),
+                None if preview => (super::curves::Ease::stopped_end(out, incoming)?, true),
+                None => return None,
+            };
             let budget = 256.min(8192usize.checked_div(keys[i].1.len())?).checked_sub(keys.len() + extra.len())?;
-            sample_contour(&keys[i], keys.get(i + 1)?, frame, curve, budget, extra)
+            let before = extra.len();
+            sample_contour(&keys[i], keys.get(i + 1)?, frame, curve, budget, extra)?;
+            if estimated && extra.len() > before {
+                literal.fx_channels.insert("vector_temporal_estimated");
+                literal.skipped_animation = true;
+            }
+            Some(())
         };
         if sample(&mut extra).is_none() {
             literal.fx_channels.insert("vector_temporal_linear");
@@ -945,7 +962,7 @@ fn vector_plate<'f, 'a>(
             return Err(R::Expression);
         }
         vector_gradient::path_hints(prop, &mut literal.fx_channels);
-        match vector_gradient::linked_keys(p, layer, h, prop, g.position.value, literal) {
+        match vector_gradient::linked_keys(p, layer, h, prop, g.position.value, preview, literal) {
             Ok(keys) => {
                 linked = Some(keys);
                 literal.fx_channels.insert("gradient_linked_path");
@@ -1006,7 +1023,7 @@ fn vector_plate<'f, 'a>(
             literal.fx_channels.insert("vector_tight_carrier");
         }
         if prop.is_animated() {
-            ease_contours(&mut contours, prop, delay, h.time_base.frame_duration, literal);
+            ease_contours(&mut contours, prop, delay, h.time_base.frame_duration, preview, literal);
         }
         (contours, extent)
     };

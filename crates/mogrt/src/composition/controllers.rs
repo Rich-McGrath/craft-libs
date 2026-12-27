@@ -955,7 +955,30 @@ fn shape_symbols(mut src: &str, times: &[f64], values: &[[f64; 2]], mut clock: i
     (out.len() <= 4096).then_some(out)
 }
 
-fn shape_body(src: &str, prop: craft_aep::Property<'_, '_>, layer: Layer<'_, '_>, h: &CompHeader, delay: i32, vector: bool) -> Option<String> {
+fn transform_pair(v: &[f64], unit: f64) -> Option<[f64; 2]> {
+    Some([*v.first()? * unit, *v.get(1)? * unit])
+}
+
+#[test]
+fn local_transform_keys_bind_percent_scale_but_pixel_position() {
+    let v = [0.75, 1.25, 1.];
+    let bind = |unit| {
+        let xy = transform_pair(&v, unit)?;
+        shape_symbols("linear(time,inPoint,key(1).time,[0,0],key(1).value)", &[1.5], &[xy], |w| (w == "inPoint").then(|| "0.5".to_owned()))
+    };
+    assert_eq!(bind(100.).as_deref(), Some("linear(time,0.5,1.5,[0,0],[75,125])"));
+    assert_eq!(bind(1.).as_deref(), Some("linear(time,0.5,1.5,[0,0],[0.75,1.25])"));
+    assert!(transform_pair(&[1.], 100.).is_none());
+}
+
+fn shape_body(
+    src: &str,
+    prop: craft_aep::Property<'_, '_>,
+    layer: Layer<'_, '_>,
+    h: &CompHeader,
+    delay: i32,
+    vector_unit: Option<f64>,
+) -> Option<String> {
     if !formula::zero_clock(h) || h.time_base.timescale == 0 {
         return None;
     }
@@ -968,9 +991,9 @@ fn shape_body(src: &str, prop: craft_aep::Property<'_, '_>, layer: Layer<'_, '_>
         }
         for key in list.keyframes() {
             times.push(f64::from(key.time_units()?.checked_add(delay)?) / f64::from(h.time_base.timescale));
-            if vector {
+            if let Some(unit) = vector_unit {
                 let v = key.value()?;
-                let xy = [*v.first()?, *v.get(1)?];
+                let xy = transform_pair(&v, unit)?;
                 if !xy.iter().all(|x| x.abs() <= 100000.) {
                     return None;
                 }
@@ -1005,7 +1028,7 @@ pub(super) fn shape_vector<'f, 'a>(
     }
     let src = std::str::from_utf8(raw).ok()?.trim_ascii().trim_end_matches(';').trim_ascii_end();
     let expanded = alias::expand(src)?;
-    let body = shape_body(&expanded, prop, layer, h, delay, true)?;
+    let body = shape_body(&expanded, prop, layer, h, delay, Some(1.))?;
     let result = if !keys.is_empty() && body.contains("value") {
         vector_expr::resolve_motion(p, layer, h, &body, base, true, keys)?
     } else {
@@ -1128,7 +1151,7 @@ fn opacity_track<'f, 'a>(
         }
     }
     let expanded = alias::expand(src)?;
-    let expr = shape_body(&expanded, prop, layer, h, delay, false).or_else(|| super::literal::key_symbols(&expanded, prop, layer, h))?;
+    let expr = shape_body(&expanded, prop, layer, h, delay, None).or_else(|| super::literal::key_symbols(&expanded, prop, layer, h))?;
     for k in base.iter_mut().flatten() {
         k.1 *= 100.;
     }

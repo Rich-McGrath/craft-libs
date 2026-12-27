@@ -31,6 +31,20 @@ impl Ease {
         }
         Self::new(0., 1., 1., out, incoming)
     }
+    // In partial vector previews a single stopped end is meaningful even
+    // when the opposite velocity has no established spatial units. Retain
+    // both time handles and use the secant slope only on the unknown end.
+    // Require ordered controls so this cannot overshoot the source contour.
+    pub(super) fn stopped_end(out: Option<(f64, f64)>, incoming: Option<(f64, f64)>) -> Option<Self> {
+        let (a, x) = out?;
+        let (b, y) = incoming?;
+        if !(a >= 0. && b >= 0. && a.is_finite() && b.is_finite() && x > 0. && y > 0. && x + y <= 1.) || (a == 0.) == (b == 0.) {
+            return None;
+        }
+        let slope = |v| if v == 0. { 0. } else { 1. };
+        Self::new(0., 1., 1., Some((slope(a), x)), Some((slope(b), y)))
+    }
+
     pub(super) fn at(&self, t: f64) -> f64 {
         let (mut lo, mut hi) = (0., 1.);
         for _ in 0..32 {
@@ -180,6 +194,18 @@ mod tests {
         assert!(Ease::contour(Some((23., 0.2)), None).is_none());
         assert!(Ease::contour(Some((f64::NAN, 0.)), None).is_none());
     }
+    #[test]
+    fn stopped_end_preview_is_monotonic_and_requires_one_known_stop() {
+        let sample = |a, b| Ease::stopped_end(Some((a, 0.25)), Some((b, 0.25)));
+        assert!(sample(0., 12.).is_some_and(|e| e.at(0.25) < 0.25 && e.at(0.25) < e.at(0.5) && e.at(0.75) < 1.));
+        assert!(sample(5., 0.).is_some_and(|e| e.at(0.75) > 0.75));
+        for bad in [-1., f64::INFINITY, f64::NAN, 0.] {
+            assert!(sample(bad, 0.).is_none());
+        }
+        assert!(sample(1., 2.).is_none());
+        assert!(Ease::stopped_end(Some((0., 0.9)), Some((10., 0.5))).is_none());
+    }
+
     #[test]
     fn spatial_tangents_follow_arc_length() {
         let point = |x| SpatialKey {

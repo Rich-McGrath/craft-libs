@@ -56,6 +56,7 @@ pub(super) fn linked_keys<'f, 'a>(
     h: &CompHeader,
     target: craft_aep::Property<'f, 'a>,
     offset: [f64; 2],
+    preview: bool,
     literal: &mut super::super::literal::Inspection,
 ) -> Result<(super::ContourKeys, [f64; 2]), &'static str> {
     let body = target.expression().filter(|s| s.len() <= 4096).ok_or("gradient_link_body")?;
@@ -85,7 +86,7 @@ pub(super) fn linked_keys<'f, 'a>(
     };
     let (mut contours, extent) = super::vector_keys(&paths, frames, delay, offset).map_err(|_| "gradient_link_vertices")?;
     if prop.is_animated() {
-        super::ease_contours(&mut contours, prop, delay, h.time_base.frame_duration, literal);
+        super::ease_contours(&mut contours, prop, delay, h.time_base.frame_duration, preview, literal);
     }
     Ok((contours, extent))
 }

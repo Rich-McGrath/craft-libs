@@ -1197,7 +1197,23 @@ fn matte_target<'f, 'a>(
             },
         };
         let literal = if keys.is_empty() || !body.contains("value") { formula::position(&body, base, src) } else { None };
-        keys = literal.or_else(|| eval.run(&statements(&body))).ok_or(reason)?;
+        keys = literal
+            .or_else(|| eval.run(&statements(&body)))
+            .or_else(|| {
+                // Only retry a local, same-clock transform. Bind ordinals to authored
+                // keys, never to the denser sampled curve or to another layer's keys.
+                if !same || info.stretch_den == 0 || u32::try_from(info.stretch).ok()? != info.stretch_den {
+                    return None;
+                }
+                let delay = crate::composition::graph::timing::ticks(info.start, src.time_base.timescale).ok()?;
+                let unit = if scale { 100. } else { 1. };
+                let resolved = super::shape_body(&body, prop, target, src, delay, Some(unit))?;
+                if resolved == body || (!keys.is_empty() && resolved.contains("value")) {
+                    return None;
+                }
+                formula::position(&resolved, base, src)
+            })
+            .ok_or(reason)?;
     } else if keys.is_empty() {
         keys.push((0, base));
     }
