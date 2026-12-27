@@ -279,14 +279,50 @@ fn shared_blur_fallback_is_instance_local() {
     assert!(group.iter().all(|l| l.nested_spaces()[0].motion.len() == 1));
 }
 
+#[derive(Clone, Copy)]
+enum MattePass {
+    Project,
+    RepairInner,
+    Stored,
+}
+impl MattePass {
+    fn project(self, group: &[Layer]) -> bool {
+        match self {
+            Self::Project => true,
+            Self::Stored => false,
+            // Only the first subtractor group is in the measured leaf's
+            // approximate coordinate system. Keep outer masks on their
+            // own clocks and reuse the normal geometry and budget checks.
+            Self::RepairInner => !matches!(group, [l] if l.masks.len() == 1
+                && l.masks[0].mode == "add"
+                && l.literal.fx_channels.contains("vector_rect_measured")
+                && l.literal.fx_channels.contains("vector_rect_approximate")),
+        }
+    }
+}
+
 pub(super) fn flatten(p: &craft_aep::Project<'_, '_>, comps: &Index<'_, '_>, root: u32, scope: Scope) -> Result<Vec<Layer>, R> {
     let mut seen = HashSet::new();
     // A dense expression can exceed a nested mask's retiming or vertex
     // budget. Retry only that preview path with the stored plate transform.
-    match visit(p, comps, root, &mut seen, 0, scope, true) {
+    match visit(p, comps, root, &mut seen, 0, scope, MattePass::Project) {
         Err(reason @ (R::TimingRemap | R::Mask)) if scope.path.is_some() => {
+            // A failed overlap proof on a nested measured shape need not
+            // discard the independently evaluated outer matte. Require a
+            // recovered inner group and an animated outer stack before
+            // accepting this retry. Keep the bounded full retry otherwise.
+            if matches!(reason, R::Mask) && scope.path.is_some_and(|p| p.len() > 1) {
+                seen.clear();
+                if let Ok(mut result) = visit(p, comps, root, &mut seen, 0, scope, MattePass::RepairInner)
+                    && let [l] = result.as_mut_slice()
+                    && l.estimated_inner_masks().is_some()
+                {
+                    l.literal.fx_channels.insert("matte_inner_transform_fallback");
+                    return Ok(result);
+                }
+            }
             seen.clear();
-            let mut layers = visit(p, comps, root, &mut seen, 0, scope, false)?;
+            let mut layers = visit(p, comps, root, &mut seen, 0, scope, MattePass::Stored)?;
             for l in &mut layers {
                 l.literal.fx_channels.insert("matte_stored_timing_fallback");
                 l.literal.fx_channels.insert(if matches!(reason, R::Mask) { "matte_stored_mask_limit" } else { "matte_stored_remap_limit" });
@@ -297,6 +333,29 @@ pub(super) fn flatten(p: &craft_aep::Project<'_, '_>, comps: &Index<'_, '_>, roo
     }
 }
 
+#[test]
+fn repair_preserves_independent_outer_matte_and_unrelated_siblings() {
+    let mut l = tests::child();
+    let mask = super::masks::Mask {
+        mode: "add",
+        inverted: false,
+        opacity: 1.,
+        feather: 0.,
+        expansion: 0.,
+        edges: vec![],
+        keys: vec![(0, vec![[0.; 6]; 4])],
+    };
+    l.masks.push(mask.clone());
+    assert!(MattePass::RepairInner.project(std::slice::from_ref(&l)));
+    l.literal.fx_channels.extend(["vector_rect_measured", "vector_rect_approximate"]);
+    assert!(!MattePass::RepairInner.project(std::slice::from_ref(&l)));
+    let pair = [l, tests::child()];
+    assert!(MattePass::RepairInner.project(&pair));
+    let [mut l, _] = pair;
+    l.masks.push(super::masks::Mask { mode: "subtract", ..mask });
+    assert!(MattePass::RepairInner.project(&[l]));
+}
+
 fn visit(
     p: &craft_aep::Project<'_, '_>,
     comps: &Index<'_, '_>,
@@ -304,7 +363,7 @@ fn visit(
     seen: &mut HashSet<u32>,
     depth: usize,
     scope: Scope,
-    resolve_matte: bool,
+    matte_pass: MattePass,
 ) -> Result<Vec<Layer>, R> {
     // Reject repeated instances too: one author binding must not silently
     // edit just one copy of a shared composition.
@@ -436,7 +495,7 @@ fn visit(
             let a = t.anchor_px(nh.width.into(), nh.height.into());
             let child_scope = Scope { duration: window.source, ..scope };
             let blur = if partial { spatial::box_blur(p, layer, &h, window.delay, [nh.width, nh.height]) } else { Ok(None) };
-            for mut l in visit(p, comps, child, seen, depth + 1, child_scope, resolve_matte)? {
+            for mut l in visit(p, comps, child, seen, depth + 1, child_scope, matte_pass)? {
                 window.apply(&mut l, h.time_base.frame_duration)?;
                 if !nested_masks.is_empty() {
                     attach_nested(&mut l, &nested_masks, [h.width, h.height], [nh.width, nh.height], h.time_base.frame_duration)?;
@@ -531,6 +590,7 @@ fn visit(
             parent::apply(p, comp, &h, duration, info.id, pid, &mut out[first..])?;
         }
         if scope.path.is_some() && layer.track_matte().is_some() {
+            let resolve_matte = matte_pass.project(&out[first..]);
             super::matte::apply(p, comp, layer, &h, duration, &mut out[first..], resolve_matte)?;
         }
         if out.len() > 64 {
