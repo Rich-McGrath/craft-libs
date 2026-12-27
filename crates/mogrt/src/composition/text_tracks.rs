@@ -308,6 +308,7 @@ fn recover(
                     let key = Some((t.composition, t.layer, effect, parameter));
                     l.literal.stroke_source == key
                         || l.literal.fill_source == key
+                        || l.literal.shadow_source == key
                         || l.literal.glow_sources.contains(&key)
                         || l.literal.ramp_sources.contains(&key)
                         || l.literal.overlay_source == key

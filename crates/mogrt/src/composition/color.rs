@@ -13,6 +13,19 @@ mod glow;
 mod hsl;
 
 impl Layer {
+    /// Controller identity for the RGB of an accepted single shadow.
+    pub fn shadow_source(&self) -> Option<Source> {
+        self.literal.shadow_source
+    }
+    /// Preserve a text animator color division across live swatch changes.
+    pub fn radial_divisor(&self) -> Option<f64> {
+        self.literal.radial_divisor
+    }
+    /// Color, light source in layer pixels, opacity percent, softness,
+    /// shadow only, projection distance and normalized color influence.
+    pub fn radial_shadow(&self) -> Option<literal::RadialShadow> {
+        self.literal.radial_shadow
+    }
     /// Glow A color, radius in layer pixels, gain and normalized threshold.
     pub fn glow(&self) -> Option<([f32; 4], f64, f64, f64)> {
         self.literal.glow
@@ -105,6 +118,55 @@ struct Context<'b, 'f, 'a> {
     id: u32,
 }
 
+// A style's controls remain addressable even when its composite is disabled.
+// Restrict lookups to literal paths on the current layer.
+fn animator_selector(body: &str) -> Option<(&str, bool)> {
+    let body = body.trim_end_matches(char::from(0)).trim_ascii_end().trim_end_matches(';').trim_ascii_end();
+    let path = body.strip_prefix("thisLayer.").unwrap_or(body);
+    let path = path.strip_suffix(".value").unwrap_or(path);
+    let name = path.strip_prefix("text.animator(")?.strip_suffix(").property.fillColor")?.trim_ascii();
+    if let Some(q @ ('"' | '\'')) = name.chars().next() {
+        let inner = name.strip_prefix(q)?.strip_suffix(q)?;
+        if inner.is_empty() || inner.len() > 256 || inner.contains([q, '\\']) || inner.chars().any(char::is_control) {
+            return None;
+        }
+        return Some((inner, false));
+    }
+    (name.bytes().all(|b| b.is_ascii_digit()) && (1..=32).contains(&name.parse::<usize>().ok()?)).then_some((name, true))
+}
+#[test]
+fn animator_selector_checks_full_path() {
+    assert_eq!(animator_selector("thisLayer.text.animator('Ink').property.fillColor.value"), Some(("Ink", false)));
+    assert_eq!(animator_selector("text.animator(1).property.fillColor"), Some(("1", true)));
+    for s in ["text.animator(name).property.fillColor", "text.animator('Ink').property.fillColor * 2", "text.animator('Ink').property.strokeColor"] {
+        assert!(animator_selector(s).is_none());
+    }
+}
+fn style_color_path(body: &str) -> Option<(&'static str, &'static str)> {
+    let path = body.strip_prefix("thisLayer.").unwrap_or(body);
+    let path = path.strip_suffix(".value").unwrap_or(path);
+    Some(match path {
+        "layerStyle.dropShadow.color" => ("dropShadow/enabled", "dropShadow/color"),
+        "layerStyle.colorOverlay.color" => ("solidFill/enabled", "solidFill/color"),
+        "layerStyle.outerGlow.color" => ("outerGlow/enabled", "outerGlow/color"),
+        "layerStyle.innerGlow.color" => ("innerGlow/enabled", "innerGlow/color"),
+        _ => return None,
+    })
+}
+#[test]
+fn shadow_style_paths_require_a_local_whole_rgb_property() {
+    assert_eq!(style_color_path("thisLayer.layerStyle.dropShadow.color.value"), Some(("dropShadow/enabled", "dropShadow/color")));
+    assert_eq!(style_color_path("layerStyle.colorOverlay.color"), Some(("solidFill/enabled", "solidFill/color")));
+    for s in [
+        "parent.layerStyle.dropShadow.color",
+        "layerStyle.dropShadow.color[1]",
+        "thisLayer.layerStyle.dropShadow.color * 2",
+        "layerStyle.dropShadow.color.valueAtTime(1)",
+    ] {
+        assert!(style_color_path(s).is_none());
+    }
+}
+
 fn expression(x: &EffectParam<'_, '_>) -> bool {
     x.stored().is_some_and(|v| v.expression_enabled() == Some(true))
 }
@@ -147,6 +209,66 @@ impl Context<'_, '_, '_> {
         let raw =
             x.stored().and_then(|prop| prop.chunk().child(b"Utf8")).and_then(|n| n.bytes()).filter(|v| v.len() <= 4096).ok_or("color_expression")?;
         let s = std::str::from_utf8(raw).map_err(|_| "color_expression")?;
+        if let Some(body) = controllers::clean_color_expression(s) {
+            if matches!(body.as_str(), "value" | "thisProperty.value")
+                && !x.is_animated()
+                && let Some(V::Argb(raw)) = x.recorded_value()
+            {
+                let c = super::rgba(raw).ok_or("color_value")?;
+                return Ok((c, Some((self.id, self.owner.header().ok_or("color_layer")?.id, self.slot, x.index))));
+            }
+            if let Some((name, ordinal)) = animator_selector(&body) {
+                use craft_aep::PropNode::{Group, Property};
+                let Some(Group(g)) = self.owner.properties().and_then(|root| root.find(&["ADBE Text Properties", "ADBE Text Animators"])) else {
+                    return Err("shadow_text_group");
+                };
+                let entries = g.entries();
+                if entries.len() > 32 {
+                    return Err("shadow_text_limit");
+                }
+                let mut matches = entries.iter().enumerate().filter_map(|(i, e)| match e.node {
+                    Group(v) if if ordinal { Some(i + 1) == name.parse().ok() } else { v.user_name().as_deref() == Some(name) } => Some(v),
+                    _ => None,
+                });
+                let animator = matches.next().ok_or("shadow_text_name")?;
+                if matches.next().is_some() {
+                    return Err("shadow_text_duplicate");
+                }
+                let Some(Property(prop)) = animator.find(&["ADBE Text Animator Properties", "ADBE Text Fill Color"]) else {
+                    return Err("shadow_text_fill");
+                };
+                if prop.is_animated() {
+                    return Err("shadow_text_keys");
+                }
+                if prop.expression_enabled() != Some(true) {
+                    return Err("shadow_text_static");
+                }
+                return self.formula_color(&prop.expression().filter(|s| s.len() <= 4096).ok_or("shadow_text_expression")?);
+            }
+            if let Some((group, key)) = style_color_path(&body) {
+                let Some(craft_aep::PropNode::Property(prop)) =
+                    self.owner.properties().and_then(|root| root.find(&["ADBE Layer Styles", group, key]))
+                else {
+                    return Err("color_style_target");
+                };
+                if prop.is_animated() {
+                    return Err("color_style_keyed");
+                }
+                if prop.expression_enabled() == Some(true) {
+                    let src = prop.expression().filter(|s| s.len() <= 4096).ok_or("color_style_expression")?;
+                    // A style link may terminate in a controller or a literal.
+                    // No recursive style lookups.
+                    return self.formula_color(&src);
+                }
+                let raw = prop.static_value().ok_or("color_style_target")?;
+                let [_, r, g, b] = raw.as_slice() else { return Err("color_style_channels") };
+                let c = [(*r / 255.) as f32, (*g / 255.) as f32, (*b / 255.) as f32, 1.];
+                if !c.iter().all(|x| (0.0..=1.).contains(x)) {
+                    return Err("color_style_range");
+                }
+                return Ok((c, None));
+            }
+        }
         self.formula_color(s)
     }
     fn formula_color(&self, s: &str) -> Result<Paint, &'static str> {
@@ -827,6 +949,10 @@ fn style_tags(ctx: &Context<'_, '_, '_>, owner: craft_aep::Layer<'_, '_>, items:
 fn formula_stage(name: &str) -> &'static str {
     match name {
         "ADBE Ramp" => "formula_stage_ramp",
+        "ADBE Radial Shadow" => "formula_radial_shadow",
+        "ADBE Drop Shadow2" | "ADBE Drop Shadow 2" => "formula_drop_shadow_v2",
+        "ADBE ShadowHighlight" | "ADBE Shadow Highlight" | "ADBE Shadow/Highlight" => "formula_shadow_highlight",
+        "ADBE Perspective Shadow" => "formula_perspective_shadow",
         "ADBE 4ColorGradient" | "ADBE Four Color Gradient" => "formula_stage_four_color",
         "ADBE Tritone" => "formula_stage_tritone",
         "ADBE Solid Composite" => "formula_stage_solid",
@@ -888,6 +1014,160 @@ fn diagnostic_classes_never_echo_unknown_effects() {
     assert_eq!(formula_stage("Unknown effect"), "formula_stage_other_plugin");
 }
 
+fn shadow_divisor(tail: &str) -> Option<f64> {
+    let rhs = tail.trim_ascii().strip_prefix('/')?.trim_ascii();
+    let n = literal::decimal(rhs.strip_prefix('(').and_then(|s| s.strip_suffix(')')).unwrap_or(rhs).as_bytes())?;
+    (0.0001..=100000.).contains(&n).then_some(n)
+}
+#[test]
+fn shadow_color_division_requires_a_positive_constant() {
+    assert_eq!(shadow_divisor(" / 2.5"), Some(2.5));
+    for tail in ["/ 0", "/-1", "/foo", "/2;foo", " + 3"] {
+        assert_eq!(shadow_divisor(tail), None);
+    }
+}
+fn shadow_percent(value: f64, max: Option<f64>) -> Option<f64> {
+    let max = max?;
+    (matches!(max, 1. | 100. | 255.) && (0.0..=max).contains(&value)).then_some(100. * value / max)
+}
+#[test]
+fn radial_opacity_respects_declared_units() {
+    assert_eq!(shadow_percent(127.5, Some(255.)), Some(50.));
+    assert_eq!(shadow_percent(0.5, Some(1.)), Some(50.));
+    assert_eq!(shadow_percent(50., Some(100.)), Some(50.));
+    assert_eq!(shadow_percent(101., Some(100.)), None);
+    assert_eq!(shadow_percent(1., None), None);
+}
+
+fn trace_shadow(fields: &[EffectParam<'_, '_>], tags: &mut std::collections::BTreeSet<&'static str>) {
+    for f in fields.iter().take(32) {
+        let key = f.name.to_ascii_lowercase();
+        if f.kind == ParamKind::Checkbox {
+            tags.insert(match f.value() {
+                Some(V::Bool(true)) => "shadow_switch_on",
+                Some(V::Bool(false)) => "shadow_switch_off",
+                _ => "shadow_switch_unknown",
+            });
+        }
+        if key == "color influence" {
+            tags.insert(match f.valid_max() {
+                Some(255.) => "shadow_influence_255",
+                Some(100.) => "shadow_influence_percent",
+                Some(1.) => "shadow_influence_unit",
+                _ => "shadow_influence_other",
+            });
+        }
+        if key == "projection distance" {
+            tags.insert(match f.valid_max() {
+                Some(100.) => "shadow_projection_percent",
+                Some(1.) => "shadow_projection_unit",
+                _ => "shadow_projection_other",
+            });
+        }
+        if key == "render" {
+            tags.insert(match f.kind {
+                ParamKind::Popup => "shadow_render_popup",
+                ParamKind::Checkbox => "shadow_render_checkbox",
+                _ => "shadow_render_other_kind",
+            });
+            tags.insert(match f.popup_selected_item().map(str::to_ascii_lowercase).as_deref() {
+                Some("regular") => "shadow_render_regular",
+                Some("shadow only") => "shadow_render_only",
+                Some("normal") => "shadow_render_normal",
+                Some("glass edges") => "shadow_render_glass",
+                Some(_) => "shadow_render_other",
+                None => "shadow_render_missing",
+            });
+        }
+        if key == "opacity" || key == "shadow opacity" {
+            tags.insert(match f.valid_max() {
+                Some(255.) => "shadow_pct_255",
+                Some(1.) => "shadow_pct_unit",
+                Some(100.) => "shadow_pct_percent",
+                _ => "shadow_pct_other",
+            });
+        }
+        if expression(f) {
+            tags.insert(match f.kind {
+                ParamKind::Point => "shadow_point_formula",
+                ParamKind::Color => "shadow_paint_formula",
+                ParamKind::Popup => "shadow_menu_formula",
+                ParamKind::Checkbox => "shadow_check_formula",
+                _ => "shadow_other_formula",
+            });
+        }
+        if f.kind == ParamKind::Color
+            && let Some(s) = f.stored().and_then(|p| p.expression())
+        {
+            for (token, tag) in [
+                ("animator(", "shadow_animator"),
+                (".property.", "shadow_property"),
+                ("sourceText", "shadow_source_text"),
+                ("fillColor", "shadow_fill_color"),
+                ("strokeColor", "shadow_stroke_color"),
+            ] {
+                if s.contains(token) {
+                    tags.insert(tag);
+                }
+            }
+        }
+        tags.insert(match key.as_str() {
+            "shadow color" | "color" => "shadow_has_color",
+            "shadow opacity" | "opacity" => "shadow_has_opacity",
+            "light source" | "light position" => "shadow_has_source",
+            "angle" | "direction" => "shadow_has_angle",
+            "softness" | "blur" => "shadow_has_blur",
+            "shadow distance" | "distance" => "shadow_has_distance",
+            "shadow only" => "shadow_has_only",
+            "render" => "shadow_has_render",
+            "shadow type" | "type" => "shadow_has_type",
+            "projection distance" => "shadow_has_projection",
+            "color influence" => "shadow_has_influence",
+            "color strength" => "shadow_has_strength",
+            "transparency" => "shadow_has_transparency",
+            "glass edges" => "shadow_has_glass",
+            "render shadow only" => "shadow_render_switch",
+            _ if f.index > 0 && matches!(f.kind, ParamKind::FloatSlider | ParamKind::IntSlider | ParamKind::FixedSlider) => "shadow_other_slider",
+            _ if f.index > 0 && f.kind == ParamKind::Checkbox => "shadow_other_switch",
+            _ => continue,
+        });
+        if let Some(body) = f.stored().filter(|_| expression(f)).and_then(|p| p.expression()).filter(|s| s.len() <= 4096) {
+            let terms = if f.kind == ParamKind::Color {
+                &[
+                    ("layerStyle", "shadow_rgb_style"),
+                    ("dropShadow", "shadow_rgb_drop"),
+                    ("solidFill", "shadow_rgb_overlay"),
+                    ("text.", "shadow_rgb_text"),
+                    ("effect", "shadow_rgb_effect"),
+                    ("value", "shadow_rgb_base"),
+                    ("thisComp", "shadow_rgb_comp"),
+                    ("comp(", "shadow_rgb_foreign"),
+                    ("thisLayer", "shadow_rgb_local"),
+                    ("parent", "shadow_rgb_parent"),
+                    ("sampleImage", "shadow_rgb_sample"),
+                    ("hexToRgb", "shadow_rgb_hex"),
+                    ("color", "shadow_rgb_color"),
+                    ("Color", "shadow_rgb_color"),
+                    ("transform", "shadow_rgb_transform"),
+                ][..]
+            } else {
+                &[
+                    ("layerStyle", "shadow_knob_style"),
+                    ("effect", "shadow_knob_effect"),
+                    ("value", "shadow_knob_base"),
+                    ("scale", "shadow_knob_scale"),
+                    ("time", "shadow_knob_time"),
+                ][..]
+            };
+            for &(token, tag) in terms {
+                if body.contains(token) {
+                    tags.insert(tag);
+                }
+            }
+        }
+    }
+}
+
 fn unresolved_color(p: &Project<'_, '_>, fx: &craft_aep::Effect<'_, '_>) -> Option<&'static str> {
     if matches!(fx.match_name(), "ADBE Fill" | "ADBE Tint" | "ADBE Color Control" | "ADBE Drop Shadow" | "ADBE Glo2" | "ADBE Glow") {
         return None;
@@ -905,6 +1185,95 @@ fn unresolved_color(p: &Project<'_, '_>, fx: &craft_aep::Effect<'_, '_>) -> Opti
     found.then_some("unresolved_color_effect")
 }
 impl Context<'_, '_, '_> {
+    fn radial_paint(&self, color: &EffectParam<'_, '_>, item: &mut Layer) -> Result<Paint, &'static str> {
+        let mut paint = self.paint(color);
+        if paint.is_err()
+            && let Some(body) = color.stored().and_then(|p| p.expression()).and_then(|s| controllers::clean_color_expression(&s))
+            && let Some((name, rest)) = body.split_once(").property.fillColor")
+            && let Some((name, false)) = animator_selector(&format!("{name}).property.fillColor"))
+        {
+            let divisor = shadow_divisor(rest).ok_or("radial_divisor_unsupported")?;
+            if let Some(craft_aep::PropNode::Group(a)) =
+                self.owner.properties().and_then(|root| root.find(&["ADBE Text Properties", "ADBE Text Animators"]))
+            {
+                let entries = a.entries();
+                if let [entry] = entries.as_slice()
+                    && let craft_aep::PropNode::Group(g) = entry.node
+                    && g.user_name().is_none_or(|s| s == name)
+                    && let Some(craft_aep::PropNode::Property(p)) = g.find(&["ADBE Text Animator Properties", "ADBE Text Fill Color"])
+                    && !p.is_animated()
+                    && p.expression_enabled() == Some(true)
+                    && let Some(src) = p.expression().filter(|s| s.len() <= 4096)
+                    && let Ok(ink) = self.formula_color(&src)
+                {
+                    paint = Ok(ink);
+                    item.literal.radial_divisor = Some(divisor);
+                    item.literal.fx_channels.insert("radial_division_projected");
+                }
+            }
+        }
+        paint
+    }
+    fn radial(&self, items: &mut [Layer], fields: &[EffectParam<'_, '_>], h: &CompHeader) -> Result<(), &'static str> {
+        let [item] = items else { return Err("radial_target") };
+        if item.composition != self.id || !matches!(item.content, Content::Text { .. }) || self.owner.header().is_none_or(|v| v.id != item.id) {
+            return Err("radial_scope");
+        }
+        if fields.len() > 32 || fields.iter().any(|f| f.is_animated()) {
+            return Err("radial_keys");
+        }
+        let field = |name: &str| {
+            let mut matches = fields.iter().filter(|f| f.name.eq_ignore_ascii_case(name));
+            let f = matches.next()?;
+            matches.next().is_none().then_some(f)
+        };
+        let color = field("Shadow Color").or_else(|| field("Color")).filter(|f| f.kind == ParamKind::Color).ok_or("radial_color_field")?;
+        let paint = self.radial_paint(color, item);
+        let light = field("Light Source")
+            .filter(|f| f.kind == ParamKind::Point && !expression(f))
+            .ok_or("radial_light")?
+            .point_px(f64::from(h.width), f64::from(h.height))
+            .ok_or("radial_point")?;
+        if !light.iter().all(|v| v.abs() <= 100_000.) {
+            return Err("radial_extent");
+        }
+        let opacity = field("Opacity").or_else(|| field("Shadow Opacity")).ok_or("radial_alpha")?;
+        let value = self.constant_slider(opacity).ok_or("radial_opacity")?;
+        let percent = shadow_percent(value, opacity.valid_max()).ok_or("radial_units")?;
+        let softness = field("Softness").and_then(|f| self.constant_slider(f)).filter(|v| (0.0..=1000.).contains(v)).ok_or("radial_softness")?;
+        let projection = field("Projection Distance").ok_or("radial_projection_field")?;
+        let distance = self.constant_slider(projection).filter(|n| (0.0..=10000.).contains(n)).ok_or("radial_projection")?;
+        let influence = field("Color Influence").ok_or("radial_influence_field")?;
+        let v = self.constant_slider(influence).ok_or("radial_influence")?;
+        let strength = if v == 0. {
+            0.
+        } else if let Some(pct) = shadow_percent(v, influence.valid_max()) {
+            pct / 100.
+        } else if let Some(max) = influence.valid_max().filter(|n| *n > 0. && v >= 0. && v <= *n) {
+            item.literal.fx_channels.insert("radial_normalized");
+            v / max
+        } else {
+            return Err("radial_influence_units");
+        };
+        let render = field("Render").filter(|v| !expression(v)).ok_or("radial_render")?;
+        let only = match render.popup_selected_item().map(str::to_ascii_lowercase).as_deref() {
+            Some("regular" | "normal") => false,
+            Some("shadow only") => true,
+            None if render.kind == ParamKind::Popup && render.popup_selected_index().is_none_or(|v| v == 1) => {
+                item.literal.fx_channels.insert("radial_render_estimated");
+                false
+            }
+            _ => return Err("radial_mode"),
+        };
+        if fields.iter().any(|f| f.kind == ParamKind::Checkbox && (expression(f) || !matches!(f.value(), Some(V::Bool(false))))) {
+            return Err("radial_switch");
+        }
+        let (rgba, source) = paint?;
+        item.literal.radial_shadow = Some((rgba, light, percent, softness, only, distance, strength));
+        item.literal.shadow_source = source;
+        Ok(())
+    }
+
     // No shadow flattening across multiple layers, extra transforms,
     // masking or other active effects. Dynamic projection remains in
     // layers::projected_shadow on the original source clock.
@@ -934,11 +1303,25 @@ impl Context<'_, '_, '_> {
         }
         let field =
             |index| fields.iter().find(|f| f.index == index && f.match_name == format!("ADBE Drop Shadow-{index:04}")).ok_or("shadow_parameter");
-        let (color, _) = self.paint(field(1)?).map_err(|_| "shadow_color")?;
-        let opacity = number(field(2)?).ok_or("shadow_opacity")? * 100. / 255.;
-        let direction = number(field(3)?).ok_or("shadow_angle")?;
-        let distance = number(field(4)?).ok_or("shadow_distance")?;
-        let softness = number(field(5)?).ok_or("shadow_blur")?;
+        let (color, source) = self.paint(field(1)?).map_err(|_| "shadow_color")?;
+        let read = |f: &EffectParam<'_, '_>| {
+            if f.kind != ParamKind::Angle {
+                return self.constant_slider(f);
+            }
+            if !expression(f) {
+                return number(f);
+            }
+            if f.is_animated() {
+                return None;
+            }
+            let h = self.comps.get(&self.id)?.header()?;
+            let (v, _) = controllers::glow_scalar(self.p, self.owner, &h, f).ok()?;
+            v.is_finite().then_some(v)
+        };
+        let opacity = read(field(2)?).ok_or("shadow_opacity")? * 100. / 255.;
+        let direction = read(field(3)?).ok_or("shadow_angle")?;
+        let distance = read(field(4)?).ok_or("shadow_distance")?;
+        let softness = read(field(5)?).ok_or("shadow_blur")?;
         let only = field(6)?;
         if expression(only) {
             return Err("shadow_switch");
@@ -948,6 +1331,7 @@ impl Context<'_, '_, '_> {
             return Err("shadow_range");
         }
         let Content::Text { shadow, .. } = &mut item.content else { return Err("shadow_input") };
+        item.literal.shadow_source = source;
         *shadow = Some(super::Shadow { color, opacity, only, direction, distance, softness, motion: Default::default() });
         Ok(())
     }
@@ -1007,13 +1391,36 @@ pub(in super::super) fn project<'f, 'a>(
                 }
             }
         }
+        if fx.match_name() == "ADBE Radial Shadow" {
+            let ctx = Context { p, owner, comps, slot, id };
+            match ctx.radial(items, &p.effect_params(fx), _h) {
+                Ok(()) => {
+                    for item in items.iter_mut() {
+                        item.literal.fx_channels.insert("radial_shadow_projected");
+                        if item.literal.shadow_source.is_some() {
+                            item.literal.fx_channels.insert("radial_shadow_link");
+                        }
+                    }
+                    continue;
+                }
+                Err(tag) => {
+                    for item in items.iter_mut() {
+                        item.literal.fx_channels.insert(tag);
+                    }
+                }
+            }
+        }
         let color_issue = unresolved_color(p, fx);
         let generic_issue = color_issue.filter(|_| fx.match_name() != "ADBE Tritone");
         let mut stages = std::collections::BTreeSet::new();
         if generic_issue == Some("unresolved_color_formula") && !items.is_empty() {
             let ctx = Context { p, owner, comps, slot, id };
-            stages.insert(formula_stage(fx.match_name()));
+            let stage = formula_stage(fx.match_name());
+            stages.insert(stage);
             let fields = p.effect_params(fx);
+            if stage.contains("shadow") {
+                trace_shadow(&fields, &mut stages);
+            }
             for field in fields.iter().filter(|f| f.kind == ParamKind::Color && expression(f)).take(4) {
                 stages.insert(match ctx.paint(field) {
                     Ok((_, Some(_))) => "formula_stage_linked",

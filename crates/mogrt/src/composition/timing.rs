@@ -8,6 +8,62 @@ use craft_aep::{LayerHeader, PropNode, Rational};
 mod tests {
     use super::*;
     #[test]
+    fn vector_and_text_shadows_follow_trim_reverse_and_freeze() -> Result<(), R> {
+        use crate::composition::{Content, Shadow};
+        let shadow = || Shadow {
+            only: false,
+            color: [1.; 4],
+            opacity: 0.,
+            direction: 45.,
+            distance: 0.,
+            softness: 3.,
+            motion: [vec![(0, 0.), (100, 100.)], vec![(0, 45.), (100, 135.)], vec![(0, 0.), (100, 20.)], vec![]],
+        };
+        let mut vector = super::super::tests::child();
+        vector.literal.vector_shadow = Some(shadow());
+        let mut text = super::super::tests::child();
+        text.content = Content::Text { value: "sample".into(), face: "test".into(), size: 20., fill: [1.; 4], shadow: Some(shadow()) };
+        let mut w =
+            Window { authored: vec![], warp: None, scale: (1, 1), delay: -50, visible: None, source: Rational { num: 1, den: 1 }, remap: false };
+        for l in [&mut vector, &mut text] {
+            w.apply(l, 5)?;
+        }
+        assert_eq!(vector.literal.vector_shadow.as_ref().ok_or(R::Effect)?.opacity, 50.);
+        w.warp = Some(Warp::new(vec![(0, 50.), (10, 25.), (15, 25.), (25, 0.)], 0, 25)?);
+        for l in [&mut vector, &mut text] {
+            w.apply(l, 5)?;
+        }
+        let a = vector.literal.vector_shadow.as_ref().ok_or(R::Effect)?;
+        let Content::Text { shadow: Some(b), .. } = &text.content else { return Err(R::Effect) };
+        assert_eq!(a.motion, b.motion);
+        for s in [a, b] {
+            assert_eq!([s.opacity, s.direction, s.distance, s.softness], [100., 135., 20., 3.]);
+            assert_eq!(s.motion[2], [(0, 20.), (10, 15.), (15, 15.), (25, 10.)]);
+        }
+        Ok(())
+    }
+    #[test]
+    fn measured_receiver_keeps_reverse_motion_only_with_continuous_coverage() -> Result<(), R> {
+        use crate::composition::masks::Mask;
+        let quad = |x: f64| [[x, 0.], [x + 10., 0.], [x + 10., 10.], [x, 10.]].map(|[x, y]| [x, y, 0., 0., 0., 0.]).to_vec();
+        let warp = Warp::new(vec![(0, 100.), (50, 0.)], 0, 50)?;
+        let mut l = super::super::tests::child();
+        l.literal.fx_channels.extend(["vector_rect_approximate", "vector_rect_measured"]);
+        l.matte_loss.push("matte_geometry_projected");
+        let receiver = Mask { mode: "add", inverted: false, opacity: 1., feather: 0., expansion: 0., edges: vec![], keys: vec![(0, quad(0.))] };
+        let plate = Mask { mode: "subtract", keys: vec![(0, quad(-2.)), (100, quad(4.))], ..receiver.clone() };
+        l.masks = vec![receiver, plate];
+        warp.apply(&mut l, 5)?;
+        assert!(l.literal.fx_channels.contains("matte_remap_overlap_verified"));
+        assert_eq!(l.masks[1].keys, [(0, quad(4.)), (50, quad(-2.))]);
+        // Both endpoints overlap but the interpolated plate collapses halfway.
+        let mut rotated = quad(0.);
+        rotated.rotate_left(2);
+        l.masks[1].keys = vec![(0, quad(0.)), (100, rotated)];
+        assert_eq!(warp.apply(&mut l, 5), Err(R::Mask));
+        Ok(())
+    }
+    #[test]
     fn inverted_preview_requires_shared_space_when_remapped() -> Result<(), R> {
         let mut leaf = super::super::tests::child();
         let warp = Warp::new(vec![(0, 100.), (50, 0.)], 0, 50)?;
@@ -296,9 +352,17 @@ impl Window {
                 *base = first.1;
             }
         }
-        if let crate::composition::Content::Text { shadow: Some(shadow), .. } = &mut l.content {
-            for keys in &mut shadow.motion {
+        let text_shadow = match &mut l.content {
+            crate::composition::Content::Text { shadow, .. } => shadow.as_mut(),
+            _ => None,
+        };
+        for shadow in text_shadow.into_iter().chain(l.literal.vector_shadow.as_mut()) {
+            let bases = [&mut shadow.opacity, &mut shadow.direction, &mut shadow.distance, &mut shadow.softness];
+            for (keys, base) in shadow.motion.iter_mut().zip(bases) {
                 self.scalar_track(keys)?;
+                if let Some((_, value)) = keys.first() {
+                    *base = *value;
+                }
             }
         }
         if let Some(warp) = &self.warp {
@@ -600,16 +664,24 @@ impl Warp {
             }
         }
         self.retime(&mut l.positions, |a, b, f| point(*a, *b, f), 512)?;
+        self.masks(&mut l.masks, frame)?;
         // A remapped preview receiver has only approximate local coordinates.
-        // Without the nested ink anchor, an independently evaluated inverted
-        // plate can expose the entire fill. Retry both in stored space.
+        // A shape-only stack has no ink anchor. Accept its projected clock
+        // only when subtraction demonstrably survives the remap.
         if l.literal.fx_channels.contains("vector_rect_approximate")
             && l.matte_loss.contains(&"matte_geometry_projected")
             && !l.matte_loss.contains(&"matte_ink_anchor_resolved")
         {
-            return Err(R::Mask);
+            if !l.literal.fx_channels.contains("vector_rect_measured")
+                || l.matte_loss.contains(&"matte_nested_ink_bounds")
+                || l.omitted_matte()
+                || !super::super::matte::continuous_subtraction(&l.masks)
+            {
+                return Err(R::Mask);
+            }
+            l.literal.fx_channels.insert("matte_remap_overlap_verified");
         }
-        self.masks(&mut l.masks, frame)
+        Ok(())
     }
     fn masks(&self, masks: &mut [crate::composition::masks::Mask], frame: u32) -> Result<(), R> {
         // The renderer samples opacity at geometry key times. Retiming

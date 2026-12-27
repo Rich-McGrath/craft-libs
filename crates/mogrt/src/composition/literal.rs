@@ -513,6 +513,7 @@ pub type GradientStops = Vec<(f64, [f32; 4])>;
 // Radial, start, end, stops, opacity and provenance of the color record.
 pub type VectorGradient = (bool, [f64; 2], [f64; 2], GradientStops, f64, &'static str, Vec<(f64, f32)>);
 
+pub type RadialShadow = ([f32; 4], [f64; 2], f64, f64, bool, f64, f64);
 pub type RadialRamp = ([f32; 4], [f32; 4], [f64; 2], f64);
 
 type Midtone = ((u32, u32, usize, usize), [f32; 4], [f32; 2]);
@@ -547,6 +548,9 @@ pub(super) struct Inspection {
     pub glow: Option<([f32; 4], f64, f64, f64)>,
     pub ramp: Option<([f32; 4], [f32; 4], f64, f64)>,
     pub radial: Option<RadialRamp>,
+    pub shadow_source: Option<(u32, u32, usize, usize)>,
+    pub radial_shadow: Option<RadialShadow>,
+    pub radial_divisor: Option<f64>,
     pub stroke_source: Option<(u32, u32, usize, usize)>,
     pub fill_source: Option<(u32, u32, usize, usize)>,
     pub fx_channels: std::collections::BTreeSet<&'static str>,

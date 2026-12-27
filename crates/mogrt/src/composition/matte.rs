@@ -107,6 +107,197 @@ fn retry_bounds(receiver: &Mask, plates: &[Mask], t: i32) -> Option<&'static str
     Some(tag)
 }
 
+// A moving edge and point give a quadratic signed area. Its three
+// Bernstein coefficients bound that area for the entire linear interval.
+// Strictly convex quads overlap iff no edge of either separates them.
+type Segment = [XY; 2];
+fn overlaps(a: &[Segment; 4], b: &[Segment; 4]) -> bool {
+    let cross = |x: XY, y: XY| x[0] * y[1] - x[1] * y[0];
+    let delta = |x: XY, y: XY| [x[0] - y[0], x[1] - y[1]];
+    let check = |p: &[Segment; 4], q: &[Segment; 4]| {
+        let sign = cross(delta(p[1][0], p[0][0]), delta(p[2][0], p[0][0])).signum();
+        (0..4).all(|i| {
+            let u = p[i];
+            let v = p[(i + 1) % 4];
+            let x = delta(v[0], u[0]);
+            let y = delta(v[1], u[1]);
+            let inside = |w: &Segment| {
+                let s = delta(w[0], u[0]);
+                let t = delta(w[1], u[1]);
+                sign * cross(x, s) > 1e-8 && sign * cross(y, t) > 1e-8 && sign * (cross(x, t) + cross(y, s)) > 2e-8
+            };
+            inside(&p[(i + 2) % 4]) && q.iter().any(inside)
+        })
+    };
+    check(a, b) && check(b, a)
+}
+
+pub(super) fn continuous_subtraction(masks: &[Mask]) -> bool {
+    let Some((receiver, plates)) = masks.split_first() else { return false };
+    if !(1..=15).contains(&plates.len()) || receiver.mode != "add" || plates.iter().any(|m| m.mode != "subtract") {
+        return false;
+    }
+    let mut ticks = vec![];
+    for m in masks {
+        if m.inverted
+            || m.keys.is_empty()
+            || m.expansion != 0.
+            || m.feather != 0.
+            || m.edges.iter().any(|k| k.1[1..] != [0.; 2])
+            || m.keys.iter().any(|k| k.1.len() != 4 || k.1.iter().any(|v| v[2..] != [0.; 4]))
+        {
+            return false;
+        }
+        ticks.extend(m.keys.iter().map(|k| k.0).chain(m.edges.iter().map(|k| k.0)));
+    }
+    ticks.sort_unstable();
+    ticks.dedup();
+    if ticks.len() > 2048 {
+        return false;
+    }
+    if ticks.len() == 1 {
+        ticks.push(ticks[0]);
+    }
+    let mut verified = false;
+    for t in ticks.windows(2) {
+        let live = |m: &Mask| t.iter().any(|&time| m.sample_edges(time).0 > 0.);
+        if !live(receiver) || !plates.iter().any(live) {
+            continue;
+        }
+        let segment = |m: &Mask| {
+            let at = |time| super::masks::interpolate(&m.keys, time, |a, b, u| a.iter().zip(b).map(|(a, b)| super::masks::mix(a, b, u)).collect());
+            let a = at(t[0])?;
+            let b = at(t[1])?;
+            Some(std::array::from_fn::<_, 4, _>(|i| [[a[i][0], a[i][1]], [b[i][0], b[i][1]]]))
+        };
+        let Some(r) = segment(receiver) else { return false };
+        if !plates.iter().any(|p| live(p) && segment(p).is_some_and(|q| overlaps(&r, &q))) {
+            return false;
+        }
+        verified = true;
+    }
+    verified
+}
+
+// A sibling outside the receiver must not disqualify every other plate.
+// Keep the stored alpha clock. Change a point sample only when both
+// adjacent intervals (including joins back to stored space) remain covered.
+fn recover_plate(receiver: &Mask, stored: &mut Mask, evaluated: &Mask) -> &'static str {
+    if receiver.mode != "add"
+        || stored.mode != "subtract"
+        || evaluated.mode != "subtract"
+        || [receiver, &*stored, evaluated].iter().any(|m| {
+            m.inverted
+                || m.keys.is_empty()
+                || m.feather != 0.
+                || m.expansion != 0.
+                || m.edges.iter().any(|k| k.1[1..] != [0.; 2])
+                || m.keys.iter().any(|k| k.1.len() != 4 || k.1.iter().any(|v| v[2..] != [0.; 4]))
+        })
+    {
+        return "matte_retry_topology";
+    }
+    let mut times = vec![];
+    for m in [receiver, &*stored, evaluated] {
+        times.extend(m.keys.iter().map(|k| k.0).chain(m.edges.iter().map(|k| k.0)));
+    }
+    times.sort_unstable();
+    times.dedup();
+    if !(2..=512).contains(&times.len()) {
+        return "matte_retry_clock";
+    }
+    let path = |m: &Mask, t| {
+        super::masks::interpolate(&m.keys, t, |a, b, u| a.iter().zip(b).map(|(a, b)| super::masks::mix(a, b, u)).collect()).unwrap_or_default()
+    };
+    let mut current = Vec::with_capacity(times.len());
+    let mut target = Vec::with_capacity(times.len());
+    let mut next = Vec::with_capacity(times.len());
+    let mut edges = Vec::with_capacity(times.len());
+    let mut active = Vec::with_capacity(times.len());
+    for &t in &times {
+        let alpha = stored.sample_edges(t).0;
+        if (alpha - evaluated.sample_edges(t).0).abs() > 1e-6 {
+            return "matte_retry_alpha";
+        }
+        active.push(alpha > 0. && receiver.sample_edges(t).0 > 0.);
+        edges.push((t, [alpha, 0., 0.]));
+        current.push((t, path(stored, t)));
+        target.push(path(receiver, t));
+        next.push(path(evaluated, t));
+    }
+    let join = |a: &[[f64; 6]], b: &[[f64; 6]]| std::array::from_fn::<_, 4, _>(|i| [[a[i][0], a[i][1]], [b[i][0], b[i][1]]]);
+    let mut rebased = false;
+    for pass in 0..2 {
+        if pass == 1 {
+            // One fixed change of basis for the whole animation. Match the
+            // first active, noncollapsed stored footprint inside the receiver.
+            // Never recenter subsequent frames, which would erase motion.
+            let span = |v: &[[f64; 6]], axis: usize| {
+                let lo = v.iter().map(|p| p[axis]).fold(f64::INFINITY, f64::min);
+                let hi = v.iter().map(|p| p[axis]).fold(f64::NEG_INFINITY, f64::max);
+                ((lo + hi) * 0.5, hi - lo)
+            };
+            let mut reason = "matte_rebase_no_reference";
+            let reference = (0..times.len()).find_map(|i| {
+                let old = &current[i].1;
+                let new = &next[i];
+                if !active[i] || !overlaps(&join(old, old), &join(&target[i], &target[i])) {
+                    return None;
+                }
+                let mut basis = [[0.; 3]; 2];
+                for (k, b) in basis.iter_mut().enumerate() {
+                    let (c, w) = span(old, k);
+                    let (d, h) = span(new, k);
+                    if w < 0.01 || h < 0.01 || !(1. / 64.0..=64.).contains(&(w / h)) {
+                        reason = "matte_rebase_extent";
+                        return None;
+                    }
+                    *b = [c, d, w / h];
+                }
+                Some(basis)
+            });
+            let Some(basis) = reference else {
+                return reason;
+            };
+            for v in next.iter_mut().flatten() {
+                for (k, [to, from, scale]) in basis.into_iter().enumerate() {
+                    v[k] = to + (v[k] - from) * scale;
+                    if !v[k].is_finite() || v[k].abs() > 100_000. {
+                        return "matte_rebase_range";
+                    }
+                }
+            }
+            rebased = true;
+        }
+        let mut changed = false;
+        let mut eligible = false;
+        for i in 0..times.len() {
+            if !active[i] || !current[i].1.iter().flatten().zip(next[i].iter().flatten()).any(|(x, y)| (x - y).abs() > 0.001) {
+                continue;
+            }
+            eligible = true;
+            let safe = |j: usize| {
+                let proposed = join(&next[i], &current[j].1);
+                overlaps(&join(&target[i], &target[j]), &proposed) && overlaps(&join(&current[i].1, &current[j].1), &proposed)
+            };
+            if (i == 0 || safe(i - 1)) && (i + 1 == times.len() || safe(i + 1)) {
+                current[i].1.clone_from(&next[i]);
+                changed = true;
+            }
+        }
+        if changed {
+            super::graph::timing::compact_motion(&mut current, &mut edges);
+            stored.keys = current;
+            stored.edges = edges;
+            return if rebased { "matte_rebase_estimated" } else { "matte_retry_motion_recovered" };
+        }
+        if !eligible {
+            return if rebased { "matte_rebase_static" } else { "matte_retry_no_active_delta" };
+        }
+    }
+    "matte_rebase_disjoint"
+}
+
 pub(super) fn apply<'f, 'a>(
     p: &Project<'f, 'a>,
     comp: &Comp<'f, 'a>,
@@ -137,6 +328,14 @@ pub(super) fn apply<'f, 'a>(
         && out.iter().all(|l| l.literal.fx_channels.contains("vector_rect_preview"));
     let mut trace = Trace { rectangle_receiver, stop: "missing_source", ..Default::default() };
     let mut rect = selected.and_then(|v| Rectangle::read(p, comp, v, h, duration, matte.mode, (true, &mut trace)));
+    let retry =
+        !resolve_matte && matte.mode == MatteMode::AlphaInverted && out.iter().any(|l| l.literal.fx_channels.contains("vector_rect_measured"));
+    let mut candidate = if retry {
+        let mut trace = Trace { rectangle_receiver: true, ..Default::default() };
+        selected.and_then(|v| Rectangle::read(p, comp, v, h, duration, matte.mode, (true, &mut trace)))
+    } else {
+        None
+    };
     let omissions = if let Some(r) = &rect {
         let mut tags = r.omitted.clone();
         tags.push("matte_projection");
@@ -160,13 +359,40 @@ pub(super) fn apply<'f, 'a>(
             r.project_all(l, h, duration)
         });
         let static_effect = rect.as_ref().zip(projected.as_deref()).is_some_and(|(r, masks)| r.unresolved_static_effect(masks));
-        if let Some(masks) = projected.filter(|_| !static_effect) {
+        if let Some(mut masks) = projected.filter(|_| !static_effect) {
             if !resolve_matte
                 && l.literal.fx_channels.contains("vector_rect_approximate")
                 && let Some(receiver) = l.masks.first()
                 && let Some(tag) = retry_bounds(receiver, &masks, (h.duration_units / 2) as i32)
             {
                 l.literal.fx_channels.insert(tag);
+            }
+            if retry
+                && l.literal.fx_channels.contains("vector_rect_measured")
+                && let Some(receiver) = l.masks.first()
+            {
+                if let Some(projected) = candidate
+                    .as_mut()
+                    .filter(|r| r.omitted.contains(&"matte_geometry_projected") && !r.omitted.contains(&"matte_nested_ink_bounds"))
+                    .and_then(|r| r.project_all(l, h, duration))
+                    .filter(|v| v.len() == masks.len())
+                {
+                    let mut cost: usize = masks.iter().map(|m| m.keys.len() * m.keys[0].1.len()).sum();
+                    for (m, other) in masks.iter_mut().zip(projected) {
+                        let mut updated = m.clone();
+                        let tag = recover_plate(receiver, &mut updated, &other);
+                        let proposed = cost - m.keys.len() * m.keys[0].1.len() + updated.keys.len() * updated.keys[0].1.len();
+                        if proposed <= 8192 {
+                            cost = proposed;
+                            *m = updated;
+                            l.literal.fx_channels.insert(tag);
+                        } else {
+                            l.literal.fx_channels.insert("matte_retry_budget");
+                        }
+                    }
+                } else {
+                    l.literal.fx_channels.insert("matte_retry_no_projection");
+                }
             }
             l.masks.extend(masks);
             if let Some(r) = rect.as_ref() {
@@ -2122,6 +2348,23 @@ fn moving_ink_anchor_uses_child_ticks_and_pre_scale_baseline_pixels() -> Result<
     assert_eq!(viewport.local_corners(10).ok_or("middle")?[0], [45., 30.]);
     assert_eq!(viewport.local_corners(15).ok_or("end")?[0], [30., 35.]);
     Ok(())
+}
+
+#[test]
+fn retry_replaces_active_motion_and_keeps_unsafe_transitions_stored() {
+    let quad = |x: f64| [[x, 0.], [x + 10., 0.], [x + 10., 10.], [x, 10.]].map(|[x, y]| [x, y, 0., 0., 0., 0.]).to_vec();
+    let receiver = Mask { mode: "add", inverted: false, opacity: 1., feather: 0., expansion: 0., edges: vec![], keys: vec![(0, quad(0.))] };
+    let mut original = Mask { mode: "subtract", keys: vec![(0, quad(2.)), (30, quad(2.))], ..receiver.clone() };
+    let evaluated = Mask { keys: vec![(0, quad(2.)), (10, quad(4.)), (20, quad(60.)), (30, quad(2.))], ..original.clone() };
+    assert_eq!(recover_plate(&receiver, &mut original, &evaluated), "matte_retry_motion_recovered");
+    assert_eq!(original.keys, [(0, quad(2.)), (10, quad(4.)), (20, quad(2.)), (30, quad(2.))]);
+    let mut held = Mask { mode: "subtract", keys: vec![(0, quad(2.)), (30, quad(2.))], ..receiver.clone() };
+    let distant = Mask { keys: vec![(0, quad(102.)), (10, quad(104.)), (30, quad(102.))], ..held.clone() };
+    assert_eq!(recover_plate(&receiver, &mut held, &distant), "matte_rebase_estimated");
+    assert_eq!(held.keys[1], (10, quad(4.)));
+    let mut unsafe_plate = evaluated;
+    unsafe_plate.edges.push((10, [0.; 3]));
+    assert_eq!(recover_plate(&receiver, &mut original, &unsafe_plate), "matte_retry_alpha");
 }
 
 #[test]
