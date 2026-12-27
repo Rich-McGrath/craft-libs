@@ -378,17 +378,22 @@ pub(super) fn apply<'f, 'a>(
                     .filter(|v| v.len() == masks.len())
                 {
                     let mut cost: usize = masks.iter().map(|m| m.keys.len() * m.keys[0].1.len()).sum();
+                    let mut estimated = false;
                     for (m, other) in masks.iter_mut().zip(projected) {
                         let mut updated = m.clone();
                         let tag = recover_plate(receiver, &mut updated, &other);
                         let proposed = cost - m.keys.len() * m.keys[0].1.len() + updated.keys.len() * updated.keys[0].1.len();
                         if proposed <= 8192 {
                             cost = proposed;
+                            estimated |= tag == "matte_rebase_estimated";
                             *m = updated;
                             l.literal.fx_channels.insert(tag);
                         } else {
                             l.literal.fx_channels.insert("matte_retry_budget");
                         }
+                    }
+                    if estimated && l.masks.len() == 1 {
+                        l.literal.rebased_inner = masks.len();
                     }
                 } else {
                     l.literal.fx_channels.insert("matte_retry_no_projection");
@@ -496,6 +501,7 @@ struct PlateMotion {
     local_position: XY,
     transform: Option<PlateTransform>,
     opacity: Vec<(i32, f64)>,
+    fill_opacity: Vec<(i32, f64)>,
     sizes: super::formula::Motion,
     group: super::formula::Motion,
     offset: super::formula::Motion,
@@ -782,7 +788,10 @@ fn plates<'f, 'a>(
                 }
             }
             if let Some(PropNode::Property(prop)) = transform.get("ADBE Vector Group Opacity") {
-                if let Some(track) = super::controllers::group_opacity(project, l, h, prop, delay, omitted) {
+                if let Some(track) = super::controllers::matte_paint_opacity(project, l, h, prop, delay, omitted) {
+                    if track.iter().any(|k| k.1 < 1.) && !omitted.contains(&"matte_group_alpha_projected") {
+                        omitted.push("matte_group_alpha_projected");
+                    }
                     motion.opacity = track;
                 } else if !omitted.contains(&"group_opacity_unresolved") {
                     omitted.push("group_opacity_unresolved");
@@ -821,6 +830,14 @@ fn plates<'f, 'a>(
         }
         *stage = "plate_contents";
         let PropNode::Group(contents) = v.get("ADBE Vectors Group")? else { return None };
+        if let Some(node) = contents.find(&["ADBE Vector Graphic - Fill", "ADBE Vector Fill Opacity"]) {
+            *stage = "matte_fill_opacity_unresolved";
+            let PropNode::Property(prop) = node else { return None };
+            motion.fill_opacity = super::controllers::matte_paint_opacity(project, l, h, prop, delay, omitted)?;
+            if motion.fill_opacity.iter().any(|k| k.1 < 1.) && !omitted.contains(&"matte_fill_alpha_projected") {
+                omitted.push("matte_fill_alpha_projected");
+            }
+        }
         // One closed, filled path can be projected directly. Its handles
         // are absolute layer points until the receiver transform is applied.
         if groups.len() == 1 && shape.items.iter().any(|i| matches!(i, craft_aep::ShapeItem::Path { .. })) {
@@ -894,7 +911,7 @@ fn plates<'f, 'a>(
             let PropNode::Group(g) = entry.node else { return None };
             let allowed: &[&str] = match entry.match_name.as_str() {
                 "ADBE Vector Shape - Rect" => &["ADBE Vector Rect Size", "ADBE Vector Rect Position"],
-                "ADBE Vector Graphic - Fill" => &["ADBE Vector Fill Color"],
+                "ADBE Vector Graphic - Fill" => &["ADBE Vector Fill Color", "ADBE Vector Fill Opacity"],
                 "ADBE Vector Graphic - Stroke" => continue,
                 _ => return None,
             };
@@ -907,6 +924,14 @@ fn plates<'f, 'a>(
             }
         }
         use craft_aep::ShapeItem::{Fill, Rect, Stroke};
+        if !motion.fill_opacity.is_empty()
+            && motion.fill_opacity.iter().all(|k| k.1 == 0.)
+            && matches!(shape.items.as_slice(), [Rect { .. }, Stroke { .. }, Fill { .. }] | [Rect { .. }, Fill { .. }, Stroke { .. }])
+        {
+            // A disabled fill must not erase the stroke or turn it into a solid plate.
+            shape.items.retain(|i| !matches!(i, Fill { .. }));
+            motion.fill_opacity.clear();
+        }
         if let [Rect { .. }, Stroke { stroke, .. }] = shape.items.as_slice() {
             *stage = "plate_rect_stroke";
             if stroke.join.value != craft_aep::StrokeJoin::Miter
@@ -1390,6 +1415,13 @@ impl Rectangle {
             omitted.extend(tags.into_iter().filter(|s| matches!(*s, "other_vector_expression" | "fill_expression")));
         }
         super::controllers::apply(p, l, h, &mut scan, super::controllers::Scope::Matte);
+        if scan.fx_channels.contains("matte_switch_unresolved") {
+            *stage = "matte_switch_unresolved";
+            return None;
+        }
+        if scan.fx_channels.contains("matte_switch_numeric") {
+            omitted.push("matte_switch_numeric");
+        }
         *stage = "matte_channels";
         if scan.animated != [positions.len(), scales.len(), rotations.len(), opacities.len()].iter().filter(|n| **n > 0).count() {
             return None;
@@ -1804,7 +1836,7 @@ impl Rectangle {
             return Some(0.);
         }
         let blend = |x: f64, y: f64, f: f64| x + (y - x) * f;
-        let group = self.motions.get(self.part).map_or(1., |m| sample(&m.opacity, 1., t, blend));
+        let group = self.motions.get(self.part).map_or(1., |m| sample(&m.opacity, 1., t, blend) * sample(&m.fill_opacity, 1., t, blend));
         let a = group * sample(&self.opacities, self.opacity, t, blend);
         if let Some((delay, child)) = self.active_child() {
             return Some(a * child.alpha(t.checked_sub(*delay)?)?);
@@ -1838,7 +1870,7 @@ impl Rectangle {
             }
         }
         if let Some(m) = self.motions.get(self.part) {
-            for (t, _) in &m.opacity {
+            for (t, _) in m.opacity.iter().chain(&m.fill_opacity) {
                 add(*t)?;
             }
             for (t, _) in m.sizes.iter().chain(&m.group).chain(&m.offset) {
@@ -1939,6 +1971,10 @@ impl Rectangle {
         let mut times = vec![0];
         self.times(0, &mut times)?;
         if self.parent.is_some()
+            || self
+                .motions
+                .get(self.part)
+                .is_some_and(|m| [m.opacity.len(), m.fill_opacity.len(), self.opacities.len()].iter().filter(|&&n| n > 1).count() > 1)
             || self.motions.get(self.part).and_then(|m| m.transform.as_ref()).is_some_and(|tr| tr.scale.len() > 1)
             || (!self.scales.is_empty() && !self.motions.is_empty())
             || self.inner.is_some()
@@ -1992,7 +2028,7 @@ impl Rectangle {
             if self.inner.is_some()
                 || self.visible.is_some()
                 || !self.opacities.is_empty()
-                || self.motions.get(self.part).is_some_and(|m| !m.opacity.is_empty())
+                || self.motions.get(self.part).is_some_and(|m| !m.opacity.is_empty() || !m.fill_opacity.is_empty())
             {
                 edges.push((t, [self.alpha(t)?, 0., 0.]));
             }
@@ -2350,6 +2386,21 @@ fn moving_ink_anchor_uses_child_ticks_and_pre_scale_baseline_pixels() -> Result<
     Ok(())
 }
 
+#[test]
+fn matte_fill_and_group_alpha_sample_independently_before_nesting() {
+    let mut plate = synthetic_plate();
+    plate.opacity = 0.8;
+    plate.motions.push(PlateMotion { opacity: vec![(0, 0.), (20, 1.)], fill_opacity: vec![(0, 1.), (10, 0.5), (20, 0.)], ..Default::default() });
+    let mut viewport = synthetic_plate();
+    viewport.opacity = 0.5;
+    viewport.inner = Some((5, Box::new(plate)));
+    let mut ticks = vec![];
+    assert_eq!(viewport.times(0, &mut ticks), Some(()));
+    assert!(ticks.contains(&15));
+    assert_eq!(viewport.alpha(5), Some(0.));
+    assert_eq!(viewport.alpha(15), Some(0.1));
+    assert_eq!(viewport.alpha(25), Some(0.));
+}
 #[test]
 fn retry_replaces_active_motion_and_keeps_unsafe_transitions_stored() {
     let quad = |x: f64| [[x, 0.], [x + 10., 0.], [x + 10., 10.], [x, 10.]].map(|[x, y]| [x, y, 0., 0., 0., 0.]).to_vec();

@@ -1047,6 +1047,41 @@ pub(super) fn group_opacity<'f, 'a>(
     delay: i32,
     diagnostics: &mut Vec<&'static str>,
 ) -> Option<Vec<(i32, f64)>> {
+    opacity_track(p, layer, h, prop, delay, diagnostics, opacity_units)
+}
+
+// AEP §3.9, fixtures 454–461: unlike transform opacity, the vector
+// paint and group values are percentages even when no key reaches 100.
+fn paint_units(keys: &mut [(i32, f64)]) -> Option<()> {
+    for (_, v) in keys {
+        *v = super::layers::vector_gradient::paint_percent(&[*v])?;
+    }
+    Some(())
+}
+
+pub(super) fn matte_paint_opacity<'f, 'a>(
+    p: &Project<'f, 'a>,
+    layer: Layer<'f, 'a>,
+    h: &CompHeader,
+    prop: craft_aep::Property<'f, 'a>,
+    delay: i32,
+    diagnostics: &mut Vec<&'static str>,
+) -> Option<Track> {
+    if prop.dims() != Some(1) {
+        return None;
+    }
+    opacity_track(p, layer, h, prop, delay, diagnostics, paint_units)
+}
+
+fn opacity_track<'f, 'a>(
+    p: &Project<'f, 'a>,
+    layer: Layer<'f, 'a>,
+    h: &CompHeader,
+    prop: craft_aep::Property<'f, 'a>,
+    delay: i32,
+    diagnostics: &mut Vec<&'static str>,
+    normalize: fn(&mut [(i32, f64)]) -> Option<()>,
+) -> Option<Track> {
     let (clock, frame) = (h.time_base.timescale, h.time_base.frame_duration);
     let mut tag = |name| {
         if !diagnostics.contains(&name) {
@@ -1060,7 +1095,7 @@ pub(super) fn group_opacity<'f, 'a>(
         prop.static_value().and_then(|v| v.first().copied()).map(|x| vec![(0, x)])
     };
     if let Some(keys) = &mut base
-        && opacity_units(keys).is_none()
+        && normalize(keys).is_none()
     {
         base = None;
     }
@@ -1392,17 +1427,48 @@ pub(super) fn apply<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, h: &CompH
         scan.rotation_keys = keys;
     }
     if let Some(condition) = visibility {
-        scan.fx_channels.insert("opacity_switch");
-        scan.fx_channels.insert(if condition.1 { "opacity_switch_on" } else { "opacity_switch_off" });
-        scan.switches.push(condition);
-        scan.opacity = Some(100.);
-        scan.opacity_keys = vec![(0, 100.)];
-        scan.projected |= 2;
+        apply_visibility(scan, scope, condition);
     }
     scan.sampling_issue = issue;
     if key_failure {
         scan.projected |= 128;
     }
+}
+
+fn apply_visibility(scan: &mut Inspection, scope: Scope, condition: (String, bool)) {
+    // A matte is sampled directly, without a live per-mask switch.
+    // Preserve the evaluated numeric opacity. A switch lacking such a
+    // projection must be reported by the matte reader, never set to 100.
+    if matches!(scope, Scope::Matte) {
+        let resolved = scan.projected & 2 != 0 && scan.opacity.is_some() && !scan.opacity_keys.is_empty();
+        scan.fx_channels.insert(if resolved { "matte_switch_numeric" } else { "matte_switch_unresolved" });
+        return;
+    }
+    scan.fx_channels.insert("opacity_switch");
+    scan.fx_channels.insert(if condition.1 { "opacity_switch_on" } else { "opacity_switch_off" });
+    scan.switches.push(condition);
+    scan.opacity = Some(100.);
+    scan.opacity_keys = vec![(0, 100.)];
+    scan.projected |= 2;
+}
+
+#[test]
+fn matte_switch_does_not_override_numeric_opacity() {
+    let mut scan = Inspection::default();
+    apply_visibility(&mut scan, Scope::Matte, ("enable".into(), true));
+    assert!(scan.fx_channels.contains("matte_switch_unresolved"));
+    assert_eq!(scan.opacity, None);
+    let mut scan = Inspection::default();
+    scan.opacity = Some(0.);
+    scan.opacity_keys = vec![(0, 0.), (10, 100.)];
+    scan.projected |= 2;
+    apply_visibility(&mut scan, Scope::Matte, ("enable".into(), true));
+    assert!(scan.fx_channels.contains("matte_switch_numeric"));
+    assert_eq!(scan.opacity_keys, [(0, 0.), (10, 100.)]);
+    assert!(scan.switches.is_empty());
+    apply_visibility(&mut scan, Scope::Layer, ("enable".into(), true));
+    assert_eq!(scan.opacity, Some(100.));
+    assert_eq!(scan.switches.len(), 1);
 }
 #[cfg(test)]
 mod tests {
@@ -1425,6 +1491,19 @@ mod tests {
         }
         assert_eq!(exactly([2, 2].into_iter()), None);
     }
+}
+
+#[test]
+fn matte_paint_uses_percent_even_without_full_scale_keys() {
+    let mut keys = [(0, 0.), (10, 1.), (20, 40.), (30, 0.5)];
+    assert_eq!(paint_units(&mut keys), Some(()));
+    assert_eq!(keys, [(0, 0.), (10, 0.01), (20, 0.4), (30, 0.005)]);
+    for v in [-1., 101., f64::NAN] {
+        assert!(paint_units(&mut [(0, v)]).is_none());
+    }
+    let mut layer = [(0, 1.)];
+    assert_eq!(opacity_units(&mut layer), Some(()));
+    assert_eq!(layer, [(0, 1.)]);
 }
 
 #[test]

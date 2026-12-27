@@ -551,6 +551,7 @@ pub(super) struct Inspection {
     pub shadow_source: Option<(u32, u32, usize, usize)>,
     pub radial_shadow: Option<RadialShadow>,
     pub radial_divisor: Option<f64>,
+    pub rebased_inner: usize,
     pub stroke_source: Option<(u32, u32, usize, usize)>,
     pub fill_source: Option<(u32, u32, usize, usize)>,
     pub fx_channels: std::collections::BTreeSet<&'static str>,

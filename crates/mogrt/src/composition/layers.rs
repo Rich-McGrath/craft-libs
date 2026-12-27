@@ -241,6 +241,16 @@ pub(super) fn rectangle(layer: &craft_aep::Layer<'_, '_>) -> Option<Content> {
 }
 
 impl Layer {
+    /// Number of estimated inner subtractors before a separate animated
+    /// inverse matte. Preserve the boundary for optional cutout previews.
+    pub fn estimated_inner_masks(&self) -> Option<usize> {
+        let n = self.literal.rebased_inner;
+        if n == 0 || n + 1 >= self.masks.len() || self.masks[0].mode != "add" || !self.masks[1..].iter().all(|m| m.mode == "subtract" && !m.inverted)
+        {
+            return None;
+        }
+        self.masks[1 + n..].iter().any(|m| m.keys.len() > 1 || m.edges.len() > 1).then_some(n)
+    }
     /// Compositing mode on a native vector graphic with a typed blend mode.
     pub fn vector_blend(&self) -> Option<&'static str> {
         self.literal.vector_blend

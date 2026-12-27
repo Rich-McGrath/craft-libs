@@ -123,7 +123,7 @@ fn endpoints(a: [f64; 2], b: [f64; 2], offset: [f64; 2]) -> Option<([f64; 2], [f
 
 // aep-format.md §3.9, fixtures 454/455 and 463/464. Shape paint
 // opacity is a percentage, unlike the normalized transform samples.
-pub(super) fn paint_percent(values: &[f64]) -> Option<f64> {
+pub(in crate::composition) fn paint_percent(values: &[f64]) -> Option<f64> {
     let [n] = values else {
         return None;
     };
