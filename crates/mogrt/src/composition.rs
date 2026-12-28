@@ -67,6 +67,7 @@ pub struct Composition {
     pub layers: Vec<Layer>,
     pub controls: HashMap<String, Target>,
     pub timescale: u32,
+    frame_units: u32,
     key_time: Option<(u64, u64)>,
 }
 
@@ -75,6 +76,13 @@ impl Composition {
     /// Use this for presentation. The raw timescale remains the AEP clock.
     pub fn key_time_ratio(&self) -> (u64, u64) {
         self.key_time.unwrap_or((1, self.timescale.into()))
+    }
+    /// Duration of one root picture, in the same presentation clock as
+    /// the recovered keyframes. Never derive picture rate from clip length.
+    pub fn frame_time_ratio(&self) -> Option<(u64, u64)> {
+        let (n, d) = self.key_time_ratio();
+        let n = n.checked_mul(u64::from(self.frame_units))?;
+        (n > 0 && d > 0).then_some((n, d))
     }
 }
 #[derive(Debug)]
@@ -244,7 +252,7 @@ pub fn decode_detailed(report: &ReadReport) -> Result<Composition, DecodeError> 
             _ => return Err(R::Channel.into()),
         }
     }
-    Ok(Composition { layers, controls, timescale: h.time_base.timescale, key_time })
+    Ok(Composition { layers, controls, timescale: h.time_base.timescale, frame_units: h.time_base.frame_duration, key_time })
 }
 
 impl Layer {

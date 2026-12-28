@@ -37,6 +37,13 @@ pub struct MotionTarget {
     /// Per-unit slider delta is offset + slope * local composition seconds.
     #[serde(skip)]
     pub x_delta: Option<[f64; 2]>,
+    /// Closed categories only. Formula coefficients and layer values stay
+    /// inside the reader and are never exported to diagnostic records.
+    pub baseline: &'static str,
+    #[serde(skip)]
+    x_residual: Option<[f64; 2]>,
+    #[serde(skip)]
+    parent_angle: Option<f64>,
     #[serde(skip)]
     pub parent: Option<u32>,
     #[serde(skip)]
@@ -115,7 +122,28 @@ fn static_av(layer: craft_aep::Layer<'_, '_>, outer: &craft_aep::CompHeader, sou
     Some([xy[0], xy[1], anchor[0], anchor[1], t.scale_percent.value[0], t.scale_percent.value[1], t.rotation_degrees.value])
 }
 
+fn rooted_x([base, slope]: [f64; 2], [change, rate]: [f64; 2], [start, speed]: [f64; 2], slider: f64) -> Option<[f64; 2]> {
+    let velocity = slope + rate * slider;
+    let result = [base + change * slider + velocity * start, velocity * speed];
+    (slider.abs() <= 100_000. && result.iter().all(|v| v.abs() <= 1e6)).then_some(result)
+}
+
+fn static_angle(fallback: f64, scan: &super::literal::Inspection) -> Option<f64> {
+    let a = scan.rotation.unwrap_or(fallback);
+    (a.abs() <= 100_000. && scan.rotation_rate == 0. && scan.rotation_keys.iter().all(|(_, v)| *v == a)).then_some(a)
+}
+
 impl MotionTarget {
+    /// Additional local X displacement relative to what the native reader
+    /// already projected, expressed as offset + rate * root seconds.
+    pub fn x_correction(&self, layer: &super::Layer, slider: f64) -> Option<[f64; 2]> {
+        rooted_x(self.x_residual?, self.x_delta?, self.local_clock(layer)?, slider)
+    }
+    /// Angle already applied by parent::apply to descendant layers only.
+    /// Directly painted layers can follow a different projection route.
+    pub fn projected_parent_angle(&self) -> Option<f64> {
+        self.parent_angle
+    }
     /// Enclosing AV transforms only, ordered outermost first. Maps points
     /// by [a*x + c*y + e, b*x + d*y + f]. No target transform is included.
     pub fn to_root(&self, layer: &super::Layer) -> Option<[f64; 6]> {
@@ -464,6 +492,7 @@ fn collect(report: &crate::ReadReport) -> Option<Vec<MotionLink>> {
     let clocks = Arc::new(clocks);
     let mut layer_budget = 1024usize;
     let mut reads = 1024usize;
+    let mut angle_budget = 64usize;
     let mut count = 0usize;
     'composition: for cid in ids {
         let c = comps.get(&cid)?;
@@ -535,8 +564,8 @@ fn collect(report: &crate::ReadReport) -> Option<Vec<MotionLink>> {
                         }
                     }
                     let single = uses.len() == 1 && !h.is_three_d();
-                    let x_delta = if single && channel == "x" && link.kind == "slider" && super::formula::zero_clock(&ch) {
-                        affine::delta(
+                    let equation = if single && channel == "x" && link.kind == "slider" && super::formula::zero_clock(&ch) {
+                        affine::parse(
                             &code,
                             [
                                 h.in_point().and_then(sec).unwrap_or(f64::NAN),
@@ -547,6 +576,7 @@ fn collect(report: &crate::ReadReport) -> Option<Vec<MotionLink>> {
                     } else {
                         None
                     };
+                    let x_delta = equation.map(affine::Equation::delta);
                     let operation = if x_delta.is_some() {
                         "affineX"
                     } else if single {
@@ -560,6 +590,43 @@ fn collect(report: &crate::ReadReport) -> Option<Vec<MotionLink>> {
                         _ => false,
                     };
                     let tr = l.transform(ch.width.into(), ch.height.into());
+                    use craft_aep::ValueSource::{Default, Stored};
+                    // position_count skips expression followers. As long as
+                    // the leader is static and has no expression, Position X
+                    // was projected from that leader, not the follower.
+                    let mut baseline = "none";
+                    let x_residual = equation.and_then(|eq| {
+                        baseline = "x_leader";
+                        let t = tr.as_ref()?;
+                        if pr.dims() != Some(1) || !static_property("ADBE Position") || !matches!(t.position.source, Default | Stored) {
+                            return None;
+                        }
+                        baseline = "x_value";
+                        let follower = if pr.is_animated() { None } else { pr.static_value().and_then(|v| v.first().copied()) };
+                        let residual = eq.residual(t.position.value[0], follower)?;
+                        baseline = "x_resolved";
+                        Some(residual)
+                    });
+                    // Match the parent's own controller resolution exactly.
+                    // Its rotation can already contain the published value,
+                    // even when it differs from the stored Rotate Z.
+                    let parent_angle =
+                        if operation == "direct" && channel == "rotation" && !descendants.is_empty() && angle_budget > 0 && !pr.is_animated() {
+                            angle_budget -= 1;
+                            baseline = "angle_unknown";
+                            tr.as_ref().and_then(|t| {
+                                if !matches!(t.rotation_degrees.source, Default | Stored) {
+                                    return None;
+                                }
+                                let mut scan = super::literal::parent(l, &ch, true).ok()?;
+                                controllers::apply(&p, l, &ch, &mut scan, controllers::Scope::Parent);
+                                let angle = static_angle(t.rotation_degrees.value, &scan)?;
+                                baseline = if scan.rotation.is_some() { "angle_projected" } else { "angle_stored" };
+                                Some(angle)
+                            })
+                        } else {
+                            None
+                        };
                     let scale = tr
                         .as_ref()
                         .filter(|t| {
@@ -593,6 +660,9 @@ fn collect(report: &crate::ReadReport) -> Option<Vec<MotionLink>> {
                         parented: h.parent_id.is_some(),
                         parent: h.parent_id,
                         x_delta,
+                        baseline,
+                        x_residual,
+                        parent_angle,
                         origin,
                         scale,
                         anchor,
@@ -615,6 +685,25 @@ pub fn motion_links(report: &crate::ReadReport) -> Vec<MotionLink> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn separated_axis_counts_the_original_motion_once_in_a_stretched_instance() {
+        // X = 20 + 3*t + (t-2)*slider. The leader contributes 125.
+        // At root 10 and a 2 second start with half speed, local t=4.
+        let evaluate = |v| rooted_x([-105., 3.], [-2., 1.], [-1., 0.5], v).map(|[b, r]| 125. + b + 10. * r);
+        assert_eq!(evaluate(10.), Some(52.));
+        assert_eq!(evaluate(12.), Some(56.));
+        assert!(rooted_x([0., 0.], [0., 1.], [0., 1.], f64::NAN).is_none());
+    }
+    #[test]
+    fn parent_angle_uses_projected_controller_only_for_a_constant_pose() {
+        let mut scan = super::super::literal::Inspection::default();
+        assert_eq!(static_angle(-30., &scan), Some(-30.));
+        scan.rotation = Some(42.);
+        scan.rotation_keys = vec![(0, 42.), (2, 42.)];
+        assert_eq!(static_angle(-30., &scan), Some(42.));
+        scan.rotation_keys.push((3, 43.));
+        assert!(static_angle(-30., &scan).is_none());
+    }
     #[test]
     fn enclosing_spaces_order_anchor_turn_and_nonuniform_scale() {
         let outer = matrix([30., 50., 2., 3., 200., 100., 90.]).unwrap();
@@ -654,6 +743,9 @@ mod tests {
             parented: false,
             parent: None,
             x_delta: None,
+            baseline: "none",
+            x_residual: None,
+            parent_angle: None,
             origin: None,
             scale: None,
             anchor: None,

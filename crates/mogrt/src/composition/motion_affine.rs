@@ -91,7 +91,26 @@ impl<'a> Parser<'a> {
     }
 }
 
-pub(super) fn delta(s: &str, timing: [f64; 3]) -> Option<[f64; 2]> {
+/// Keep both the derivative and the independent term. A separated
+/// follower can replace the leader outright, or use its own stored value.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Equation(Coeff);
+
+impl Equation {
+    pub(super) fn delta(self) -> [f64; 2] {
+        [self.0[2], self.0[3]]
+    }
+    /// Return the correction of the projected X at slider zero, in
+    /// local seconds. An animated base is safe only when not referenced.
+    pub(super) fn residual(self, leader: f64, follower: Option<f64>) -> Option<[f64; 2]> {
+        let [offset, velocity, _, _, weight] = self.0;
+        let base = if weight == 0. { 0. } else { weight * follower? };
+        let result = [offset + base - leader, velocity];
+        (leader.abs() <= 100_000. && result.iter().all(|v| v.abs() <= 100_000.)).then_some(result)
+    }
+}
+
+pub(super) fn parse(s: &str, timing: [f64; 3]) -> Option<Equation> {
     if s.len() > 4096 || s.contains("++") || s.contains("--") {
         return None;
     }
@@ -122,13 +141,25 @@ pub(super) fn delta(s: &str, timing: [f64; 3]) -> Option<[f64; 2]> {
     let result = parser.expression(0, 0)?;
     parser.consume(";");
     let derivative = [result[2], result[3]];
-    (parser.rest.is_empty() && derivative != [0., 0.] && derivative.iter().all(|x| x.is_finite() && x.abs() <= 100_000.)).then_some(derivative)
+    (parser.rest.is_empty() && derivative != [0., 0.] && result.iter().all(|x| x.is_finite() && x.abs() <= 100_000.)).then_some(Equation(result))
 }
 #[test]
 fn symbolic_rate_preserves_time_origin_and_rejects_unsupported_terms() {
+    let delta = |s, t| parse(s, t).map(Equation::delta);
     assert_eq!(delta("var v = @; value - (time - inPoint) * v / 2;", [3., 4., 0.]), Some([1.5, -0.5]));
     assert_eq!(delta("value + 10 * @ * time", [0.; 3]), Some([0., 10.]));
     for unsupported in ["@ * @", "time*time*@", "value*@", "@ / time", "1/@", "@+missing", "@;run()", "@-@", "time++*@"] {
         assert_eq!(delta(unsupported, [0.; 3]), None);
     }
+}
+#[test]
+fn separated_position_accounts_for_the_leader_and_independent_velocity() -> Result<(), &'static str> {
+    let absolute = parse("20 + 3 * time + (time - inPoint) * @", [2., 0., 0.]).ok_or("absolute X")?;
+    assert_eq!(absolute.residual(125., None), Some([-105., 3.]));
+    assert_eq!(absolute.delta(), [-2., 1.]);
+    let relative = parse("value - @ * time", [0.; 3]).ok_or("relative X")?;
+    assert_eq!(relative.residual(125., Some(80.)), Some([-45., 0.]));
+    assert!(relative.residual(125., None).is_none());
+    assert!(relative.residual(f64::NAN, Some(0.)).is_none());
+    Ok(())
 }

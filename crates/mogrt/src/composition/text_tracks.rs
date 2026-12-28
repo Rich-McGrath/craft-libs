@@ -318,7 +318,13 @@ fn recover(
                 controls.insert(id.clone(), *t);
             }
         }
-        return (!layers.is_empty()).then_some(Composition { layers, controls, timescale: h.time_base.timescale, key_time });
+        return (!layers.is_empty()).then_some(Composition {
+            layers,
+            controls,
+            timescale: h.time_base.timescale,
+            frame_units: h.time_base.frame_duration,
+            key_time,
+        });
     }
     let mut ids = HashSet::new();
     let mut seen = HashSet::new();
@@ -342,7 +348,13 @@ fn recover(
         controls.insert(id.to_owned(), Target { composition: root, layer: info.id, channel: Channel::Text });
         tracks.push(layer);
     }
-    (!tracks.is_empty()).then_some(Composition { layers: tracks, controls, timescale: h.time_base.timescale, key_time })
+    (!tracks.is_empty()).then_some(Composition {
+        layers: tracks,
+        controls,
+        timescale: h.time_base.timescale,
+        frame_units: h.time_base.frame_duration,
+        key_time,
+    })
 }
 
 /// A nested title may retain its face and fill even if its transform cannot
