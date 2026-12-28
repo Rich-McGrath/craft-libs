@@ -10,6 +10,10 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["legacy-composition"]
+legacy-composition = []
+
 [dependencies]
 craft-aep.workspace = true
 craft-font-store.workspace = true

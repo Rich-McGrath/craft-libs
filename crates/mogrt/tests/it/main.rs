@@ -386,3 +386,15 @@ fn older_versions_still_require_valid_bindings() {
         assert!(craft_mogrt::composition::decode(&r).is_err());
     }
 }
+
+#[test]
+fn xml_project_and_footage_stay_in_memory() {
+    let xml = br#"<AfterEffectsProject><Fold><head bdata="00"/></Fold></AfterEffectsProject>"#;
+    let package = font_package(&[], &[("test.AEPX", xml), ("assets/source.bin", &[11, 20])]);
+    let ae = craft_mogrt::AeMogrtPackage::read(package, &Options::default()).unwrap();
+    assert_eq!(ae.project_bytes.as_ref(), xml);
+    assert_eq!(ae.footage, [("assets/source.bin".to_owned(), vec![11, 20])]);
+    assert!(ae.bindings.is_empty());
+    let duplicate = font_package(&[], &[("test.aepx", xml), ("other.aepx", xml)]);
+    assert!(craft_mogrt::AeMogrtPackage::read(duplicate, &Options::default()).is_err());
+}

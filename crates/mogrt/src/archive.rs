@@ -165,11 +165,14 @@ fn collect(parts: &mut Parts, ae: bool, name: &str, bytes: Vec<u8>, ctx: &mut Co
     // T1/T3/T4 contain one RIFX project and a collection report. T2 contains
     // one gzip stream. Leave decoding these projects to their own readers.
     let lower = name.to_ascii_lowercase();
-    if ae && lower.ends_with(".aep") && bytes.starts_with(b"RIFX") && bytes.get(8..12) == Some(b"Egg!") {
+    if ae
+        && ((lower.ends_with(".aep") && bytes.starts_with(b"RIFX") && bytes.get(8..12) == Some(b"Egg!"))
+            || (lower.ends_with(".aepx") && craft_aep::is_aepx(&bytes)))
+    {
         parts.candidates.push(Project::Aep { bytes: bytes.into(), composition_hint: None });
     } else if !ae && lower.ends_with(".prproj") && bytes.starts_with(b"\x1f\x8b\x08") {
         parts.candidates.push(Project::Prproj { bytes: bytes.into() });
-    } else if lower.ends_with(".aep") || lower.ends_with(".prproj") {
+    } else if lower.ends_with(".aep") || lower.ends_with(".aepx") || lower.ends_with(".prproj") {
         parts.invalid_candidate = true;
         ctx.issue(IssueCode::UnsupportedPayload, None, "project");
     } else if candidate(name) {
