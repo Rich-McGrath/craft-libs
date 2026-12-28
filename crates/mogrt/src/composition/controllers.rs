@@ -43,13 +43,26 @@ fn argument(s: &str) -> Option<(Pick<'_>, &str)> {
     Some((pick, tail.trim_ascii_start().strip_prefix(')')?.trim_ascii_start()))
 }
 
-struct Reference<'a> {
+pub(super) struct Reference<'a> {
     composition: Option<&'a str>,
     layer: Option<Pick<'a>>,
     effect: Pick<'a>,
     param: Pick<'a>,
 }
-fn reference(s: &str) -> Option<(Reference<'_>, &str)> {
+pub(super) fn expand_aliases(s: &str) -> Option<String> {
+    alias::expand(s)
+}
+pub(super) fn constant_scalar(s: &str) -> Option<f64> {
+    let keys = numeric::project(s, (1, 1, 1), &mut None, None, &[], |_| None)?;
+    let x = keys.first()?.1;
+    keys.iter().all(|v| v.1 == x).then_some(x)
+}
+pub(super) fn constant_pair(s: &str) -> Option<[f64; 2]> {
+    let keys = numeric::pair(s, (1, 1, 1), [100., 100.], |_| None)?;
+    let xy = keys.first()?.1;
+    keys.iter().all(|v| v.1 == xy).then_some(xy)
+}
+pub(super) fn reference(s: &str) -> Option<(Reference<'_>, &str)> {
     let s = s.trim_ascii();
     let (composition, layer, tail) = if s.starts_with("comp(") {
         let (Pick::Name(name), rest) = argument(&s[4..])? else { return None };
@@ -346,7 +359,7 @@ pub(super) fn clean_color_expression(mut src: &str) -> Option<String> {
     Some(expression.to_owned())
 }
 
-type ColorField<'f, 'a> = (Layer<'f, 'a>, craft_aep::EffectParam<'f, 'a>, usize);
+pub(super) type ColorField<'f, 'a> = (Layer<'f, 'a>, craft_aep::EffectParam<'f, 'a>, usize);
 // Identity never outlives the current evaluation. The header bytes belong
 // to the exact property in either an indexed or an owned project.
 fn property_key(prop: craft_aep::Property<'_, '_>) -> Option<usize> {
@@ -492,7 +505,7 @@ fn scalar_dimensions_are_local_to_each_link() {
     });
     assert_eq!(output, Some(10.));
 }
-fn static_field<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, r: Reference<'_>) -> Result<ColorField<'f, 'a>, &'static str> {
+pub(super) fn static_field<'f, 'a>(p: &Project<'f, 'a>, layer: Layer<'f, 'a>, r: Reference<'_>) -> Result<ColorField<'f, 'a>, &'static str> {
     static_target(p, layer, r).map(|(field, _)| field)
 }
 type StaticTarget<'f, 'a> = (ColorField<'f, 'a>, Option<[u16; 2]>);

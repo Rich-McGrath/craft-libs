@@ -5,7 +5,7 @@ use crate::{Role, Template, Value};
 use craft_aep::Node;
 use std::collections::HashMap;
 
-fn number(c: Node<'_, '_>, id: &[u8; 4]) -> Option<u32> {
+pub(super) fn number(c: Node<'_, '_>, id: &[u8; 4]) -> Option<u32> {
     let mut fields = c.children().filter(|v| v.is(id));
     let bytes = fields.next()?.bytes()?;
     if fields.next().is_some() {
