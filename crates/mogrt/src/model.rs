@@ -26,6 +26,8 @@ pub struct Limits {
 pub struct ReadReport {
     pub template: Template,
     pub issues: Vec<Issue>,
+    /// Structural details for retained unknown-control issues. No labels or authored values.
+    pub unknown_controls: Vec<crate::UnknownControl>,
     /// Number of issues that did not fit the configured diagnostic limit.
     pub omitted: u32,
     /// True for any uncertain or unsupported content, even past the issue cap.

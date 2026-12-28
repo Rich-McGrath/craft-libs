@@ -7,6 +7,122 @@ const STYLE: &str = "capPropFontEdit capPropFontFauxStyleEdit capPropFontSizeEdi
 const PARAM: &str = "capPropAnimatable capPropDecimals capPropDefault capPropFontEdit capPropFontFauxStyleEdit capPropFontSizeEdit capPropGroupExpanded capPropMatchName capPropMax capPropMin capPropTextRunCount capPropType capPropUIName fontEditValue fontFSAllCapsValue fontFSBoldValue fontFSItalicValue fontFSSmallCapsValue fontSizeEditValue fontTextRunLength textEditValue";
 const FIELDS: &str = "alternateRectInfo canAnimate fonteditinfo groupexpanded hidden id max min type uiName uiSuffix uiToolTip value";
 
+/// Bounded explanation for one retained UnknownControl issue. Only fixed
+/// categories and source ordinals leave the reader. In particular, a pair
+/// shape does not establish an editable point or its destination.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnknownControl {
+    source: Source,
+    /// Zero-based client ordinal including hidden controls and groups.
+    /// None for the aggregate unmatched parameter issue.
+    pub source_index: Option<u32>,
+    client_family: Option<Family>,
+    metadata_family: Option<Family>,
+    value_shape: Option<Shape>,
+    metadata_default_shape: Option<Shape>,
+    reason: Failure,
+    unmatched_count: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+enum Source {
+    ClientControls,
+    CapParams,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+enum Family {
+    Checkbox,
+    Slider,
+    Color,
+    Text,
+    Annotation,
+    Group,
+    Other,
+}
+
+impl Family {
+    fn client(tag: i64) -> Self {
+        match tag {
+            1 => Self::Checkbox,
+            2 => Self::Slider,
+            4 => Self::Color,
+            6 => Self::Text,
+            8 => Self::Annotation,
+            10 => Self::Group,
+            _ => Self::Other,
+        }
+    }
+
+    fn parameter(tag: i64) -> Self {
+        match tag {
+            2 => Self::Checkbox,
+            1 => Self::Slider,
+            3 => Self::Color,
+            0 => Self::Text,
+            4 => Self::Annotation,
+            8 => Self::Group,
+            _ => Self::Other,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+enum Shape {
+    Missing,
+    Null,
+    Boolean,
+    Number,
+    String,
+    NumericPair,
+    NumericQuad,
+    Array,
+    Object,
+}
+
+impl Shape {
+    fn of(value: Option<&Json>) -> Self {
+        match value {
+            None => Self::Missing,
+            Some(Json::Null) => Self::Null,
+            Some(Json::Bool(_)) => Self::Boolean,
+            Some(Json::Number(_)) => Self::Number,
+            Some(Json::String(_)) => Self::String,
+            Some(Json::Array(v)) if v.len() == 2 && v.iter().all(Json::is_number) => Self::NumericPair,
+            Some(Json::Array(v)) if v.len() == 4 && v.iter().all(Json::is_number) => Self::NumericQuad,
+            Some(Json::Array(_)) => Self::Array,
+            Some(Json::Object(_)) => Self::Object,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+enum Failure {
+    UnmatchedMetadata,
+    MissingMetadata,
+    IncompatibleMetadata,
+    UnsupportedClient,
+    UnsupportedAuthor,
+    UnsupportedVisibility,
+    InvalidValue,
+    InvalidBounds,
+    OutOfRange,
+    InvalidPair,
+}
+
+fn unknown(ctx: &mut Context, index: Option<u32>, detail: impl FnOnce() -> UnknownControl) {
+    let before = ctx.issues.len();
+    ctx.issue(IssueCode::UnknownControl, index, if index.is_some() { "clientControls" } else { "capParams" });
+    if ctx.issues.len() > before {
+        ctx.unknown_controls.push(detail());
+    }
+}
+
 pub(super) fn items(list: &Json, params: &Json, kind: &Kind, locale: &str, ctx: &mut Context) -> Result<Vec<Item>, ReadError> {
     let controls = list.as_array().ok_or(ReadError::InvalidDefinition)?;
     let mut lookup = HashMap::new();
@@ -58,30 +174,51 @@ pub(super) fn items(list: &Json, params: &Json, kind: &Kind, locale: &str, ctx: 
         };
         let mut item = Item { id: id.to_owned(), source_index, label, group_id: None, client_type, hidden, role: Role::Unknown };
         let cap_type = param.map(|p| p["capPropType"].as_i64().ok_or(ReadError::InvalidDefinition)).transpose()?;
-        if let Some(role) = classify(control, &item, kind, cap_type, locale, ctx) {
-            item.role = role;
-        } else {
-            ctx.issue(IssueCode::UnknownControl, index, "clientControls");
+        match classify(control, &item, kind, cap_type, locale, ctx) {
+            Ok(role) => item.role = role,
+            Err(reason) => unknown(ctx, index, || UnknownControl {
+                source: Source::ClientControls,
+                source_index: index,
+                client_family: Some(Family::client(client_type)),
+                metadata_family: cap_type.map(Family::parameter),
+                value_shape: Some(Shape::of(control.get("value"))),
+                metadata_default_shape: param.map(|p| Shape::of(p.get("capPropDefault"))),
+                reason,
+                unmatched_count: 0,
+            }),
         }
         result.push(item);
     }
     if !lookup.is_empty() {
-        ctx.issue(IssueCode::UnknownControl, None, "capParams");
+        unknown(ctx, None, || UnknownControl {
+            source: Source::CapParams,
+            source_index: None,
+            client_family: None,
+            metadata_family: None,
+            value_shape: None,
+            metadata_default_shape: None,
+            reason: Failure::UnmatchedMetadata,
+            unmatched_count: lookup.len() as u32,
+        });
     }
     resolve(&mut result, ctx);
     Ok(result)
 }
 
-fn classify(control: &Json, item: &Item, kind: &Kind, cap_type: Option<i64>, locale: &str, ctx: &mut Context) -> Option<Role> {
+fn classify(control: &Json, item: &Item, kind: &Kind, cap_type: Option<i64>, locale: &str, ctx: &mut Context) -> Result<Role, Failure> {
     let value = &control["value"];
     let index = Some(item.source_index);
     // T4 and T2 both use 8. Check author, visibility and supporting metadata.
     match (kind, item.client_type, cap_type) {
-        (Kind::AfterEffects, 8, Some(4)) if !item.hidden => Some(Role::Comment(localized(value, locale, index, ctx)?.to_owned())),
-        (Kind::Premiere, 8, None) if item.hidden => Some(Role::NativeLayerName(localized(value, locale, index, ctx)?.to_owned())),
-        (Kind::AfterEffects, 10, Some(8) | None) => Some(Role::Group { member_ids: strings(value)? }),
+        (Kind::AfterEffects, 8, Some(4)) if !item.hidden => {
+            Ok(Role::Comment(localized(value, locale, index, ctx).ok_or(Failure::InvalidValue)?.to_owned()))
+        }
+        (Kind::Premiere, 8, None) if item.hidden => {
+            Ok(Role::NativeLayerName(localized(value, locale, index, ctx).ok_or(Failure::InvalidValue)?.to_owned()))
+        }
+        (Kind::AfterEffects, 10, Some(8) | None) => Ok(Role::Group { member_ids: strings(value).ok_or(Failure::InvalidValue)? }),
         (Kind::AfterEffects, 6, Some(0) | None) | (Kind::Premiere, 6, None) => {
-            let default = Value::Text(value.as_str().or_else(|| localized(value, locale, index, ctx))?.to_owned());
+            let default = Value::Text(value.as_str().or_else(|| localized(value, locale, index, ctx)).ok_or(Failure::InvalidValue)?.to_owned());
             let style = &control["fonteditinfo"];
             ctx.fields(style, STYLE, index, "fonteditinfo");
             let face = required(&style["fontEditValue"]).ok().map(str::to_owned);
@@ -96,49 +233,58 @@ fn classify(control: &Json, item: &Item, kind: &Kind, cap_type: Option<i64>, loc
                 edit_size,
                 edit_faux,
             });
-            Some(Role::Editable { default, font })
+            Ok(Role::Editable { default, font })
         }
-        (Kind::AfterEffects, _, _) => Some(Role::Editable { default: typed(control, item.client_type, cap_type)?, font: None }),
-        _ => None,
+        (Kind::AfterEffects, _, _) => Ok(Role::Editable { default: typed(control, item.client_type, cap_type)?, font: None }),
+        (Kind::Premiere, 8, None) => Err(Failure::UnsupportedVisibility),
+        (Kind::Premiere, 8 | 6, Some(_)) => Err(Failure::IncompatibleMetadata),
+        (Kind::Premiere, _, _) => Err(Failure::UnsupportedClient),
+        (Kind::Unknown(_), _, _) => Err(Failure::UnsupportedAuthor),
     }
 }
 
 // Type pairs are observed on T1. Never use a local parameter type as a client type.
-fn typed(control: &Json, tag: i64, cap_type: Option<i64>) -> Option<Value> {
+fn typed(control: &Json, tag: i64, cap_type: Option<i64>) -> Result<Value, Failure> {
     let v = &control["value"];
     match (tag, cap_type) {
-        (1, Some(2) | None) => Some(Value::Checkbox(v.as_bool()?)),
+        (1, Some(2) | None) => Ok(Value::Checkbox(v.as_bool().ok_or(Failure::InvalidValue)?)),
         (2, Some(1) | None) => {
-            let value = v.as_f64()?;
+            let value = v.as_f64().ok_or(Failure::InvalidValue)?;
             let min = match control.get("min") {
-                Some(n) => Some(n.as_f64()?),
+                Some(n) => Some(n.as_f64().ok_or(Failure::InvalidBounds)?),
                 None => None,
             };
             let max = match control.get("max") {
-                Some(n) => Some(n.as_f64()?),
+                Some(n) => Some(n.as_f64().ok_or(Failure::InvalidBounds)?),
                 None => None,
             };
             if min.is_some_and(|n| n > value) || max.is_some_and(|n| n < value) {
-                return None;
+                return Err(Failure::OutOfRange);
             }
-            Some(Value::Slider { value, min, max })
+            Ok(Value::Slider { value, min, max })
         }
         (4, Some(3) | None) => {
-            let components = v.as_array()?;
+            let components = v.as_array().ok_or(Failure::InvalidValue)?;
             if components.len() != 4 {
-                return None;
+                return Err(Failure::InvalidValue);
             }
             let mut rgba = [0.; 4];
             for (dst, part) in rgba.iter_mut().zip(components) {
-                *dst = part.as_f64().filter(|v| (0.0..=1.0).contains(v))?;
+                *dst = part.as_f64().ok_or(Failure::InvalidValue)?;
+                if !(0.0..=1.0).contains(dst) {
+                    return Err(Failure::OutOfRange);
+                }
             }
-            Some(Value::Rgba(rgba))
+            Ok(Value::Rgba(rgba))
         }
         _ if v.as_array().is_some_and(|a| a.len() == 2) => {
-            let pair = [v[0].as_f64()?, v[1].as_f64()?];
-            pair.iter().all(|x| x.abs() <= 100000.).then_some(Value::Pair(pair))
+            let pair = [v[0].as_f64().ok_or(Failure::InvalidPair)?, v[1].as_f64().ok_or(Failure::InvalidPair)?];
+            pair.iter().all(|x| x.abs() <= 100000.).then_some(Value::Pair(pair)).ok_or(Failure::OutOfRange)
         }
-        _ => None,
+        (8, None) => Err(Failure::MissingMetadata),
+        (8, Some(4)) => Err(Failure::UnsupportedVisibility),
+        (1 | 2 | 4 | 6 | 8 | 10, _) => Err(Failure::IncompatibleMetadata),
+        _ => Err(Failure::UnsupportedClient),
     }
 }
 
@@ -175,5 +321,66 @@ fn resolve(items: &mut [Item], ctx: &mut Context) {
         if !ambiguous.contains(&i) {
             item.group_id = parent;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Limits;
+    use serde_json::json;
+
+    fn context(diagnostics: u32) -> Context {
+        Context { limits: Limits { diagnostics, ..Limits::default() }, issues: Vec::new(), unknown_controls: Vec::new(), partial: false, omitted: 0 }
+    }
+
+    fn client(id: &str, tag: i64, value: Json) -> Json {
+        json!({"id":id, "type":tag, "value":value, "uiName":{"strDB":[{"localeString":"en_US","str":"private-label"}]}})
+    }
+
+    #[test]
+    fn unknown_explanation_distinguishes_parameter_evidence_from_an_editable_pair() -> Result<(), ReadError> {
+        let valid = client("first", 701, json!([31, 57]));
+        let unknown = client("private-id", 702, json!({"private-key":"private-value"}));
+        let params = json!([
+            {"capPropMatchName":"first","capPropType":703},
+            {"capPropMatchName":"private-id","capPropType":704,"capPropDefault":[8765, 4321]},
+            {"capPropMatchName":"extra"},
+            {"capPropMatchName":"unused"}
+        ]);
+        let mut ctx = context(8);
+        let result = items(&json!([valid, unknown]), &params, &Kind::AfterEffects, "en_US", &mut ctx)?;
+        assert!(matches!(result[0].role, Role::Editable { default: Value::Pair(_), .. }));
+        assert_eq!(result[1].role, Role::Unknown);
+        assert_eq!(ctx.unknown_controls.len(), 2);
+        let d = &ctx.unknown_controls[0];
+        assert_eq!(d.source_index, Some(result[1].source_index));
+        assert_eq!((d.reason, d.value_shape, d.metadata_default_shape), (Failure::UnsupportedClient, Some(Shape::Object), Some(Shape::NumericPair)));
+        let orphan = &ctx.unknown_controls[1];
+        assert_eq!((orphan.source_index, orphan.reason, orphan.unmatched_count), (None, Failure::UnmatchedMetadata, 2));
+        let text = json!(&ctx.unknown_controls).to_string();
+        assert!(!["private-", "extra", "unused", "702", "704", "8765", "4321"].iter().any(|s| text.contains(*s)));
+        Ok(())
+    }
+
+    #[test]
+    fn missing_and_incompatible_parameters_have_distinct_reasons_without_exceeding_the_issue_limit() -> Result<(), ReadError> {
+        let controls = json!([client("a", 8, Json::Null), client("b", 1, json!(true)), client("c", 4, json!([0.5, 0.2]))]);
+        let params = json!([{"capPropMatchName":"c","capPropType":3},{"capPropMatchName":"b","capPropType":1}]);
+        let mut complete = context(4);
+        let original = items(&controls, &params, &Kind::AfterEffects, "en_US", &mut complete)?;
+        let reasons: Vec<_> = complete.unknown_controls.iter().map(|d| d.reason).collect();
+        assert_eq!(reasons, [Failure::MissingMetadata, Failure::IncompatibleMetadata, Failure::InvalidValue]);
+        assert_eq!(complete.unknown_controls[1].metadata_family, Some(Family::Slider));
+        assert_eq!(complete.unknown_controls[2].value_shape, Some(Shape::NumericPair));
+        for n in 0..=4 {
+            let mut ctx = context(n);
+            assert_eq!(items(&controls, &params, &Kind::AfterEffects, "en_US", &mut ctx)?, original);
+            assert!(ctx.partial);
+            assert_eq!(ctx.issues.len() + ctx.omitted as usize, complete.issues.len());
+            let retained = ctx.issues.iter().filter(|i| i.code == IssueCode::UnknownControl).map(|i| i.item_index);
+            assert!(retained.eq(ctx.unknown_controls.iter().map(|u| u.source_index)));
+        }
+        Ok(())
     }
 }

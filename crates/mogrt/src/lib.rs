@@ -15,6 +15,7 @@ mod json;
 mod model;
 
 pub use archive::ae_collection;
+pub use controls::UnknownControl;
 pub use model::*;
 use std::sync::Arc;
 
@@ -22,16 +23,29 @@ use std::sync::Arc;
 /// Caller budgets can only tighten the default ceilings. Keep the report of losses
 /// with the template, including when the diagnostic list was truncated.
 pub fn read(package: Arc<[u8]>, options: &Options) -> Result<ReadReport, ReadError> {
-    let mut context = Context { limits: options.limits.constrained_by(&Limits::default()), issues: Vec::new(), partial: false, omitted: 0 };
+    let mut context = Context {
+        limits: options.limits.constrained_by(&Limits::default()),
+        issues: Vec::new(),
+        unknown_controls: Vec::new(),
+        partial: false,
+        omitted: 0,
+    };
     let parts = archive::inspect(&package, &mut context)?;
     let json = json::parse(&parts.definition)?;
     let template = definition::decode(&json, package, parts, options.locale.as_deref(), &mut context)?;
-    Ok(ReadReport { template, issues: context.issues, omitted: context.omitted, partial: context.partial })
+    Ok(ReadReport {
+        template,
+        issues: context.issues,
+        unknown_controls: context.unknown_controls,
+        omitted: context.omitted,
+        partial: context.partial,
+    })
 }
 
 struct Context {
     limits: Limits,
     issues: Vec<Issue>,
+    unknown_controls: Vec<UnknownControl>,
     omitted: u32,
     partial: bool,
 }

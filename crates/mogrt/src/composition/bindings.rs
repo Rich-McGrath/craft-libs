@@ -95,7 +95,130 @@ pub(super) struct Panel {
     pub allow_style_match: bool,
 }
 
+/// A rejected strict panel path. The two ordinals refer to different orders.
+/// Only structural indices and closed vocabulary labels leave the reader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PanelPathIssue {
+    /// Zero-based row within the selected panel.
+    pub row: usize,
+    /// Zero-based index into the flat template item list.
+    pub item: usize,
+    pub reason: &'static str,
+    pub family: &'static str,
+    /// Zero-based effect slot, when bounded and recognized.
+    pub slot: Option<usize>,
+    /// One-based parameter within a recognized effect.
+    pub parameter: Option<usize>,
+    /// The partial panel reader linked this row. Independent point recovery
+    /// and final composition placement are outside this check.
+    pub partial_bound: bool,
+    pub partial_rejection: Option<&'static str>,
+    /// First failure in strict panel validation. Earlier metadata or project
+    /// errors may have prevented strict scene decoding from reaching the panel.
+    pub first_strict: bool,
+}
+
+/// Examine panel paths independently of earlier strict decoding failures.
+/// Returns at most 512 rows in source order, or None without a unique panel.
+pub fn panel_path_issues(report: &crate::ReadReport) -> Option<Vec<PanelPathIssue>> {
+    let source = &report.template;
+    let crate::Project::Aep { bytes, .. } = source.project.as_ref()? else { return None };
+    if source.kind != crate::Kind::AfterEffects || bytes.len() > 16 << 20 || source.items.len() > 512 {
+        return None;
+    }
+    let file = craft_aep::parse_with_limits(bytes, craft_aep::Limits { max_depth: 48, max_chunks: 100_000 }).ok()?;
+    let project = craft_aep::Project::new(&file)?;
+    let (root, _) = super::graph::index(&project, source)?;
+    let item = project.all_items().into_iter().find(|i| i.id() == Some(root) && i.comp().is_some())?;
+    let mut issues = Vec::new();
+    read_panel(item.chunk(), source, true, Some(&mut issues)).ok()?;
+    Some(issues)
+}
+
+impl PanelPathIssue {
+    fn classify(&mut self, bytes: &[u8]) -> &'static str {
+        if bytes.len() > 4096 {
+            return "path_limit";
+        }
+        let Ok(json) = crate::json::parse(bytes) else { return "invalid_json" };
+        let Some(path) = json.as_object() else { return "invalid_structure" };
+        let part = |k: &str| {
+            let value = path.get(k)?;
+            Some((value.get("matchName")?.as_str()?, value.get("index")?.as_u64()?))
+        };
+        let (Some((group, index)), Some((target, slot))) = (part("0"), part("1")) else { return "invalid_segment" };
+        if index != u64::from(u32::MAX) {
+            return "invalid_group_index";
+        }
+        match group {
+            "ADBE Transform Group" => {
+                self.family = "transform";
+                if point_path(bytes) == Some(PointPath::Position) {
+                    self.family = "position";
+                    return "separate_point_check";
+                }
+                return "unsupported_transform";
+            }
+            "ADBE Text Properties" => {
+                self.family = "text";
+                return "unsupported_text";
+            }
+            "ADBE Effect Parade" => {}
+            _ => return "unsupported_group",
+        }
+        self.family = match target {
+            "ADBE Point Control" => "point",
+            "ADBE Checkbox Control" => "checkbox",
+            "ADBE Slider Control" => "slider",
+            "ADBE Angle Control" => "angle",
+            "ADBE Color Control" => "color",
+            "ADBE Fill" => "fill",
+            "ADBE Ramp" => "ramp",
+            "ADBE Tritone" => "tritone",
+            "ADBE Drop Shadow" => "shadow",
+            _ => return "unsupported_effect",
+        };
+        if slot >= 128 {
+            return "effect_slot_limit";
+        }
+        self.slot = Some(slot as usize);
+        if path.len() != 3 {
+            return "unsupported_depth";
+        }
+        let Some((_, parameter)) = part("2") else { return "invalid_segment" };
+        if (1..=128).contains(&parameter) {
+            self.parameter = Some(parameter as usize);
+        }
+        if matches!(channel(bytes), Some(Channel::FillSource { .. } | Channel::CheckboxSource { .. })) {
+            "partial_only"
+        } else if matches!(point_path(bytes), Some(PointPath::Effect(_))) {
+            "separate_point_check"
+        } else if matches!(self.family, "angle" | "slider") {
+            "unsupported_channel"
+        } else if self.family == "shadow" && slot != 0 {
+            "unsupported_shadow_slot"
+        } else {
+            "unsupported_parameter"
+        }
+    }
+
+    fn describe(&mut self, c: Node<'_, '_>) -> &'static str {
+        let Some(property) = c.child_list(b"CPrp") else { return "missing_property" };
+        let mut paths = property.children().filter(|n| n.is(b"Utf8"));
+        let Some(bytes) = paths.next().and_then(|n| n.bytes()) else { return "missing_path" };
+        if paths.next().is_some() {
+            return "multiple_paths";
+        }
+        self.classify(bytes)
+    }
+}
+
 pub(super) fn read(file: Node<'_, '_>, source: &Template, partial: bool) -> Result<Panel, R> {
+    read_panel(file, source, partial, None)
+}
+
+fn read_panel(file: Node<'_, '_>, source: &Template, partial: bool, mut diagnostics: Option<&mut Vec<PanelPathIssue>>) -> Result<Panel, R> {
     if source.items.len() > 512 {
         return Err(R::Panel);
     }
@@ -112,7 +235,7 @@ pub(super) fn read(file: Node<'_, '_>, source: &Template, partial: bool) -> Resu
         }
     }
     let (panel, legacy) = chosen.ok_or(R::PanelMissing)?;
-    let items = source.items.iter().map(|i| (i.id.as_str(), i)).collect::<HashMap<_, _>>();
+    let items = source.items.iter().enumerate().map(|(n, i)| (i.id.as_str(), (n, i))).collect::<HashMap<_, _>>();
     if items.len() != source.items.len() {
         return Err(R::PanelConflict);
     }
@@ -135,10 +258,11 @@ pub(super) fn read(file: Node<'_, '_>, source: &Template, partial: bool) -> Resu
     }
     let mut result = Links::new();
     let mut allow_style_match = legacy || crate::definition::legacy(&source.api_version);
-    for (c, id, dest) in rows {
-        let checked = || {
+    let mut strict_ok = true;
+    for (row, (c, id, dest)) in rows.into_iter().enumerate() {
+        let checked = |partial: bool| {
             let id = id.ok_or(R::PanelId)?;
-            let item = items.get(id).ok_or(R::PanelId)?;
+            let (_, item) = items.get(id).ok_or(R::PanelId)?;
             if ids.get(id) != Some(&1) {
                 return Err(R::PanelConflict);
             }
@@ -163,7 +287,29 @@ pub(super) fn read(file: Node<'_, '_>, source: &Template, partial: bool) -> Resu
             }
             Ok(Some((id, t)))
         };
-        match checked() {
+        let verdict = checked(partial);
+        if let Some(issues) = diagnostics.as_deref_mut() {
+            let strict = checked(false);
+            if matches!(strict, Err(R::PanelPath))
+                && let Some(&(item, _)) = id.and_then(|id| items.get(id))
+            {
+                let mut issue = PanelPathIssue {
+                    row,
+                    item,
+                    reason: "",
+                    family: "unknown",
+                    slot: None,
+                    parameter: None,
+                    partial_bound: matches!(verdict, Ok(Some(_))),
+                    partial_rejection: verdict.err().map(R::code),
+                    first_strict: strict_ok,
+                };
+                issue.reason = issue.describe(c);
+                issues.push(issue);
+            }
+            strict_ok &= strict.is_ok();
+        }
+        match verdict {
             Ok(Some((id, t))) => {
                 allow_style_match &= t.channel != Channel::Text;
                 result.insert(id.to_owned(), t);
@@ -302,6 +448,105 @@ fn point_targets_require_exact_channel_and_slot() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Minimal in-memory tree with independently ordered control and panel rows.
+    fn chunk(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut bytes = tag.to_vec();
+        bytes.extend((payload.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(payload);
+        if !payload.len().is_multiple_of(2) {
+            bytes.push(0);
+        }
+        bytes
+    }
+
+    fn synthetic_row(id: &str, path: &str) -> Vec<u8> {
+        let mut prop = b"CPrp".to_vec();
+        prop.extend(chunk(b"Utf8", path.as_bytes()));
+        for tag in [b"CCId", b"CLId"] {
+            prop.extend(chunk(tag, &1_u32.to_be_bytes()));
+        }
+        let mut row = b"CCtl".to_vec();
+        row.extend(chunk(b"Utf8", id.as_bytes()));
+        for tag in [b"CprC", b"CTyp"] {
+            row.extend(chunk(tag, &1_u32.to_be_bytes()));
+        }
+        row.extend(chunk(b"LIST", &prop));
+        chunk(b"LIST", &row)
+    }
+
+    #[test]
+    fn path_diagnostics_follow_strict_order_and_report_actual_partial_links() -> Result<(), &'static str> {
+        let paint = r#"{"0":{"matchName":"ADBE Effect Parade","index":4294967295},"1":{"matchName":"ADBE Color Control","index":4},"2":{"matchName":"ADBE Color Control-0001","index":1}}"#;
+        let point = paint.replace("Color Control", "Point Control");
+        let mut panel = b"CIF3".to_vec();
+        panel.extend(synthetic_row("private-a", paint));
+        panel.extend(synthetic_row("private-b", &point));
+        panel.extend(synthetic_row("private-c", &paint.replace("Color Control", "private-name")));
+        let mut root = b"Item".to_vec();
+        root.extend(chunk(b"LIST", &panel));
+        let mut body = b"Egg!".to_vec();
+        body.extend(chunk(b"LIST", &root));
+        let data = chunk(b"RIFX", &body);
+        let file = craft_aep::TreeIndex::parse(&data).map_err(|_| "tree")?;
+        let c = file.list(b"Item").ok_or("root")?;
+        let item = |id: &str, source_index, role| crate::Item {
+            id: id.into(),
+            label: String::new(),
+            source_index,
+            group_id: None,
+            hidden: false,
+            client_type: 1,
+            role,
+        };
+        let mut source = Template {
+            package: std::sync::Arc::from([]),
+            capsule_id: String::new(),
+            api_version: "1.0".into(),
+            name: String::new(),
+            locale: None,
+            kind: crate::Kind::AfterEffects,
+            duration: None,
+            frame: None,
+            items: vec![
+                item("private-b", 0, Role::Unknown),
+                item("private-a", 1, Role::Editable { default: Value::Rgba([0.; 4]), font: None }),
+                item("private-c", 2, Role::Unknown),
+            ],
+            fonts: vec![],
+            embedded_fonts: vec![],
+            effects: vec![],
+            thumbnail_png: None,
+            preview_mp4: None,
+            project: None,
+        };
+        assert!(matches!(read(c, &source, false), Err(R::PanelPath)));
+        let direct = read(c, &source, true).map_err(R::code)?;
+        let mut issues = Vec::new();
+        let measured = read_panel(c, &source, true, Some(&mut issues)).map_err(R::code)?;
+        assert_eq!(measured.links, direct.links);
+        assert_eq!(measured.allow_style_match, direct.allow_style_match);
+        assert_eq!(issues.len(), 3);
+        let first = issues[0];
+        assert_eq!((first.row, first.item, first.family, first.reason), (0, 1, "color", "partial_only"));
+        assert_eq!((first.slot, first.parameter), (Some(4), Some(1)));
+        assert!(first.partial_bound && first.first_strict && first.partial_rejection.is_none());
+        assert_eq!(issues[1].reason, "separate_point_check");
+        assert_eq!(issues[1].partial_rejection, Some("panel_path"));
+        assert!(!issues[1].partial_bound && !issues[1].first_strict);
+        assert_eq!(issues[2].reason, "unsupported_effect");
+        assert!(!format!("{issues:?}").contains("private"));
+
+        // The earlier type failure takes precedence over the later path.
+        source.items[1].hidden = true;
+        issues.clear();
+        assert!(matches!(read(c, &source, false), Err(R::PanelType)));
+        read_panel(c, &source, true, Some(&mut issues)).map_err(R::code)?;
+        assert_eq!(issues.len(), 2);
+        assert!(issues.iter().all(|v| !v.first_strict));
+        Ok(())
+    }
+
     #[test]
     fn color_controls_retain_effect_slot_and_reject_mismatched_parameter() {
         let src = r#"{"0":{"matchName":"ADBE Effect Parade","index":4294967295},"1":{"matchName":"ADBE Color Control","index":4},"2":{"matchName":"ADBE Color Control-0001","index":1}}"#;

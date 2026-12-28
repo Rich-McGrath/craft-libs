@@ -1,7 +1,7 @@
 //! Decode the native subset of an embedded AEP. Local evidence: T1 (shadow),
 //! T3 (text), T4 (rectangle with uniform scale). See README for limitations.
 mod bindings;
-pub use bindings::published_point;
+pub use bindings::{PanelPathIssue, panel_path_issues, published_point};
 mod character;
 mod controllers;
 mod curves;
