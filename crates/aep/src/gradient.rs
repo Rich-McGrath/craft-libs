@@ -215,7 +215,7 @@ fn ramp<const N: usize>(el: &El, key: &str, style: bool) -> Read<Vec<(f64, [f64;
             .iter()
             .map(|v| leaf(v, "float")?.parse::<f64>().ok().filter(|x| (0.0..=1.).contains(x)).ok_or("gradient_range"))
             .collect::<Read<Vec<_>>>()?;
-        if nums[0] <= last {
+        if if style { nums[0] < last } else { nums[0] <= last } {
             return Err("gradient_order");
         }
         if nums[1] != 0.5 && (!style || !(0.01..=0.99).contains(&nums[1])) {
@@ -282,7 +282,7 @@ fn decode_style(xml: &[u8], style: bool) -> Read<Channels> {
     let mut positions: Vec<_> = alpha.iter().map(|v| v.0).chain(color.iter().map(|v| v.0)).collect();
     positions.sort_by(f64::total_cmp);
     positions.dedup();
-    if positions.len() > LIMIT {
+    if (!style && positions.len() > LIMIT) || positions.len() > LIMIT * 32 {
         return Err("gradient_count");
     }
     Ok((color, alpha, positions))
