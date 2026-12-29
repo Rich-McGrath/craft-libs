@@ -101,10 +101,11 @@ fn bindings(bytes: &[u8]) -> Result<Vec<AeBinding>, ReadError> {
 }
 impl AeMogrtPackage {
     pub fn read(bytes: Arc<[u8]>, options: &Options) -> Result<Self, ReadError> {
-        let (mut report, definition) = crate::inspect(bytes, options)?;
+        let crate::Inspected { mut report, definition, footage } = crate::inspect(bytes, options, true)?;
         let Some(Project::Aep { bytes, .. }) = &report.template.project else { return Err(ReadError::InvalidDefinition) };
         let project_bytes = bytes.clone();
         let bindings = bindings(bytes)?;
+        let mut upgraded = Vec::new();
         for item in &mut report.template.items {
             let mut targets = bindings.iter().filter(|b| b.control_id == item.id && i64::from(b.client_type) == item.client_type);
             let Some(binding) = targets.next() else { continue };
@@ -113,15 +114,16 @@ impl AeMogrtPackage {
                 && let Some(default) = crate::controls::layer_reference(&binding.path, raw)
             {
                 item.role = crate::Role::Editable { default, font: None };
+                upgraded.push(item.source_index);
             }
         }
-        let footage = crate::ae_collection(&report.template)?
-            .into_iter()
-            .filter(|(name, _)| {
-                let lower = name.to_ascii_lowercase();
-                !crate::fonts::candidate(name) && ![".aep", ".aepx", "report.txt"].iter().any(|s| lower.ends_with(s))
-            })
-            .collect();
+        if !upgraded.is_empty() {
+            report.unknown_controls.retain(|u| !u.source_index.is_some_and(|i| upgraded.contains(&i)));
+            report.issues.retain(|i| !(i.code == crate::IssueCode::UnknownControl && i.item_index.is_some_and(|idx| upgraded.contains(&idx))));
+            if report.omitted == 0 {
+                report.partial = report.issues.iter().any(|i| !matches!(i.code, crate::IssueCode::ExternalFont | crate::IssueCode::EffectDependency));
+            }
+        }
         Ok(Self { report, project_bytes, footage, bindings })
     }
 }

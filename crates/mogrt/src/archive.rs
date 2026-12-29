@@ -11,6 +11,7 @@ pub(super) struct Parts {
     pub png: Option<Arc<[u8]>>,
     pub mp4: Option<Arc<[u8]>>,
     pub fonts: Faces,
+    pub footage: Vec<(String, Vec<u8>)>,
     candidates: Vec<Project>,
     wrappers: usize,
     invalid_candidate: bool,
@@ -120,7 +121,7 @@ fn members(bytes: &[u8], budget: &mut Budget, limits: &Limits) -> Result<Vec<(St
     Ok(out)
 }
 
-pub(super) fn inspect(bytes: &[u8], ctx: &mut Context) -> Result<Parts, ReadError> {
+pub(super) fn inspect(bytes: &[u8], collect_footage: bool, ctx: &mut Context) -> Result<Parts, ReadError> {
     if bytes.len() as u64 > ctx.limits.input_bytes {
         return Err(ReadError::LimitExceeded);
     }
@@ -130,6 +131,7 @@ pub(super) fn inspect(bytes: &[u8], ctx: &mut Context) -> Result<Parts, ReadErro
         png: None,
         mp4: None,
         fonts: Faces::default(),
+        footage: Vec::new(),
         candidates: Vec::new(),
         wrappers: 0,
         invalid_candidate: false,
@@ -144,7 +146,7 @@ pub(super) fn inspect(bytes: &[u8], ctx: &mut Context) -> Result<Parts, ReadErro
             "project.aegraphic" | "project.prgraphic" => {
                 parts.wrappers += 1;
                 for (inner, payload) in members(&data, &mut budget, &ctx.limits)? {
-                    collect(&mut parts, name == "project.aegraphic", &inner, payload, ctx);
+                    collect(&mut parts, name == "project.aegraphic", collect_footage, &inner, payload, ctx);
                 }
             }
             _ if candidate(&name) => parts.fonts.collect(&name, data, "package", ctx),
@@ -161,7 +163,7 @@ pub(super) fn inspect(bytes: &[u8], ctx: &mut Context) -> Result<Parts, ReadErro
     Ok(parts)
 }
 
-fn collect(parts: &mut Parts, ae: bool, name: &str, bytes: Vec<u8>, ctx: &mut Context) {
+fn collect(parts: &mut Parts, ae: bool, collect_footage: bool, name: &str, bytes: Vec<u8>, ctx: &mut Context) {
     // T1/T3/T4 contain one RIFX project and a collection report. T2 contains
     // one gzip stream. Leave decoding these projects to their own readers.
     let lower = name.to_ascii_lowercase();
@@ -178,7 +180,11 @@ fn collect(parts: &mut Parts, ae: bool, name: &str, bytes: Vec<u8>, ctx: &mut Co
     } else if candidate(name) {
         parts.fonts.collect(name, bytes, "project", ctx);
     } else if !(ae && lower.ends_with("report.txt")) {
-        ctx.issue(IssueCode::UnknownMember, None, "project");
+        if ae && collect_footage {
+            parts.footage.push((name.to_owned(), bytes));
+        } else {
+            ctx.issue(IssueCode::UnknownMember, None, "project");
+        }
     }
 }
 

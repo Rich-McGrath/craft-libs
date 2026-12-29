@@ -25,11 +25,17 @@ use std::sync::Arc;
 /// Read a package without resolving paths, loading fonts or executing embedded data.
 /// Caller budgets can only tighten the default ceilings. Keep the report of losses
 /// with the template, including when the diagnostic list was truncated.
-pub fn read(package: Arc<[u8]>, options: &Options) -> Result<ReadReport, ReadError> {
-    inspect(package, options).map(|(report, _)| report)
+struct Inspected {
+    report: ReadReport,
+    definition: serde_json::Value,
+    footage: Vec<(String, Vec<u8>)>,
 }
 
-fn inspect(package: Arc<[u8]>, options: &Options) -> Result<(ReadReport, serde_json::Value), ReadError> {
+pub fn read(package: Arc<[u8]>, options: &Options) -> Result<ReadReport, ReadError> {
+    inspect(package, options, false).map(|r| r.report)
+}
+
+fn inspect(package: Arc<[u8]>, options: &Options, collect_footage: bool) -> Result<Inspected, ReadError> {
     let mut context = Context {
         limits: options.limits.constrained_by(&Limits::default()),
         issues: Vec::new(),
@@ -37,19 +43,21 @@ fn inspect(package: Arc<[u8]>, options: &Options) -> Result<(ReadReport, serde_j
         partial: false,
         omitted: 0,
     };
-    let parts = archive::inspect(&package, &mut context)?;
+    let mut parts = archive::inspect(&package, collect_footage, &mut context)?;
+    let footage = std::mem::take(&mut parts.footage);
     let json = json::parse(&parts.definition)?;
     let template = definition::decode(&json, package, parts, options.locale.as_deref(), &mut context)?;
-    Ok((
-        ReadReport {
+    Ok(Inspected {
+        report: ReadReport {
             template,
             issues: context.issues,
             unknown_controls: context.unknown_controls,
             omitted: context.omitted,
             partial: context.partial,
         },
-        json,
-    ))
+        definition: json,
+        footage,
+    })
 }
 
 struct Context {

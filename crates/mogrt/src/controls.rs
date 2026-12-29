@@ -320,7 +320,7 @@ fn typed(control: &Json, tag: i64, cap_type: Option<i64>) -> Result<Value, Failu
         }
         (8, None) => Err(Failure::MissingMetadata),
         (8, Some(4)) => Err(Failure::UnsupportedVisibility),
-        (1 | 2 | 4 | 6 | 8 | 10, _) => Err(Failure::IncompatibleMetadata),
+        (1 | 2 | 3 | 4 | 5 | 6 | 8 | 10 | 13 | 14, _) => Err(Failure::IncompatibleMetadata),
         _ => Err(Failure::UnsupportedClient),
     }
 }
