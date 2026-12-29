@@ -119,6 +119,15 @@ pub fn style_gradient_stops(group: PropGroup<'_, '_>) -> Result<Vec<(f64, [f32; 
     }
     merged(record(node, true)?)
 }
+/// Static GCst channels, including sampled noncentral midpoints. The caller
+/// identifies the parent property (shape paint or layer style).
+pub fn gcst_channels(node: crate::Node<'_, '_>) -> Result<(Vec<(f64, [f32; 4])>, Vec<(f64, f32)>), &'static str> {
+    if !node.is_list(b"GCst") {
+        return Err(SHAPE);
+    }
+    record(node, true).map(split_channels)
+}
+
 fn record(node: crate::Node<'_, '_>, style: bool) -> Read<Channels> {
     let mut chunks = node.children();
     let prop = chunks.next().and_then(crate::Property::from_chunk).ok_or(SHAPE)?;
@@ -206,7 +215,7 @@ fn ramp<const N: usize>(el: &El, key: &str, style: bool) -> Read<Vec<(f64, [f64;
             .iter()
             .map(|v| leaf(v, "float")?.parse::<f64>().ok().filter(|x| (0.0..=1.).contains(x)).ok_or("gradient_range"))
             .collect::<Read<Vec<_>>>()?;
-        if nums[0] <= last {
+        if if style { nums[0] < last } else { nums[0] <= last } {
             return Err("gradient_order");
         }
         if nums[1] != 0.5 && (!style || !(0.01..=0.99).contains(&nums[1])) {
@@ -273,7 +282,7 @@ fn decode_style(xml: &[u8], style: bool) -> Read<Channels> {
     let mut positions: Vec<_> = alpha.iter().map(|v| v.0).chain(color.iter().map(|v| v.0)).collect();
     positions.sort_by(f64::total_cmp);
     positions.dedup();
-    if positions.len() > LIMIT {
+    if (!style && positions.len() > LIMIT) || positions.len() > LIMIT * 32 {
         return Err("gradient_count");
     }
     Ok((color, alpha, positions))
@@ -375,6 +384,10 @@ mod tests {
         let chunk = group(false);
         let props = PropGroup::from_chunk(&chunk).ok_or(SHAPE)?;
         let (color, alpha) = gradient_channels(props)?;
+        let Some(PropNode::Other(node)) = props.get(COLORS) else { return Err(SHAPE) };
+        let (actual_colors, actual_alpha) = gcst_channels(node)?;
+        assert_eq!(actual_colors, color);
+        assert_eq!(actual_alpha, alpha);
         assert_eq!(color.len(), 2);
         assert_eq!(alpha.len(), 3);
         let stops = gradient_stops(props)?;

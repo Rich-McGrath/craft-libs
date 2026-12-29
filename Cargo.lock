@@ -3652,7 +3652,6 @@ name = "craft-mogrt"
 version = "0.1.0"
 dependencies = [
  "craft-aep",
- "craft-font-store",
  "craft-testkit",
  "craft-zip",
  "serde",

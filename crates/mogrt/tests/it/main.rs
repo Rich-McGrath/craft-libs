@@ -8,7 +8,9 @@ use craft_testkit::{
 use craft_zip::{Archive, Compression, Limits, Writer};
 use std::sync::Arc;
 
+#[cfg(feature = "legacy-composition")]
 mod native;
+#[cfg(feature = "legacy-composition")]
 mod parent42;
 
 fn fixture(name: &str) -> Option<Arc<[u8]>> {
@@ -239,6 +241,7 @@ fn ambiguous_member_case_and_deep_json_are_rejected() {
     assert!(matches!(read(repack(&serde_json::to_vec(&json).unwrap()), &Options::default()), Err(ReadError::LimitExceeded)));
 }
 
+#[cfg(feature = "legacy-composition")]
 #[test]
 fn composition_targets_do_not_depend_on_labels_or_original_ids() {
     use craft_mogrt::composition::{Channel, Content, Unsupported, decode};
@@ -279,6 +282,7 @@ fn composition_targets_do_not_depend_on_labels_or_original_ids() {
     }
 }
 
+#[cfg(feature = "legacy-composition")]
 #[test]
 fn disabled_shadow_does_not_claim_controls_on_a_recovered_title() {
     use craft_mogrt::composition::{Content, Reason, decode_detailed, text_tracks};
@@ -301,6 +305,7 @@ fn disabled_shadow_does_not_claim_controls_on_a_recovered_title() {
     assert!(matches!(tracks.layers[0].content, Content::Text { shadow: None, .. }));
 }
 
+#[cfg(feature = "legacy-composition")]
 #[test]
 fn earlier_panels_preserve_ids_without_group_rows() {
     use craft_mogrt::composition::{Reason, decode_detailed, panel_summary, text_tracks};
@@ -323,6 +328,7 @@ fn earlier_panels_preserve_ids_without_group_rows() {
     assert_eq!(panel_summary(&r), None);
 }
 
+#[cfg(feature = "legacy-composition")]
 #[test]
 fn legacy_panel_without_text_rows_can_recover_style_but_not_a_track() {
     use craft_mogrt::composition::{panel_summary, text_styles, text_tracks};
@@ -340,6 +346,7 @@ fn legacy_panel_without_text_rows_can_recover_style_but_not_a_track() {
     assert_eq!(text_styles(&report).len(), 1);
 }
 
+#[cfg(feature = "legacy-composition")]
 #[test]
 fn unrelated_panel_failures_do_not_remove_valid_text_or_resurrect_old_paths() {
     use craft_mogrt::composition::{Reason, decode_detailed, panel_summary, text_tracks};
@@ -374,6 +381,7 @@ fn unrelated_panel_failures_do_not_remove_valid_text_or_resurrect_old_paths() {
     }
 }
 
+#[cfg(feature = "legacy-composition")]
 #[test]
 fn older_versions_still_require_valid_bindings() {
     let Some(seed) = fixture("03-font-test.mogrt") else { return };
@@ -385,4 +393,16 @@ fn older_versions_still_require_valid_bindings() {
         assert!(r.issues.iter().any(|i| i.code == issue));
         assert!(craft_mogrt::composition::decode(&r).is_err());
     }
+}
+
+#[test]
+fn xml_project_and_footage_stay_in_memory() {
+    let xml = br#"<AfterEffectsProject><Fold><head bdata="00"/></Fold></AfterEffectsProject>"#;
+    let package = font_package(&[], &[("test.AEPX", xml), ("assets/source.bin", &[11, 20])]);
+    let ae = craft_mogrt::AeMogrtPackage::read(package, &Options::default()).unwrap();
+    assert_eq!(ae.project_bytes.as_ref(), xml);
+    assert_eq!(ae.footage, [("assets/source.bin".to_owned(), vec![11, 20])]);
+    assert!(ae.bindings.is_empty());
+    let duplicate = font_package(&[], &[("test.aepx", xml), ("other.aepx", xml)]);
+    assert!(craft_mogrt::AeMogrtPackage::read(duplicate, &Options::default()).is_err());
 }

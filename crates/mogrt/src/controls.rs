@@ -4,8 +4,8 @@ use serde_json::Value as Json;
 use std::collections::{HashMap, HashSet};
 
 const STYLE: &str = "capPropFontEdit capPropFontFauxStyleEdit capPropFontSizeEdit fontEditValue fontFSAllCapsValue fontFSBoldValue fontFSItalicValue fontFSSmallCapsValue fontSizeEditValue";
-const PARAM: &str = "capPropAnimatable capPropDecimals capPropDefault capPropFontEdit capPropFontFauxStyleEdit capPropFontSizeEdit capPropGroupExpanded capPropMatchName capPropMax capPropMin capPropTextRunCount capPropType capPropUIName fontEditValue fontFSAllCapsValue fontFSBoldValue fontFSItalicValue fontFSSmallCapsValue fontSizeEditValue fontTextRunLength textEditValue";
-const FIELDS: &str = "alternateRectInfo canAnimate fonteditinfo groupexpanded hidden id max min type uiName uiSuffix uiToolTip value";
+const PARAM: &str = "menuContent capPropExpanded mediareplacementversion endtime height scale starttime thumbnail timescale width capPropAnimatable capPropDecimals capPropDefault capPropFontEdit capPropFontFauxStyleEdit capPropFontSizeEdit capPropGroupExpanded capPropMatchName capPropMax capPropMin capPropTextRunCount capPropType capPropUIName fontEditValue fontFSAllCapsValue fontFSBoldValue fontFSItalicValue fontFSSmallCapsValue fontSizeEditValue fontTextRunLength textEditValue";
+const FIELDS: &str = "menucontent cacheID endtime height isExpanded scale starttime thumbnail timescale width alternateRectInfo canAnimate fonteditinfo groupexpanded hidden id max min type uiName uiSuffix uiToolTip value";
 
 /// Bounded explanation for one retained UnknownControl issue. Only fixed
 /// categories and source ordinals leave the reader. In particular, a pair
@@ -210,6 +210,19 @@ fn classify(control: &Json, item: &Item, kind: &Kind, cap_type: Option<i64>, loc
     let index = Some(item.source_index);
     // T4 and T2 both use 8. Check author, visibility and supporting metadata.
     match (kind, item.client_type, cap_type) {
+        (Kind::AfterEffects, 13, Some(10) | None) => {
+            let entries = control["menucontent"]
+                .as_array()
+                .ok_or(Failure::InvalidValue)?
+                .iter()
+                .map(|v| localized(v, locale, index, ctx).map(str::to_owned).ok_or(Failure::InvalidValue))
+                .collect::<Result<Vec<_>, _>>()?;
+            let selected = positive(value)?;
+            if selected as usize > entries.len() {
+                return Err(Failure::OutOfRange);
+            }
+            Ok(Role::Editable { default: Value::Dropdown { selected, entries }, font: None })
+        }
         (Kind::AfterEffects, 8, Some(4)) if !item.hidden => {
             Ok(Role::Comment(localized(value, locale, index, ctx).ok_or(Failure::InvalidValue)?.to_owned()))
         }
@@ -243,10 +256,34 @@ fn classify(control: &Json, item: &Item, kind: &Kind, cap_type: Option<i64>, loc
     }
 }
 
+// Layer controls have no verified client tag. Only a bound AE property
+// identifies a layer index. Zero means no selected layer.
+pub(super) fn layer_reference(path: &[(String, u32)], value: &Json) -> Option<Value> {
+    let [(group, _), (effect, _), (parameter, 1)] = path else { return None };
+    if group != "ADBE Effect Parade" || effect != "ADBE Layer Control" || parameter != "ADBE Layer Control-0001" {
+        return None;
+    }
+    u32::try_from(value.as_u64()?).ok().map(Value::Layer)
+}
+
+fn positive(v: &Json) -> Result<u32, Failure> {
+    v.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|&n| n > 0).ok_or(Failure::OutOfRange)
+}
+
 // Type pairs are observed on T1. Never use a local parameter type as a client type.
 fn typed(control: &Json, tag: i64, cap_type: Option<i64>) -> Result<Value, Failure> {
     let v = &control["value"];
     match (tag, cap_type) {
+        (3, Some(5) | None) => Ok(Value::Angle(v.as_f64().ok_or(Failure::InvalidValue)?)),
+        (14, Some(11) | None) => Ok(Value::MediaReplacement {
+            cache_id: required(&control["cacheID"]).map_err(|_| Failure::InvalidValue)?.to_owned(),
+            width: positive(&control["width"])?,
+            height: positive(&control["height"])?,
+        }),
+        (5, Some(6) | None) if v.is_object() => {
+            let xy = [v["x"].as_f64().ok_or(Failure::InvalidPair)?, v["y"].as_f64().ok_or(Failure::InvalidPair)?];
+            xy.iter().all(|n| n.abs() <= 100000.).then_some(Value::Pair(xy)).ok_or(Failure::OutOfRange)
+        }
         (1, Some(2) | None) => Ok(Value::Checkbox(v.as_bool().ok_or(Failure::InvalidValue)?)),
         (2, Some(1) | None) => {
             let value = v.as_f64().ok_or(Failure::InvalidValue)?;
@@ -283,7 +320,7 @@ fn typed(control: &Json, tag: i64, cap_type: Option<i64>) -> Result<Value, Failu
         }
         (8, None) => Err(Failure::MissingMetadata),
         (8, Some(4)) => Err(Failure::UnsupportedVisibility),
-        (1 | 2 | 4 | 6 | 8 | 10, _) => Err(Failure::IncompatibleMetadata),
+        (1 | 2 | 3 | 4 | 5 | 6 | 8 | 10 | 13 | 14, _) => Err(Failure::IncompatibleMetadata),
         _ => Err(Failure::UnsupportedClient),
     }
 }
@@ -303,9 +340,7 @@ fn resolve(items: &mut [Item], ctx: &mut Context) {
                 ctx.issue(IssueCode::GroupConflict, index, "value");
                 continue;
             };
-            // Tier 1 only demonstrates flat groups. Reject all group-to-group
-            // edges (including cycles) without recursion or order-dependent repair.
-            if matches!(items[i].role, Role::Group { .. }) || parents[i].is_some() {
+            if parents[i].is_some() {
                 ambiguous.insert(i);
                 ctx.issue(IssueCode::GroupConflict, index, "value");
                 continue;
@@ -315,6 +350,25 @@ fn resolve(items: &mut [Item], ctx: &mut Context) {
             }
             previous = Some(i);
             parents[i] = Some(group.id.clone());
+        }
+    }
+    // Remove every cycle edge, without recursion or source-order dependence.
+    let mut done = vec![false; items.len()];
+    for start in 0..items.len() {
+        let mut chain = Vec::new();
+        let mut at = start;
+        while !done[at] && !ambiguous.contains(&at) {
+            done[at] = true;
+            chain.push(at);
+            let Some(id) = &parents[at] else { break };
+            at = positions[id.as_str()];
+            if done[at] {
+                if let Some(begin) = chain.iter().position(|&n| n == at) {
+                    ambiguous.extend(&chain[begin..]);
+                    ctx.issue(IssueCode::GroupConflict, Some(items[at].source_index), "value");
+                }
+                break;
+            }
         }
     }
     for (i, (item, parent)) in items.iter_mut().zip(parents).enumerate() {
@@ -382,5 +436,49 @@ mod tests {
             assert!(retained.eq(ctx.unknown_controls.iter().map(|u| u.source_index)));
         }
         Ok(())
+    }
+
+    #[test]
+    fn nested_groups_and_object_point() -> Result<(), ReadError> {
+        let mut ctx = context(20);
+        let p = client("p", 5, json!({"x":-3.5,"y":7}));
+        let g = client("g", 10, json!(["p"]));
+        let a = client("a", 10, json!(["g"]));
+        let params = json!([{"capPropMatchName":"p","capPropType":6}]);
+        let rows = items(&json!([a, g, p]), &params, &Kind::AfterEffects, "en_US", &mut ctx)?;
+        assert_eq!(rows[1].group_id.as_deref(), Some("a"));
+        assert_eq!(rows[2].group_id.as_deref(), Some("g"));
+        assert!(matches!(rows[2].role, Role::Editable { default: Value::Pair([-3.5, 7.]), .. }));
+        let cycle = json!([a, client("g", 10, json!(["a"]))]);
+        assert!(items(&cycle, &Json::Null, &Kind::AfterEffects, "en_US", &mut ctx)?.iter().all(|r| r.group_id.is_none()));
+        Ok(())
+    }
+
+    #[test]
+    fn menu_angle_and_replacement() -> Result<(), ReadError> {
+        let mut ctx = context(16);
+        let mut menu = client("m", 13, json!(1));
+        menu["menucontent"] = json!([{"strDB":[{"localeString":"en_US","str":"First"}]}]);
+        let mut media = client("r", 14, Json::Null);
+        media["cacheID"] = json!("asset");
+        media["width"] = json!(12);
+        media["height"] = json!(14);
+        let params =
+            json!([{"capPropMatchName":"m","capPropType":10},{"capPropMatchName":"a","capPropType":5},{"capPropMatchName":"r","capPropType":11}]);
+        let rows = items(&json!([menu, client("a", 3, json!(-72.5)), media]), &params, &Kind::AfterEffects, "en_US", &mut ctx)?;
+        assert!(matches!(rows[0].role, Role::Editable { default: Value::Dropdown { selected: 1, .. }, .. }));
+        assert!(matches!(rows[1].role, Role::Editable { default: Value::Angle(-72.5), .. }));
+        assert!(matches!(rows[2].role, Role::Editable { default: Value::MediaReplacement { width: 12, height: 14, .. }, .. }));
+        menu["value"] = json!(0);
+        assert_eq!(items(&json!([menu]), &params, &Kind::AfterEffects, "en_US", &mut ctx)?[0].role, Role::Unknown);
+        Ok(())
+    }
+
+    #[test]
+    fn layer_index_requires_an_explicit_path() {
+        let path = [("ADBE Effect Parade".into(), u32::MAX), ("ADBE Layer Control".into(), 0), ("ADBE Layer Control-0001".into(), 1)];
+        assert_eq!(layer_reference(&path, &json!(2)), Some(Value::Layer(2)));
+        assert_eq!(layer_reference(&path, &json!(-1)), None);
+        assert_eq!(layer_reference(&path[..2], &json!(2)), None);
     }
 }

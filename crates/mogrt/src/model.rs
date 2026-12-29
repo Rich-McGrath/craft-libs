@@ -100,7 +100,7 @@ pub struct Item {
     pub id: String,
     pub label: String,
     pub source_index: u32,
-    /// A resolved, unique, non-nested parent. Never inferred from a label.
+    /// A resolved, unique, acyclic parent. Never inferred from a label.
     pub group_id: Option<String>,
     pub hidden: bool,
     pub client_type: i64,
@@ -120,6 +120,18 @@ pub enum Role {
 pub enum Value {
     /// Two numeric components. Requires host confirmation before binding.
     Pair([f64; 2]),
+    Angle(f64),
+    /// AE menu values are one-based.
+    Dropdown {
+        selected: u32,
+        entries: Vec<String>,
+    },
+    MediaReplacement {
+        cache_id: String,
+        width: u32,
+        height: u32,
+    },
+    Layer(u32),
     Text(String),
     Rgba([f64; 4]),
     Slider {

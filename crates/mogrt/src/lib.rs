@@ -6,7 +6,10 @@
 //! Project, thumbnail and preview bytes are untrusted. Decoders need their own budgets.
 //! Successful inspection does not establish that a consumer can render the template.
 
+mod ae_package;
+pub use ae_package::*;
 mod archive;
+#[cfg(feature = "legacy-composition")]
 pub mod composition;
 mod controls;
 mod definition;
@@ -22,7 +25,17 @@ use std::sync::Arc;
 /// Read a package without resolving paths, loading fonts or executing embedded data.
 /// Caller budgets can only tighten the default ceilings. Keep the report of losses
 /// with the template, including when the diagnostic list was truncated.
+struct Inspected {
+    report: ReadReport,
+    definition: serde_json::Value,
+    footage: Vec<(String, Vec<u8>)>,
+}
+
 pub fn read(package: Arc<[u8]>, options: &Options) -> Result<ReadReport, ReadError> {
+    inspect(package, options, false).map(|r| r.report)
+}
+
+fn inspect(package: Arc<[u8]>, options: &Options, collect_footage: bool) -> Result<Inspected, ReadError> {
     let mut context = Context {
         limits: options.limits.constrained_by(&Limits::default()),
         issues: Vec::new(),
@@ -30,15 +43,20 @@ pub fn read(package: Arc<[u8]>, options: &Options) -> Result<ReadReport, ReadErr
         partial: false,
         omitted: 0,
     };
-    let parts = archive::inspect(&package, &mut context)?;
+    let mut parts = archive::inspect(&package, collect_footage, &mut context)?;
+    let footage = std::mem::take(&mut parts.footage);
     let json = json::parse(&parts.definition)?;
     let template = definition::decode(&json, package, parts, options.locale.as_deref(), &mut context)?;
-    Ok(ReadReport {
-        template,
-        issues: context.issues,
-        unknown_controls: context.unknown_controls,
-        omitted: context.omitted,
-        partial: context.partial,
+    Ok(Inspected {
+        report: ReadReport {
+            template,
+            issues: context.issues,
+            unknown_controls: context.unknown_controls,
+            omitted: context.omitted,
+            partial: context.partial,
+        },
+        definition: json,
+        footage,
     })
 }
 
